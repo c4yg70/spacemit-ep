@@ -304,19 +304,73 @@ void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult
         }
         groups_[it->second].members.push_back(value);
     }
-    size_t position = 0;
-    for (auto & op : *imported.program->block()) {
-        for (auto value : op.operands_source()) {
-            if (value) {
-                groups_[indices.at(Root(value))].end = position + 1;
+    BuildStages();
+    // A last-use input stays live through every write in its stage. Views
+    // inherit their owner's lifetime from the actual reads and writes.
+    for (size_t stage = 0; stage < stages_.size(); ++stage) {
+        for (auto index : stages_[stage]) {
+            const auto * op = operations_[index];
+            for (auto value : op->operands_source()) {
+                if (value) {
+                    groups_[indices.at(Root(value))].end = stage + 1;
+                }
+            }
+            for (auto value : op->results()) {
+                auto & group = groups_[indices.at(Root(value))];
+                group.begin  = std::min(group.begin, stage);
+                group.end    = stage + 1;
             }
         }
-        for (auto value : op.results()) {
-            auto & group = groups_[indices.at(Root(value))];
-            group.begin  = std::min(group.begin, position);
-            group.end    = std::max(group.end, position + 1);
+    }
+}
+
+void TensorLayoutPlan::BuildStages() {
+    using Batch = std::vector<size_t>;
+    std::unordered_map<const pir::Operation *, size_t> indices;
+    std::vector<Batch>                                 successors(operations_.size()), pending;
+    std::vector<size_t>                                remaining(operations_.size());
+    for (size_t i = 0; i < operations_.size(); ++i) {
+        auto * op = operations_[i];
+        // Count each operand edge, including repeated uses of a value.
+        for (auto input : op->operands_source()) {
+            if (input && !borrowed_.count(input)) {
+                successors[indices.at(input.defining_op())].push_back(i);
+                ++remaining[i];
+            }
         }
-        ++position;
+        indices.emplace(op, i);
+        if (!remaining[i]) {
+            // Inputs and initializers are not producer operations.
+            pending.push_back({ i });
+        }
+    }
+
+    // Visit the first PIR branch first. Each producer releases its own batch
+    // of ready children, so independent branches stay separate after a fork.
+    std::reverse(pending.begin(), pending.end());
+    while (!pending.empty()) {
+        auto batch = std::move(pending.back());
+        pending.pop_back();
+        const auto start = pending.size();
+        for (auto index : batch) {
+            Batch children;
+            for (auto child : successors[index]) {
+                if (--remaining[child] == 0) {
+                    children.push_back(child);
+                }
+            }
+            if (!children.empty()) {
+                pending.push_back(std::move(children));
+            }
+        }
+        std::reverse(pending.begin() + start, pending.end());
+
+        // A zero-copy Split can release siblings, but never needs a barrier.
+        batch.erase(std::remove_if(batch.begin(), batch.end(), [&](size_t i) { return AliasOnly(operations_[i]); }),
+                    batch.end());
+        if (!batch.empty()) {
+            stages_.push_back(std::move(batch));
+        }
     }
 }
 

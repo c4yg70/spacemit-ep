@@ -33,6 +33,10 @@ class TensorLayoutPlan {
 
     const std::vector<Group> & Groups() const { return groups_; }
 
+    // Workers visit forward indices in the listed order, synchronizing between
+    // stages. Every multi-item stage has a common direct PIR predecessor.
+    const std::vector<std::vector<size_t>> & Stages() const { return stages_; }
+
   private:
     struct Recipe {
         pir::Value              parent;
@@ -44,6 +48,7 @@ class TensorLayoutPlan {
         size_t                  section{ 0 };
     };
 
+    void             BuildStages();
     bool             Valid() const;
     bool             Compact(pir::Value value) const;
     bool             Disjoint(pir::Value a, pir::Value b) const;
@@ -57,5 +62,6 @@ class TensorLayoutPlan {
     std::unordered_map<pir::Value, Recipe>     recipes_;
     std::unordered_set<const pir::Operation *> aliases_;
     std::vector<Group>                         groups_;
+    std::vector<std::vector<size_t>>           stages_;
 };
 }  // namespace spacemit::operator_impl

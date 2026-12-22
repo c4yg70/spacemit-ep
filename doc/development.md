@@ -215,7 +215,7 @@ cmake --build "$BUILD_DIR" --target spacemit_ep_test_framework spacemit_ep_test_
 framework_test="$BUILD_DIR/test/framework/spacemit_ep_test_framework"
 default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 "$framework_test" --gtest_filter='DefaultShapeBucketOptions.*'
-cases='DefaultPartition.*:DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperatorManager.*:OperatorReshapeShapeDerived.*'
+cases='DefaultPartition.*:DefaultExecutionStages.*:DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperatorManager.*:OperatorReshapeShapeDerived.*'
 "$default_test" --gtest_filter="$cases" --gtest_list_tests
 "$default_test" --gtest_filter="$cases"
 ```
@@ -225,6 +225,7 @@ cases='DefaultPartition.*:DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperato
 | [DefaultShapeBucketOptions](../test/framework/spine_executor_factory_test.cc) | 缺省容量为 5。检查显式选项覆盖环境变量，拒绝零、负数和格式错误。 |
 | [DefaultPartition](../test/backend/default/runtime/default_tensor_layout_test.cc) | 编译返回时所有副本共享常量。静态副本已有输出形状和存储，动态副本能在失败后恢复而不重复打包。 |
 | [DefaultShapeCache](../test/backend/default/runtime/default_tensor_layout_test.cc) | 第二个输入变化也要换计划。验证 LRU、扩容后旧签名的地址、相同输出宽度下的不同 padding 和独立的共享算子状态。 |
+| [DefaultExecutionStages](../test/backend/default/runtime/default_tensor_layout_test.cc) | 检查深度优先分支顺序、共享直接前驱的同层执行、多输入汇合、同层存储隔离、动态形状、重复输出重绑和协作算子异常退出。 |
 | [RuntimeMemoryPlan](../test/backend/default/runtime/runtime_memory_plan_test.cc) | 检查生命周期复用、空分配和块边界。将位置应用到新的描述符，并拒绝跨度或生命周期变化。 |
 | [DefaultOperatorManager](../test/backend/default/runtime/operator_manager_test.cc) | 检查首次类型组合、后续目标和槽位不变性、调度资源变化及绑定失败后的不可执行状态。 |
 | [OperatorReshapeShapeDerived](../test/backend/default/operator/tensor/slice_test.cc) | 在地址和形状相同时只改形状向量的值，检查输出元数据。非法目标应使本次形状准备失败，后续合法请求应能重建。 |

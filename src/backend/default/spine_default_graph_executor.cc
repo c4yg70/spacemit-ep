@@ -229,7 +229,14 @@ struct SpineDefaultGraphExecutor::Impl {
     std::vector<std::unique_ptr<OperatorItem>>                    items;
     std::vector<std::pair<pir::Value, SpineGraphIOTensor *>>      inputs;
     std::vector<std::pair<pir::Value, SpineGraphIOTensor *>>      outputs;
-    std::vector<pir::Value>                                       output_sources;
+
+    struct OutputSource {
+        pir::Value root;
+        size_t     copy_index{ SIZE_MAX };
+    };
+
+    std::vector<OutputSource> output_sources;
+    std::vector<uint8_t>      skip_copy;
 
     struct Binding {
         BufferRecord * member;
@@ -239,7 +246,6 @@ struct SpineDefaultGraphExecutor::Impl {
 
     TensorLayoutPlan            layout_plan;
     std::vector<Binding>        external_aliases;
-    std::vector<OperatorItem *> executable_items;
     std::vector<BufferRecord *> readonly_boundaries;
     int64_t                     prepared_workers{ 0 };
     bool                        dispatched{ false };
@@ -261,6 +267,7 @@ struct SpineDefaultGraphExecutor::Impl {
         std::vector<pir::Attribute>                   paddings;
         std::vector<std::unique_ptr<ComputeDispatch>> dispatches;
         RuntimeMemoryPlan::Placement                  placement;
+        std::vector<size_t>                           workspace_offsets;
         size_t                                        workspace_bytes{ 0 };
         size_t                                        last_used{ 0 };
     };
@@ -321,6 +328,15 @@ struct SpineDefaultGraphExecutor::Impl {
         }
     }
 
+    void SwapDispatches(ShapePlan & plan) {
+        plan.dispatches.resize(items.size());
+        for (const auto & stage : layout_plan.Stages()) {
+            for (auto index : stage) {
+                items[index]->SwapDispatch(plan.dispatches[index]);
+            }
+        }
+    }
+
     bool SwitchPlan(const std::vector<int64_t> & key, size_t capacity, const NativeKernelOptions & options) {
         ready = false;
         if (plans.size() == 1) {
@@ -328,10 +344,7 @@ struct SpineDefaultGraphExecutor::Impl {
         }
         auto & previous = plans[active];
         SaveShape(previous);
-        previous.dispatches.resize(executable_items.size());
-        for (size_t i = 0; i < executable_items.size(); ++i) {
-            executable_items[i]->SwapDispatch(previous.dispatches[i]);
-        }
+        SwapDispatches(previous);
 
         auto target =
             std::find_if(plans.begin(), plans.end(), [&](const auto & plan) { return plan.signature == key; });
@@ -341,8 +354,10 @@ struct SpineDefaultGraphExecutor::Impl {
             // Select under the original kernel contract without scheduling
             // that shape. BindForwardPlan will bind the requested shape once.
             RestoreShape(plans.front());
-            for (auto * item : executable_items) {
-                item->SelectForNewPlan(options);
+            for (const auto & stage : layout_plan.Stages()) {
+                for (auto index : stage) {
+                    items[index]->SelectForNewPlan(options);
+                }
             }
             SaveShape(plans.front());
             active = plans.size();
@@ -358,9 +373,7 @@ struct SpineDefaultGraphExecutor::Impl {
             target->tensors.clear();
         }
         active = static_cast<size_t>(target - plans.begin());
-        for (size_t i = 0; i < executable_items.size(); ++i) {
-            executable_items[i]->SwapDispatch(target->dispatches[i]);
-        }
+        SwapDispatches(*target);
         return hit;
     }
 
@@ -411,19 +424,20 @@ struct SpineDefaultGraphExecutor::Impl {
     }
 
     void MaterializeOutputAliases() {
-        output_sources = imported.outputs;
+        output_sources.resize(imported.outputs.size());
         std::unordered_set<pir::Value>       seen;
         const std::unordered_set<pir::Value> graph_inputs(imported.inputs.begin(), imported.inputs.end());
         pir::Builder builder(imported.program->module_op().ir_context(), imported.program->block());
         builder.SetInsertionPointToBlockEnd(imported.program->block());
         for (size_t i = 0; i < imported.outputs.size(); ++i) {
-            auto &     output = imported.outputs[i];
-            const auto root   = pir::ExactViewRoot(output);
-            output_sources[i] = root;
-            auto * producer   = root.defining_op();
+            auto &     output      = imported.outputs[i];
+            const auto root        = pir::ExactViewRoot(output);
+            output_sources[i].root = root;
+            auto * producer        = root.defining_op();
             if (!seen.insert(root).second || graph_inputs.count(root) || imported.tensor_data.Find(root) ||
                 (producer && producer->isa<paddle::dialect::ModuleInitOp>())) {
-                output = builder.Build<paddle::dialect::CopyOp>(output).result(0);
+                output_sources[i].copy_index = imported.program->block()->size();
+                output                       = builder.Build<paddle::dialect::CopyOp>(output).result(0);
             }
         }
     }
@@ -452,10 +466,8 @@ struct SpineDefaultGraphExecutor::Impl {
             SPINE_EXPECT(op.num_regions() == 0, "Unexpected region in Default forward: {}", op.name());
             items.push_back(CreateItem(op));
             items.back()->SetBindingsValidated();
-            if (!layout_plan.AliasOnly(&op)) {
-                executable_items.push_back(items.back().get());
-            }
         }
+        skip_copy.resize(items.size());
     }
 
     struct ConstantSlot {
@@ -899,26 +911,37 @@ void SpineDefaultGraphExecutor::BindForwardPlan() {
     const bool first   = !impl_->dispatched;
     impl_->PlanRuntimeMemory(compile_options_.shape_bucket_size > 1 ? Impl::PlacementMode::Build :
                                                                       Impl::PlacementMode::Transient);
+    auto & plan = impl_->plans[impl_->active];
+    plan.workspace_offsets.resize(impl_->items.size());
     size_t workspace_bytes = 0;
-    for (auto * item : impl_->executable_items) {
-        if (first) {
-            item->KernelDispatch(options);
-        } else {
-            item->KernelReDispatch(options);
+    for (const auto & stage : impl_->layout_plan.Stages()) {
+        // Scratch is private to an item until every worker leaves its stage.
+        size_t stage_bytes = 0;
+        for (auto index : stage) {
+            auto & item = impl_->items[index];
+            if (first) {
+                item->KernelDispatch(options);
+            } else {
+                item->KernelReDispatch(options);
+            }
+            const auto       bytes       = item->WorkspaceBytes();
+            constexpr size_t max_aligned = static_cast<size_t>(INT64_MAX) - (SPINE_CACHE_LINE - 1);
+            SPINE_EXPECT(bytes <= max_aligned - stage_bytes, "Default stage workspace size overflow");
+            plan.workspace_offsets[index] = bytes ? stage_bytes : 0;
+            stage_bytes += utils::ceil_align<size_t>(bytes, SPINE_CACHE_LINE);
         }
-        workspace_bytes = std::max(workspace_bytes, item->WorkspaceBytes());
+        workspace_bytes = std::max(workspace_bytes, stage_bytes);
     }
-    // Workers synchronize between items, so their scratch lifetimes do not overlap.
     if (workspace_bytes > impl_->workspace_capacity) {
         auto * workspace = spert::Alloc(workspace_bytes);
         SPINE_EXPECT(workspace, "Default workspace allocation failed");
         impl_->workspace.reset(workspace);
         impl_->workspace_capacity = workspace_bytes;
     }
-    impl_->plans[impl_->active].workspace_bytes = workspace_bytes;
-    impl_->prepared_workers                     = options.workers;
-    impl_->dispatched                           = true;
-    impl_->ready                                = true;
+    plan.workspace_bytes    = workspace_bytes;
+    impl_->prepared_workers = options.workers;
+    impl_->dispatched       = true;
+    impl_->ready            = true;
 }
 
 void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
@@ -961,12 +984,20 @@ void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
     for (size_t i = 0; i < impl_->outputs.size(); ++i) {
         const auto & binding     = impl_->outputs[i];
         const auto & record      = impl_->Record(binding.first);
+        const auto & source      = impl_->output_sources[i];
         const void * destination = binding.second->GetBufferRaw();
+        if (source.copy_index != SIZE_MAX) {
+            impl_->skip_copy[source.copy_index] = false;
+        }
         for (size_t j = 0; j < i; ++j) {
             const auto & other             = impl_->outputs[j];
             const void * other_destination = other.second->GetBufferRaw();
-            if (impl_->output_sources[i] == impl_->output_sources[j] && destination == other_destination &&
+            if (source.root == impl_->output_sources[j].root && destination == other_destination &&
                 record.layout.SameMapping(impl_->Record(other.first).layout, record.view.dtype)) {
+                // Repeated exports have explicit terminal copies. Only one
+                // writer may publish to a shared destination on this run.
+                SPINE_EXPECT(source.copy_index != SIZE_MAX, "Missing duplicate output copy");
+                impl_->skip_copy[source.copy_index] = true;
                 continue;
             }
             SPINE_EXPECT(!LayoutsOverlap(destination, record.layout.span, other_destination,
@@ -974,7 +1005,7 @@ void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
                          "Default output destinations overlap");
         }
         for (const auto * other : impl_->readonly_boundaries) {
-            if (destination == other->view.data && &impl_->Record(impl_->output_sources[i]) == other &&
+            if (destination == other->view.data && &impl_->Record(source.root) == other &&
                 record.layout.SameMapping(other->layout, record.view.dtype)) {
                 continue;
             }
@@ -987,34 +1018,51 @@ void SpineDefaultGraphExecutor::BindRuntimeBuffers(uint32_t num_threads) {
 
 absl::Status SpineDefaultGraphExecutor::Predict() {
     SPINE_EXPECT(impl_ && impl_->ready, "Default is not ready");
-    BindRuntimeBuffers(static_cast<uint32_t>(GetThreadNum()));
-    spert::Stream stream(GetBackendHandle(), static_cast<uint32_t>(GetThreadNum()));
+    const auto workers = static_cast<uint32_t>(GetThreadNum());
+    BindRuntimeBuffers(workers);
+    const auto &  stages    = impl_->layout_plan.Stages();
+    const auto &  offsets   = impl_->plans[impl_->active].workspace_offsets;
+    auto *        workspace = static_cast<uint8_t *>(impl_->workspace.get());
+    spert::Stream stream(GetBackendHandle(), workers);
     const auto    start =
         options_.profile ? options_.profile->StartPoint(options_.profile_thread_offset) : core::GetTimeNow();
-    std::atomic<bool>  failed{ false };
-    std::mutex         error_mutex;
-    std::exception_ptr first_error;
-    auto future = stream.launch(spert::Grid(static_cast<uint32_t>(GetThreadNum())), [&](spert::Context * context) {
+    std::atomic<size_t> failed_stage{ SIZE_MAX };
+    std::mutex          error_mutex;
+    std::exception_ptr  first_error;
+    auto                future = stream.launch(spert::Grid(workers), [&](spert::Context * context) {
         const auto worker = static_cast<int64_t>(context->program_id(0));
-        for (auto * item : impl_->executable_items) {
-            if (!failed.load(std::memory_order_acquire)) {
+        for (size_t i = 0; i < stages.size(); ++i) {
+            for (auto index : stages[i]) {
+                if (impl_->skip_copy[index]) {
+                    continue;
+                }
+                const auto & item = impl_->items[index];
                 try {
-                    const auto lane  = options_.profile_thread_offset + worker;
+                    const auto lane = options_.profile_thread_offset + worker;
                     const auto begin = options_.profile ? options_.profile->StartPoint(lane) : core::GetTimeNow();
-                    item->Predict(worker, GetThreadNum(), context, impl_->workspace.get());
+                    item->Predict(worker, workers, context, workspace ? workspace + offsets[index] : nullptr);
                     if (options_.profile) {
                         options_.profile->EndPoint(core::SpineEventCategory::NODE_EVENT, item->Name(), begin, {}, lane);
                     }
                 } catch (...) {
-                    failed.store(true, std::memory_order_release);
+                    // Other independent items may have internal collectives.
+                    // All workers must still enter them in the same order.
                     std::lock_guard<std::mutex> lock(error_mutex);
                     if (!first_error) {
                         first_error = std::current_exception();
+                        failed_stage.store(i, std::memory_order_release);
                     }
                 }
             }
-            context->sync();
-            if (failed.load(std::memory_order_acquire)) {
+            if (i + 1 == stages.size()) {
+                break;  // The launch future joins the final stage.
+            }
+            if (workers > 1 && context->sync() != spert::Status::Ok) {
+                failed_stage.store(i, std::memory_order_release);
+                break;
+            }
+            // A faster worker may already have failed in the next stage.
+            if (failed_stage.load(std::memory_order_acquire) == i) {
                 break;
             }
         }
@@ -1023,6 +1071,7 @@ absl::Status SpineDefaultGraphExecutor::Predict() {
     if (first_error) {
         std::rethrow_exception(first_error);
     }
+    SPINE_EXPECT(failed_stage.load(std::memory_order_acquire) == SIZE_MAX, "Default stage synchronization failed");
     if (options_.profile) {
         options_.profile->EndPoint(core::SpineEventCategory::SESSION_EVENT, GetGraphName(), start, {},
                                    options_.profile_thread_offset);
@@ -1045,6 +1094,11 @@ const OperatorItem & SpineDefaultGraphExecutor::OperatorAt(size_t index) const {
 
 size_t SpineDefaultGraphExecutor::OperatorCount() const {
     return impl_ ? impl_->items.size() : 0;
+}
+
+const std::vector<std::vector<size_t>> & SpineDefaultGraphExecutor::ExecutionStages() const {
+    SPINE_EXPECT(impl_, "Default is not compiled");
+    return impl_->layout_plan.Stages();
 }
 
 size_t SpineDefaultGraphExecutor::PreparedConstantCount() const {

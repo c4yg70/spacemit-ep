@@ -282,15 +282,17 @@ Default 的普通 Attention 在 `ReDispatch` 时根据逻辑任务数和每核 T
 对于每次运行的临时缓冲，推荐在 redispatch 计算容量和对齐，通过 `WorkspaceBytes()`
 报告外部工作区需求。按 worker 划分写区域，按 `context` 提供的实际容量和对齐使用 TCM，
 并在需要时使用已规划的外部切片。调度选择与实际绑定采用同一份容量计算，包含足够的尾部读写范围。
-执行器在运行前分配中间张量，并按所有运行 Item 的最大需求保留一块对齐工作区。
-`Run` 从执行器借用这块空间，按本次地址构造 kernel 参数。Item 的所有 worker 返回后，
-该空间才能用于下一项。常量准备只在单次执行期间持有工作区。
+执行器在运行前分配中间张量。同一执行层的各 Item 分别借用独立的对齐工作区切片，
+每个切片容纳该 Item 的共享部分和所有 worker 的私有部分。`Run` 根据本次切片的起始地址构造 kernel 参数。
+切片只能在层间同步后复用，整个工作区按各层对齐后总量的最大值分配。常量准备只在单次执行期间持有工作区。
 
 worker 应按互斥的逻辑输出范围工作。完整归约域、输出尾块和无任务 worker 也要考虑。
 同一个 Item 内若用 barrier 交接数据，所有参与的 worker 按同一阶段到达 barrier。
-图执行器还在相邻 Item 之间同步。单 worker 的常量准备路径使用可独立运行的计算逻辑。
+多 worker 前向执行沿分支深度优先调度，仅把由同一直接前驱同时放行的 Item 放入同一层。
+执行器只在相邻执行层之间同步。同层的下一个 Item 可以在其他 worker 完成当前 Item 前开始，
+因此算子间的数据依赖须由 PIR 输入输出明确表达。单 worker 的常量准备路径使用可独立运行的计算逻辑。
 [执行器工作区](../src/backend/default/spine_default_graph_executor.cc) ·
-[共享工作区测试](../test/backend/default/runtime/shared_workspace_test.cc)
+[执行分层与工作区测试](../test/backend/default/runtime/default_tensor_layout_test.cc)
 
 ### 量化与数值契约
 
