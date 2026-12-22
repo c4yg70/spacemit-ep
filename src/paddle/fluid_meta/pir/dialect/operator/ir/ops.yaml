@@ -197,6 +197,14 @@
   backward: exp_grad
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
   traits: pir::UnaryElementWiseTrait
+- op: expm1
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, str precision="float")
+  output: Tensor(out)
+  infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
+  kernel: {func: expm1}
+  inplace: (x -> out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+  traits: pir::UnaryElementWiseTrait
 - op: mish
   args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, str precision="float")
   output: Tensor(out)
@@ -673,6 +681,14 @@
   kernel: {func: log}
   inplace: (x -> out)
   backward: log_grad
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+  traits: pir::UnaryElementWiseTrait
+- op: log1p
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, str precision="float")
+  output: Tensor(out)
+  infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
+  kernel: {func: log1p}
+  inplace: (x -> out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
   traits: pir::UnaryElementWiseTrait
 - op: log_softmax

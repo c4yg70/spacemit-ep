@@ -138,7 +138,9 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Sigmoid",                            "pd_op.sigmoid"                 },
         { "Tanh",                               "pd_op.tanh"                    },
         { "Exp",                                "pd_op.exp"                     },
+        { "Expm1",                              "pd_op.expm1"                   },
         { "Log",                                "pd_op.log"                     },
+        { "Log1p",                              "pd_op.log1p"                   },
         { "RSqrt", "pd_op.rsqrt" },
         { "Sqrt",                               "pd_op.sqrt"                    },
         { "Abs",                                "pd_op.abs"                     },
@@ -1047,6 +1049,14 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
         SPINE_EXPECT(onnxruntime::spacemit::ResolveThresholdedRelu(node, &alpha),
                      "Unsupported ThresholdedRelu schema or geometry at {}", node.Name());
         attrs["alpha"] = ::pir::FloatAttribute::get(ctx, alpha);
+    }
+    if (pd_op_name == "pd_op.expm1") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveExpm1(node), "Unsupported Expm1 schema or geometry at {}",
+                     node.Name());
+    }
+    if (pd_op_name == "pd_op.log1p") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveLog1p(node), "Unsupported Log1p schema or geometry at {}",
+                     node.Name());
     }
 
     if (pd_op_name == "pd_op.bitwise_left_shift" || pd_op_name == "pd_op.bitwise_right_shift") {

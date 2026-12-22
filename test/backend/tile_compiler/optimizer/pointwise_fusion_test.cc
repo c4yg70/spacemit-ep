@@ -50,10 +50,10 @@ TEST(OptimizerPointwiseFusion, ConsumerAndNativeEncodingSetsStayIndependent) {
     for (const auto * name : { "relu", "leaky_relu", "hard_sigmoid", "sigmoid", "elu", "abs", "erf", "tanh" }) {
         check(name, true, false, false, true);
     }
-    for (const auto * name : { "celu", "selu",       "sqrt",     "rsqrt",           "neg",  "exp",
-                               "log",  "reciprocal", "softplus", "softsign",        "sin",  "cos",
-                               "tan",  "sinh",       "cosh",     "floor",           "ceil", "round",
-                               "sign", "mish",       "shrink",   "thresholded_relu" }) {
+    for (const auto * name :
+         { "celu",  "selu",       "sqrt",     "rsqrt",    "neg",  "exp",  "expm1",  "log",
+           "log1p", "reciprocal", "softplus", "softsign", "sin",  "cos",  "tan",    "sinh",
+           "cosh",  "floor",      "ceil",     "round",    "sign", "mish", "shrink", "thresholded_relu" }) {
         check(name, true, false, false, false);
     }
     for (const auto * name : { "add", "multiply" }) {
@@ -84,11 +84,30 @@ TEST(OptimizerPointwiseFusion, AxisPropagationAndLoweringHaveDifferentBoundaries
         EXPECT_EQ(op->axis_rule, rule);
         EXPECT_EQ(op->tile_elementwise, tile);
     };
-    for (const auto * name : { "tanh",  "sigmoid", "relu",         "abs",        "exp",
-                               "round", "sign",    "mish",         "shrink",     "thresholded_relu",
-                               "clip",  "swish",   "hard_sigmoid", "hard_swish", "gelu",
-                               "erf",   "sqrt",    "log",          "neg",        "softplus",
-                               "sin",   "cos" }) {
+    for (const auto * name : { "tanh",
+                               "sigmoid",
+                               "relu",
+                               "abs",
+                               "exp",
+                               "expm1",
+                               "round",
+                               "sign",
+                               "mish",
+                               "shrink",
+                               "thresholded_relu",
+                               "clip",
+                               "swish",
+                               "hard_sigmoid",
+                               "hard_swish",
+                               "gelu",
+                               "erf",
+                               "sqrt",
+                               "log",
+                               "log1p",
+                               "neg",
+                               "softplus",
+                               "sin",
+                               "cos" }) {
         check(name, PointwiseFamily::kUnary, 1, AxisRule::kPreserve, true);
     }
     for (const auto * name : { "leaky_relu", "elu", "celu", "selu", "rsqrt", "reciprocal", "softsign", "tan", "sinh",
@@ -130,12 +149,14 @@ TEST(OptimizerPointwiseFusion, LoweringPreservesUnaryAndBinaryTokens) {
              { "neg",              "Neg"             },
              { "softplus",         "Softplus"        },
              { "log",              "Log"             },
+             { "log1p",            "Log1p"           },
              { "erf",              "Erf"             },
              { "sqrt",             "Sqrt"            },
              { "tanh",             "Tanh"            },
              { "sigmoid",          "Sigmoid"         },
              { "relu",             "Relu"            },
              { "exp",              "Exp"             },
+             { "expm1",            "Expm1"           },
              { "round",            "Round"           },
              { "sign",             "Sign"            },
              { "mish",             "Mish"            },

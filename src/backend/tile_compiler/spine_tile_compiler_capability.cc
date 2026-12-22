@@ -377,6 +377,12 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op, const framework:
         return ::onnxruntime::spacemit::ResolveShrink(op) && op.Input(0).Dim() == op.Output(0).Dim() &&
                HasStaticPositiveRank4Shape(op.Output(0).Dim(), op.Output(0).Type());
     }
+    if (op.OpType() == "Expm1") {
+        return ::onnxruntime::spacemit::ResolveExpm1(op) && SupportsFloatPrimitive(op, false);
+    }
+    if (op.OpType() == "Log1p") {
+        return ::onnxruntime::spacemit::ResolveLog1p(op) && SupportsFloatPrimitive(op, false);
+    }
     if (op.OpType() == "Add" || op.OpType() == "Sub" || op.OpType() == "Mul" || op.OpType() == "Div") {
         if (op.InputCount() != 2U || op.OutputCount() != 1U || !op.InputPtr(0) || !op.InputPtr(1) || !op.OutputPtr(0)) {
             return false;
@@ -514,10 +520,12 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
         // decompositions executable when their intermediates are observable.
         "Abs",
         "Exp",
+        "Expm1",
         "Round",
         "Sign",
         "Shrink",
         "Log",
+        "Log1p",
         "Neg",
         "Softplus",
         "Sin",

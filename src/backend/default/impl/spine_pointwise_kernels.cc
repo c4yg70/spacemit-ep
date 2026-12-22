@@ -136,6 +136,10 @@ template <typename T> Unary2DFunction UnaryKernel(Ns ns, U op) {
             return &ext::scalar::spe_unary_2d<T, T, U::Floor>;
         case U::Ceil:
             return &ext::scalar::spe_unary_2d<T, T, U::Ceil>;
+        case U::Expm1:
+            return &ext::scalar::spe_unary_2d<T, T, U::Expm1>;
+        case U::Log1p:
+            return &ext::scalar::spe_unary_2d<T, T, U::Log1p>;
         default:
             SPINE_THROW_INVALID_ARGUMENT("unavailable Default unary 2D instance");
     }
