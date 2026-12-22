@@ -1,8 +1,8 @@
 # Shared runtime utilities linked into libspacemit_core.so.
 set(TARGET_NAME spacemit_core_common)
 
-# Keep runtime sources explicit. The engine-only spine_memory_planner is
-# compiled by spine_utils and must not enter the standalone core DSO.
+# Keep runtime sources explicit so only core-safe files enter
+# libspacemit_core.so.
 add_library(${TARGET_NAME} STATIC profiling.cc core.cc ohos_float16_rtti.cc
                                   sha256.cc)
 spine_configure_core_target(${TARGET_NAME})

@@ -39,7 +39,6 @@ option(SPACEMIT_EP_BUILD_DUMP_IO_TENSOR "build dump io tensor" ON)
 option(SPACEMIT_EP_KERNEL_DEBUG_PROFILE "build kernel debug profile" ON)
 option(SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
        "build kernel debug profile with more details" OFF)
-option(SPACEMIT_EP_BUILD_WITH_MEMORY_OPT "build with memory optimization" ON)
 option(SPACEMIT_EP_BUILD_WITH_LLAMACPP "build with llamacpp" OFF)
 option(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
        "build with in-process MLIR (spine-mlir) lowering" OFF)

@@ -28,14 +28,13 @@ JSON 库不进入 Core。
 | `include/spacemit_ep_core.h` | `spacemit::core` | 公开的 `SpineTensorDesc`、DLPack 类型和数据类型宽度及键值辅助函数 |
 
 NPY 张量转储使用 `src/utils/cnpy.{h,cc}`，由图处理库链接的 `spine_utils` 提供，不属于独立 Core 或其 JIT 工具包。
-基于 Abseil 的内存规划器位于 `src/core/spine_memory_planner.{h,cc}`，属于 `spacemit::storage` 命名空间，仍编入引擎的 `spine_utils` 归档，不进入独立运行时或其 JIT 工具包。
 
 该层通过自动检查限制依赖范围。
 
 * 允许依赖 C/C++ 标准库、pthread/rt/atomic/dl、fmt 及 外部 `libspert.so.1`。
 * 禁止依赖 onnxruntime、absl、Paddle、onnx/protobuf 和 glog/gflags。
 
-审查边界时，检查 `src/core/` 内运行时核心代码是否引入禁止项或仅供引擎使用的规划器头文件。
+审查边界时，检查 `src/core/` 内运行时核心代码是否引入禁止项。
 使用 `nm -D -C` 查看 `libspacemit_core.so` 定义及引用的动态符号。
 `-C` 可还原 C++ 名称，便于识别 `absl::` 等命名空间。
 

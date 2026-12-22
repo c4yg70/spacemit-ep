@@ -85,8 +85,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
   foreach(
     _option
     SPACEMIT_EP_KERNEL_DEBUG_PROFILE SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
-    SPACEMIT_EP_BUILD_WITH_MEMORY_OPT SPINE_KERNEL_ENABLE_RVV
-    SPINE_KERNEL_ENABLE_IME1 SPINE_KERNEL_ENABLE_IME2)
+    SPINE_KERNEL_ENABLE_RVV SPINE_KERNEL_ENABLE_IME1 SPINE_KERNEL_ENABLE_IME2)
     list(APPEND _spine_device_args "-D${_option}:BOOL=${${_option}}")
   endforeach()
   # Source overrides may share read-only downloads, never a dependency's build.
@@ -164,8 +163,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
     foreach(
       _option
       SPACEMIT_EP_KERNEL_DEBUG_PROFILE SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
-      SPACEMIT_EP_BUILD_WITH_MEMORY_OPT SPINE_KERNEL_ENABLE_RVV
-      SPINE_KERNEL_ENABLE_IME1 SPINE_KERNEL_ENABLE_IME2)
+      SPINE_KERNEL_ENABLE_RVV SPINE_KERNEL_ENABLE_IME1 SPINE_KERNEL_ENABLE_IME2)
       list(APPEND _spine_ohos_args "-D${_option}:BOOL=${${_option}}")
     endforeach()
     foreach(_dep DLPACK FMT)

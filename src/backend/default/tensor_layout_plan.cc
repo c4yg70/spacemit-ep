@@ -10,6 +10,8 @@
 
 namespace spacemit::operator_impl {
 namespace {
+constexpr uint32_t kNoValue = UINT32_MAX;
+
 core::SpineDims Shape(pir::Value value) {
     return common::vectorize<int64_t>(value.type().dyn_cast<pir::DenseTensorType>().dims());
 }
@@ -40,6 +42,9 @@ bool SingletonViewPath(pir::Value source, pir::Value destination) {
 }  // namespace
 
 pir::Value TensorLayoutPlan::Root(pir::Value value) const {
+    if (analyzed_) {
+        return values_.at(root_ids_.at(value_index_.at(value)));
+    }
     while (recipes_.at(value).parent) {
         value = recipes_.at(value).parent;
     }
@@ -69,7 +74,8 @@ bool TensorLayoutPlan::Disjoint(pir::Value a, pir::Value b) const {
         }
         for (auto y = b; recipes_.at(y).parent; y = recipes_.at(y).parent) {
             const auto & right = recipes_.at(y);
-            if (left.partition == right.partition && left.section != right.section) {
+            if (left.partition_id != SIZE_MAX && left.partition_id == right.partition_id &&
+                left.section != right.section) {
                 return true;
             }
         }
@@ -189,8 +195,8 @@ bool TensorLayoutPlan::Valid() const {
     return true;
 }
 
-void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult & imported) {
-    SPINE_EXPECT(recipes_.empty(), "Default tensor layouts are analyzed once");
+void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult & imported, bool parallel_stages) {
+    SPINE_EXPECT(!analyzed_, "Default tensor layouts are analyzed once");
     outputs_       = imported.outputs;
     const auto add = [&](pir::Value value) {
         if (value && recipes_.emplace(value, Recipe{}).second) {
@@ -245,35 +251,42 @@ void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult
         if (!rank || (axis != 0 && axis != rank - 1)) {
             continue;
         }
+        const size_t                               saved_partitions = partition_specs_.size();
         std::vector<std::pair<pir::Value, Recipe>> saved;
         const auto                                 assign = [&](pir::Value changed, Recipe next) {
             auto & current = recipes_.at(changed);
             saved.emplace_back(changed, std::move(current));
             current = std::move(next);
         };
-        bool                    admitted = true;
-        std::vector<pir::Value> prefix;
+        bool admitted = true;
         if (split) {
+            const size_t  pid = partition_specs_.size();
+            PartitionSpec spec{ op, axis, {} };
+            spec.sections.reserve(op->num_results());
             for (uint32_t i = 0; i < op->num_results(); ++i) {
                 const auto output = op->result(i);
-                assign(output, { value, output, prefix, op, axis, i });
-                prefix.push_back(output);
+                spec.sections.push_back(output);
+                assign(output, { value, output, pid, axis, i });
             }
+            partition_specs_.push_back(std::move(spec));
         } else {
-            // Rejoining an existing complete partition needs no relocation.
+            // Rejoining an existing complete partition needs no relocation or new PartitionSpec.
             const auto & first  = recipes_.at(op->operand_source(0));
-            bool         rejoin = first.axis == axis && first.section == 0 && first.partition &&
-                          first.partition->name() == "pd_op.split" &&
-                          first.partition->num_results() == op->num_operands();
+            bool         rejoin = first.axis == axis && first.section == 0 && first.partition_id != SIZE_MAX &&
+                          partition_specs_[first.partition_id].op->name() == "pd_op.split" &&
+                          partition_specs_[first.partition_id].sections.size() == op->num_operands();
             for (uint32_t i = 0; rejoin && i < op->num_operands(); ++i) {
                 const auto & part = recipes_.at(op->operand_source(i));
-                rejoin            = part.partition == first.partition && part.section == i;
+                rejoin            = part.partition_id == first.partition_id && part.section == i;
             }
             if (rejoin) {
                 auto next   = recipes_.at(value);
                 next.parent = first.parent;
                 assign(value, std::move(next));
             } else {
+                const size_t  pid = partition_specs_.size();
+                PartitionSpec spec{ op, axis, {} };
+                spec.sections.reserve(op->num_operands());
                 std::unordered_set<pir::Value> moved;
                 for (uint32_t i = 0; i < op->num_operands(); ++i) {
                     const auto input = op->operand_source(i), root = Root(input);
@@ -282,8 +295,11 @@ void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult
                         admitted = false;
                         break;
                     }
-                    assign(root, { value, input, prefix, op, axis, i });
-                    prefix.push_back(input);
+                    spec.sections.push_back(input);
+                    assign(root, { value, input, pid, axis, i });
+                }
+                if (admitted) {
+                    partition_specs_.push_back(std::move(spec));
                 }
             }
         }
@@ -293,6 +309,7 @@ void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult
                 recipes_.at(it->first) = std::move(it->second);
             }
             aliases_.erase(op);
+            partition_specs_.resize(saved_partitions);
         }
     }
     std::unordered_map<pir::Value, size_t> indices;
@@ -305,23 +322,104 @@ void TensorLayoutPlan::Analyze(const cinn::tile_compiler::SpineGraphImportResult
         groups_[it->second].members.push_back(value);
     }
     BuildStages();
-    // A last-use input stays live through every write in its stage. Views
-    // inherit their owner's lifetime from the actual reads and writes.
+    // A last-use input stays live through every write in its epoch (stage when
+    // parallel_stages, sequential op index when workers == 1).
+    op_epochs_.assign(operations_.size(), SIZE_MAX);
+    size_t next_epoch = 0;
     for (size_t stage = 0; stage < stages_.size(); ++stage) {
         for (auto index : stages_[stage]) {
-            const auto * op = operations_[index];
+            const size_t epoch = parallel_stages ? stage : next_epoch++;
+            op_epochs_[index]  = epoch;
+            const auto * op    = operations_[index];
             for (auto value : op->operands_source()) {
                 if (value) {
-                    groups_[indices.at(Root(value))].end = stage + 1;
+                    auto & group = groups_[indices.at(Root(value))];
+                    group.end    = std::max(group.end, epoch + 1);
                 }
             }
             for (auto value : op->results()) {
                 auto & group = groups_[indices.at(Root(value))];
-                group.begin  = std::min(group.begin, stage);
-                group.end    = stage + 1;
+                group.begin  = std::min(group.begin, epoch);
+                group.end    = std::max(group.end, epoch + 1);
             }
         }
     }
+    lifetime_epochs_ = parallel_stages ? stages_.size() : next_epoch;
+    FreezeRecipes();
+}
+
+void TensorLayoutPlan::FreezeRecipes() {
+    SPINE_EXPECT(values_.size() < kNoValue && partition_specs_.size() < kNoValue,
+                 "Default tensor layout index exceeds 32-bit range");
+    const size_t n = values_.size();
+    value_index_.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        value_index_.emplace(values_[i], static_cast<uint32_t>(i));
+    }
+
+    // Parent-only topological order: slice_shape supplies PIR dimensions only,
+    // never a physical layout dependency.
+    std::vector<uint32_t> parent_ids(n, kNoValue);
+    for (size_t i = 0; i < n; ++i) {
+        const auto & recipe = recipes_.at(values_[i]);
+        if (recipe.parent) {
+            parent_ids[i] = value_index_.at(recipe.parent);
+        }
+    }
+    std::vector<uint8_t>  visited(n, 0);
+    std::vector<uint32_t> order;
+    order.reserve(n);
+    std::vector<uint32_t> chain;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (visited[i]) {
+            continue;
+        }
+        chain.clear();
+        for (uint32_t cur = i; cur != kNoValue && !visited[cur]; cur = parent_ids[cur]) {
+            chain.push_back(cur);
+        }
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            visited[*it] = 1;
+            order.push_back(*it);
+        }
+    }
+
+    root_ids_.resize(n);
+    std::vector<uint32_t> partition_remap(partition_specs_.size(), kNoValue);
+    compiled_recipes_.reserve(n);
+    for (uint32_t id : order) {
+        const uint32_t pid = parent_ids[id];
+        root_ids_[id]      = (pid == kNoValue) ? id : root_ids_[pid];
+        const auto & src   = recipes_.at(values_[id]);
+
+        CompiledRecipe compiled;
+        compiled.value_id  = id;
+        compiled.parent_id = pid;
+        compiled.root_id   = root_ids_[id];
+        compiled.axis      = src.axis;
+        if (src.parent && src.axis >= 0) {
+            compiled.slice_shape_id = value_index_.at(src.slice_shape);
+            compiled.section_index  = static_cast<uint32_t>(src.section);
+            uint32_t & mapped       = partition_remap[src.partition_id];
+            if (mapped == kNoValue) {
+                mapped                 = static_cast<uint32_t>(compiled_partitions_.size());
+                const auto &      spec = partition_specs_[src.partition_id];
+                CompiledPartition cp;
+                cp.axis = spec.axis;
+                cp.section_value_ids.reserve(spec.sections.size());
+                for (auto sec_val : spec.sections) {
+                    cp.section_value_ids.push_back(value_index_.at(sec_val));
+                }
+                compiled_partitions_.push_back(std::move(cp));
+            }
+            compiled.partition_id = mapped;
+        }
+        compiled_recipes_.push_back(compiled);
+    }
+
+    analyzed_ = true;
+    recipes_.clear();
+    partition_specs_.clear();
 }
 
 void TensorLayoutPlan::BuildStages() {
@@ -391,12 +489,11 @@ const TensorLayoutPlan::Resolved & TensorLayoutPlan::ResolveOne(
             SPINE_EXPECT(parent.layout.TryReshape(Shape(value), DType(value), result.layout),
                          "Default resolved view violates its compiled mapping");
         } else {
-            int64_t start = 0;
-            for (auto section : recipe.prefix) {
-                start = TensorLayout::Add(start, Shape(section).at(recipe.axis));
+            const auto & sections = partition_specs_[recipe.partition_id].sections;
+            int64_t      start    = 0;
+            for (size_t i = 0; i < recipe.section; ++i) {
+                start = TensorLayout::Add(start, Shape(sections[i]).at(recipe.axis));
             }
-            // For singleton first axes the normalized pitch may omit an outer
-            // gap, but the only nonempty section starts at zero in that case.
             const auto pitch = parent.layout.strides.at(recipe.axis);
             result.offset    = TensorLayout::Add(result.offset, TensorLayout::Multiply(start, pitch));
             TensorLayout slice(Shape(recipe.slice_shape), DType(value), parent.layout.strides.data());
@@ -407,17 +504,54 @@ const TensorLayoutPlan::Resolved & TensorLayoutPlan::ResolveOne(
     return cache.emplace(value, std::move(result)).first->second;
 }
 
-std::unordered_map<pir::Value, TensorLayoutPlan::Resolved> TensorLayoutPlan::Resolve() const {
-    std::unordered_map<pir::Value, Resolved> resolved;
-    for (auto value : values_) {
-        ResolveOne(value, resolved);
+void TensorLayoutPlan::Resolve(std::vector<Resolved> & out) const {
+    SPINE_EXPECT(analyzed_, "Default tensor layouts must be analyzed before resolving");
+    out.resize(values_.size());
+
+    // Precompute exclusive prefix sums once per admitted Split/Concat partition.
+    std::vector<std::vector<int64_t>> prefixes(compiled_partitions_.size());
+    for (size_t p = 0; p < compiled_partitions_.size(); ++p) {
+        const auto & cp = compiled_partitions_[p];
+        auto &       px = prefixes[p];
+        px.resize(cp.section_value_ids.size());
+        int64_t acc = 0;
+        for (size_t i = 0; i < cp.section_value_ids.size(); ++i) {
+            px[i] = acc;
+            acc   = TensorLayout::Add(acc, Shape(values_[cp.section_value_ids[i]]).at(cp.axis));
+        }
     }
-    for (const auto & [value, result] : resolved) {
-        const auto & owner = resolved.at(result.root);
+
+    for (const auto & r : compiled_recipes_) {
+        const auto value = values_[r.value_id];
+        const auto dtype = DType(value);
+        const auto shape = Shape(value);
+        auto &     dst   = out[r.value_id];
+        if (r.parent_id == kNoValue) {
+            dst = { value, TensorLayout(shape, dtype), 0 };
+            continue;
+        }
+        const auto & parent = out[r.parent_id];
+        dst.root            = parent.root;
+        dst.offset          = parent.offset;
+        if (r.axis < 0) {
+            SPINE_EXPECT(parent.layout.TryReshape(shape, dtype, dst.layout),
+                         "Default resolved view violates its compiled mapping");
+        } else {
+            const auto start = prefixes[r.partition_id][r.section_index];
+            const auto pitch = parent.layout.strides.at(r.axis);
+            dst.offset       = TensorLayout::Add(dst.offset, TensorLayout::Multiply(start, pitch));
+            TensorLayout slice(Shape(values_[r.slice_shape_id]), dtype, parent.layout.strides.data());
+            SPINE_EXPECT(slice.TryReshape(shape, dtype, dst.layout),
+                         "Default producer cannot represent its compiled destination slice");
+        }
+    }
+
+    for (const auto & r : compiled_recipes_) {
+        const auto & result = out[r.value_id];
+        const auto & owner  = out[r.root_id];
         SPINE_EXPECT(
             result.layout.span == 0 || TensorLayout::Add(result.offset, result.layout.span) <= owner.layout.span,
             "Default tensor slice exceeds its storage owner");
     }
-    return resolved;
 }
 }  // namespace spacemit::operator_impl

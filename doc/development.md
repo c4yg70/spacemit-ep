@@ -157,7 +157,6 @@ git -C thirdparty/spine-kernel status --short
 | `SPACEMIT_EP_BUILD_DUMP_IO_TENSOR` | `ON` | 启用 IO 张量导出功能 |
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE` | `ON` | 启用内核调试 Profile |
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL` | `OFF` | 启用详细 Profile |
-| `SPACEMIT_EP_BUILD_WITH_MEMORY_OPT` | `ON` | 启用内存复用优化 |
 | `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR` | `OFF` | 在 x86 主机构建中启用可选 MLIR 后端 |
 | `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 集成 llama.cpp LLM 引擎 |
 
@@ -226,7 +225,7 @@ cases='DefaultPartition.*:DefaultExecutionStages.*:DefaultShapeCache.*:RuntimeMe
 | [DefaultPartition](../test/backend/default/runtime/default_tensor_layout_test.cc) | 编译返回时所有副本共享常量。静态副本已有输出形状和存储，动态副本能在失败后恢复而不重复打包。 |
 | [DefaultShapeCache](../test/backend/default/runtime/default_tensor_layout_test.cc) | 第二个输入变化也要换计划。验证 LRU、扩容后旧签名的地址、相同输出宽度下的不同 padding 和独立的共享算子状态。 |
 | [DefaultExecutionStages](../test/backend/default/runtime/default_tensor_layout_test.cc) | 检查深度优先分支顺序、共享直接前驱的同层执行、多输入汇合、同层存储隔离、动态形状、重复输出重绑和协作算子异常退出。 |
-| [RuntimeMemoryPlan](../test/backend/default/runtime/runtime_memory_plan_test.cc) | 检查生命周期复用、空分配和块边界。将位置应用到新的描述符，并拒绝跨度或生命周期变化。 |
+| [RuntimeMemoryPlan](../test/backend/default/runtime/runtime_memory_plan_test.cc) | 检查单 Arena 离线多策略排布、高水位几何扩容、拓扑身份校验、零字节与溢出边界。 |
 | [DefaultOperatorManager](../test/backend/default/runtime/operator_manager_test.cc) | 检查首次类型组合、后续目标和槽位不变性、调度资源变化及绑定失败后的不可执行状态。 |
 | [OperatorReshapeShapeDerived](../test/backend/default/operator/tensor/slice_test.cc) | 在地址和形状相同时只改形状向量的值，检查输出元数据。非法目标应使本次形状准备失败，后续合法请求应能重建。 |
 

@@ -213,7 +213,6 @@ session = ort.InferenceSession("model.onnx", sess_options=options)
 | `SPACEMIT_EP_BUILD_DUMP_IO_TENSOR` | `ON` | 编译算子 I/O 调试导出支持。 |
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE` | `ON` | 编译内核调试 Profile 支持。 |
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL` | `OFF` | 编译更详细的内核 Profile 支持。 |
-| `SPACEMIT_EP_BUILD_WITH_MEMORY_OPT` | `ON` | 启用内存复用优化。 |
 | `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 构建基于 llama.cpp 的引擎。需要 `LLAMACPP_INSTALL_DIR`。 |
 | `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR` | `OFF` | 编译可选 MLIR 后端。 |
 | `SPACEMIT_BUILD_OHOS` | `OFF` | OpenHarmony 构建的链接选项及 `ccpkg/lib/riscv64_ohos` 布局。 |

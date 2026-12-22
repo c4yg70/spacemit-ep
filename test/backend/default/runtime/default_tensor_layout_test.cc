@@ -6,6 +6,7 @@
 #include "backend/default/runtime_memory_plan.h"
 #include "backend/default/spine_default_graph_executor.h"
 #include "backend/default/tensor_layout.h"
+#include "backend/default/tensor_layout_plan.h"
 #include "backend/spine_executor_factory.h"
 #include "core/core.h"
 #include "framework/constant_buffer.h"
@@ -1141,8 +1142,11 @@ TEST(DefaultExecutionStages, IndependentWorkspacesFollowCachedShapes) {
             ASSERT_GT(item.WorkspaceBytes(), 0u);
             bytes += utils::ceil_align<size_t>(item.WorkspaceBytes(), SPINE_CACHE_LINE);
         }
-        capacity = std::max(capacity, bytes);
-        EXPECT_EQ(executor.WorkspaceBytes(), capacity);
+        EXPECT_EQ(executor.WorkspaceBytes(), bytes);
+        EXPECT_LE(executor.WorkspaceBytes(), executor.TemporaryBytes());
+        EXPECT_LE(executor.TemporaryBytes(), executor.ArenaCapacityBytes());
+        EXPECT_GE(executor.ArenaCapacityBytes(), capacity);
+        capacity = executor.ArenaCapacityBytes();
         executor.BindOutputs({ &y.view });
         ASSERT_TRUE(executor.Predict().ok());
         for (int64_t i = 0; i < y.Count(); ++i) {
@@ -1150,7 +1154,7 @@ TEST(DefaultExecutionStages, IndependentWorkspacesFollowCachedShapes) {
         }
         y.ExpectGuards();
     }
-    EXPECT_EQ(executor.ShapeCacheHits(), 2u);  // Both widths are revisited after the workspace grows.
+    EXPECT_EQ(executor.ShapeCacheHits(), 2u);  // Both widths are revisited after the unified arena grows.
 }
 
 TEST(DefaultExecutionStages, FailureCompletesSiblingCollectiveButStopsConsumers) {
@@ -1279,7 +1283,7 @@ TEST(DefaultTensorLayoutPlan, SequentialItemsShareOneExternalWorkspace) {
     size_t sum = 0, maximum = 0;
     size_t scratch_users = 0;
     for (size_t i = 0; i < native.OperatorCount(); ++i) {
-        const auto bytes = native.OperatorAt(i).WorkspaceBytes();
+        const auto bytes = utils::ceil_align<size_t>(native.OperatorAt(i).WorkspaceBytes(), SPINE_CACHE_LINE);
         if (bytes) {
             ++scratch_users;
             sum += bytes;
@@ -3735,6 +3739,466 @@ TEST(DefaultInternalLayout, SuffixNormalizationClipsBatchesAtAffineAndStatisticB
                 buffer->ExpectGuards();
             }
         }
+    }
+}
+
+TEST(DefaultExecutionStages, UnifiedArenaSharesStaggeredActivationAndWorkspace) {
+    // Stage 0: Neg -> large A [0, 2)
+    // Stage 1: ReduceSum -> tiny B [1, 3) (A dies at epoch 2)
+    // Stage 2: Softmax on B -> external y, with workspace W [2, 3)
+    // Disjoint A and W share the same unified arena so TemporaryBytes < align(A) + align(B) + align(W).
+    const auto dtype = core::dtype::kFloat32;
+    const Dims big{ 64, 64 };
+    const Dims small{ 1, 64 };
+    Builder    builder("staggered_activation_workspace");
+    builder.AddInput("x", big, dtype);
+    builder.AddTensor("a", big, dtype);
+    builder.AddTensor("b", small, dtype);
+    builder.AddOutput("y", small, dtype);
+    builder.AddNode("neg", "Neg", { "x" }, { "a" });
+    auto & reduce = builder.AddNode("reduce", "ReduceMean", { "a" }, { "b" });
+    reduce.SetSinceVersion(13);
+    reduce.AddAttribute("axes", Dims{ 0 });
+    reduce.AddAttribute("keepdims", 1);
+    auto & softmax = builder.AddNode("softmax", "Softmax", { "b" }, { "y" });
+    softmax.SetSinceVersion(13);
+    softmax.AddAttribute("axis", 1);
+
+    Buffer x(dtype, big), y(dtype, small);
+    for (int64_t i = 0; i < x.Count(); ++i) {
+        x.Set(i, static_cast<double>(i % 7) - 3.0);
+    }
+    auto         executor = CompileGraph(builder.Build(),
+                                         {
+                                     { "x", &x }
+    },
+                                         {});
+    const auto & native   = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    const size_t a_bytes  = utils::ceil_align<size_t>(big[0] * big[1] * sizeof(float), SPINE_CACHE_LINE);
+    const size_t b_bytes  = utils::ceil_align<size_t>(small[0] * small[1] * sizeof(float), SPINE_CACHE_LINE);
+    const size_t ws_bytes = native.WorkspaceBytes();
+    ASSERT_GT(ws_bytes, 0u);
+    EXPECT_EQ(native.TemporaryBytes(), b_bytes + std::max(a_bytes, ws_bytes));
+    EXPECT_LT(native.TemporaryBytes(), a_bytes + b_bytes + ws_bytes);
+    EXPECT_EQ(native.ArenaCapacityBytes(), native.TemporaryBytes());
+
+    executor->BindOutputs({ &y.view });
+    ASSERT_TRUE(executor->Predict().ok());
+    double sum_exp = 0.0;
+    for (int64_t c = 0; c < 64; ++c) {
+        double col_mean = 0.0;
+        for (int64_t r = 0; r < 64; ++r) {
+            col_mean += -x.Get(r * 64 + c);
+        }
+        col_mean /= 64.0;
+        sum_exp += std::exp(col_mean);
+    }
+    for (int64_t c = 0; c < 64; ++c) {
+        double col_mean = 0.0;
+        for (int64_t r = 0; r < 64; ++r) {
+            col_mean += -x.Get(r * 64 + c);
+        }
+        col_mean /= 64.0;
+        EXPECT_NEAR(y.Get(c), std::exp(col_mean) / sum_exp, 1e-5);
+    }
+    y.ExpectGuards();
+}
+
+TEST(DefaultExecutionStages, SingleWorkerReusesSiblingWorkspaceAndPreservesStages) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("single_worker_parallel_softmax");
+    builder.AddInput("x", { 6, 32 }, dtype);
+    builder.AddTensor("a", { 3, 32 }, dtype);
+    builder.AddTensor("b", { 3, 32 }, dtype);
+    auto & split = builder.AddNode("split", "Split", { "x" }, { "a", "b" });
+    split.AddAttribute("axis", 0);
+    split.AddAttribute("split", Dims{ 3, 3 });
+    for (const std::string name : { "a", "b" }) {
+        builder.AddTensor(name + "_rows", { 3, 32 }, dtype);
+        auto & op = builder.AddNode(name + "_softmax", "Softmax", { name }, { name + "_rows" });
+        op.SetSinceVersion(13);
+        op.AddAttribute("axis", 1);
+    }
+    builder.AddOutput("y", { 3, 32 }, dtype);
+    builder.AddNode("join", "Add", { "a_rows", "b_rows" }, { "y" });
+
+    const auto graph            = builder.Build();
+    const auto run_with_workers = [&](uint32_t workers) {
+        framework::SpineExecutorOptions rt;
+        rt.num_threads          = workers;
+        rt.core_arch_info.value = Options(workers).arch;
+        operator_impl::SpineDefaultGraphExecutor exec(std::make_unique<framework::SpineGraph>(*graph), rt);
+        exec.Compile();
+        EXPECT_EQ(exec.ExecutionStages().size(), 2u);
+        EXPECT_EQ(exec.ExecutionStages().front().size(), 2u);
+
+        Buffer x(dtype, { 6, 32 }), y(dtype, { 3, 32 });
+        for (int64_t i = 0; i < y.Count(); ++i) {
+            x.Set(i, 0);
+            x.Set(i + y.Count(), i % 32 == 0 ? 1 : 0);
+        }
+        exec.BindInputs({ &x.view });
+        exec.PrepareForRun();
+        exec.BindOutputs({ &y.view });
+        EXPECT_TRUE(exec.Predict().ok());
+        for (int64_t i = 0; i < y.Count(); ++i) {
+            EXPECT_NEAR(y.Get(i), 1. / 32 + std::exp(x.Get(i + y.Count())) / (31 + std::exp(1.)), 1e-5);
+        }
+        y.ExpectGuards();
+        const size_t ws0 =
+            utils::ceil_align<size_t>(exec.OperatorAt(exec.ExecutionStages()[0][0]).WorkspaceBytes(), SPINE_CACHE_LINE);
+        const size_t ws1 =
+            utils::ceil_align<size_t>(exec.OperatorAt(exec.ExecutionStages()[0][1]).WorkspaceBytes(), SPINE_CACHE_LINE);
+        return std::tuple{ exec.TemporaryBytes(), exec.WorkspaceBytes(), ws0, ws1 };
+    };
+
+    const auto [temp1, ws_stat1, ws1_0, ws1_1] = run_with_workers(1);
+    const auto [temp2, ws_stat2, ws2_0, ws2_1] = run_with_workers(2);
+    const size_t act_bytes                     = utils::ceil_align<size_t>(3 * 32 * sizeof(float), SPINE_CACHE_LINE);
+    ASSERT_GT(ws1_0, 0u);
+    ASSERT_EQ(ws1_0, ws1_1);
+    ASSERT_GT(ws2_0, 0u);
+    ASSERT_EQ(ws2_0, ws2_1);
+    // Single worker packs sibling workspaces sequentially (2*A + W); two workers keep them concurrent (2*A + 2*W).
+    EXPECT_EQ(ws_stat1, ws1_0);
+    EXPECT_EQ(temp1, 2 * act_bytes + ws1_0);
+    EXPECT_EQ(ws_stat2, ws2_0 + ws2_1);
+    EXPECT_EQ(temp2, 2 * act_bytes + ws2_0 + ws2_1);
+}
+
+TEST(DefaultExecutionStages, SingleWorkerReusesExpiredSiblingActivations) {
+    // Stage 0: Neg(x) -> a [64, 64] (big, zero workspace)
+    // Stage 1: ReduceMean(a, axis=0) -> p [1, 64] (tiny, zero workspace)
+    // Stage 2 (two direct children of p, both zero workspace):
+    //   op0: Add(a, p) -> y0 [64, 64]  (external output; last use of a!)
+    //   op1: Add(x, p) -> big_b [64, 64] (big internal activation!)
+    // Stage 3: Relu(big_b) -> y1 [64, 64] (external output)
+    // Under workers == 2 (stage epochs), a [0,3) and big_b [2,4) overlap -> 2*big + tiny.
+    // Under workers == 1 (op-sequential epochs), a [0,3) dies before big_b [3,5) starts -> 1*big + tiny.
+    const auto dtype = core::dtype::kFloat32;
+    const Dims big{ 64, 64 };
+    const Dims tiny{ 1, 64 };
+    Builder    builder("single_worker_sibling_activation_reuse");
+    builder.AddInput("x", big, dtype);
+    builder.AddTensor("a", big, dtype);
+    builder.AddTensor("p", tiny, dtype);
+    builder.AddTensor("big_b", big, dtype);
+    builder.AddOutput("y0", big, dtype);
+    builder.AddOutput("y1", big, dtype);
+    builder.AddNode("neg", "Neg", { "x" }, { "a" });
+    auto & red = builder.AddNode("red", "ReduceMean", { "a" }, { "p" });
+    red.SetSinceVersion(13);
+    red.AddAttribute("axes", Dims{ 0 });
+    red.AddAttribute("keepdims", 1);
+    // SpineGraph's LIFO topological sort emits the later-added consumer of p (out0) first in Stage 2,
+    // so under workers == 1 out0 finishes and expires a before add_b allocates big_b.
+    builder.AddNode("add_b", "Add", { "x", "p" }, { "big_b" }).SetSinceVersion(13);
+    builder.AddNode("out0", "Add", { "a", "p" }, { "y0" }).SetSinceVersion(13);
+    builder.AddNode("out1", "Relu", { "big_b" }, { "y1" });
+
+    const auto graph            = builder.Build();
+    const auto run_with_workers = [&](uint32_t workers) {
+        framework::SpineExecutorOptions rt;
+        rt.num_threads          = workers;
+        rt.core_arch_info.value = Options(workers).arch;
+        operator_impl::SpineDefaultGraphExecutor exec(std::make_unique<framework::SpineGraph>(*graph), rt);
+        exec.Compile();
+        EXPECT_EQ(exec.ExecutionStages().size(), 4u);
+        EXPECT_EQ(exec.ExecutionStages()[2].size(), 2u);
+        EXPECT_EQ(exec.WorkspaceBytes(), 0u);
+        Buffer x(dtype, big), y0(dtype, big), y1(dtype, big);
+        for (int64_t i = 0; i < x.Count(); ++i) {
+            x.Set(i, static_cast<double>((i % 7) - 3) * 0.25);
+        }
+        exec.BindInputs({ &x.view });
+        exec.PrepareForRun();
+        exec.BindOutputs({ &y0.view, &y1.view });
+        EXPECT_TRUE(exec.Predict().ok());
+        std::vector<double> p_ref(64, 0.0);
+        for (int64_t c = 0; c < 64; ++c) {
+            for (int64_t r = 0; r < 64; ++r) {
+                p_ref[c] += -x.Get(r * 64 + c);
+            }
+            p_ref[c] /= 64.0;
+        }
+        for (int64_t r = 0; r < 64; ++r) {
+            for (int64_t c = 0; c < 64; ++c) {
+                const int64_t idx = r * 64 + c;
+                EXPECT_NEAR(y0.Get(idx), -x.Get(idx) + p_ref[c], 1e-4);
+                EXPECT_NEAR(y1.Get(idx), std::max(0.0, x.Get(idx) + p_ref[c]), 1e-4);
+            }
+        }
+        y0.ExpectGuards();
+        y1.ExpectGuards();
+        return exec.TemporaryBytes();
+    };
+
+    const size_t temp1  = run_with_workers(1);
+    const size_t temp2  = run_with_workers(2);
+    const size_t big_b  = utils::ceil_align<size_t>(64 * 64 * sizeof(float), SPINE_CACHE_LINE);
+    const size_t tiny_b = utils::ceil_align<size_t>(1 * 64 * sizeof(float), SPINE_CACHE_LINE);
+    EXPECT_EQ(temp1, big_b + tiny_b);
+    EXPECT_EQ(temp2, 2 * big_b + tiny_b);
+}
+
+TEST(DefaultExecutionStages, WorkspaceOnlyGraphPlacesWorkspaceAtZeroOffset) {
+    const auto dtype = core::dtype::kFloat32;
+    const Dims shape{ 4, 16 };
+    Builder    builder("workspace_only_softmax");
+    builder.AddInput("x", shape, dtype);
+    builder.AddOutput("y", shape, dtype);
+    auto & softmax = builder.AddNode("softmax", "Softmax", { "x" }, { "y" });
+    softmax.SetSinceVersion(13);
+    softmax.AddAttribute("axis", 1);
+
+    Buffer x(dtype, shape), y(dtype, shape);
+    for (int64_t i = 0; i < x.Count(); ++i) {
+        x.Set(i, i % 16 == 0 ? 1.0 : 0.0);
+    }
+    auto         executor = CompileGraph(builder.Build(),
+                                         {
+                                     { "x", &x }
+    },
+                                         {});
+    const auto & native   = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    ASSERT_GT(native.WorkspaceBytes(), 0u);
+    EXPECT_EQ(native.TemporaryBytes(), native.WorkspaceBytes());
+    EXPECT_EQ(native.ArenaCapacityBytes(), native.WorkspaceBytes());
+
+    executor->BindOutputs({ &y.view });
+    ASSERT_TRUE(executor->Predict().ok());
+    for (int64_t i = 0; i < y.Count(); ++i) {
+        EXPECT_NEAR(y.Get(i), std::exp(x.Get(i)) / (15 + std::exp(1.0)), 1e-5);
+    }
+    y.ExpectGuards();
+}
+
+TEST(DefaultTensorLayoutPlan, PrepareForRunRejectsOldArenaBorrowBeforeGrowth) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("reject_borrowed_old_arena");
+    builder.AddInput("w", { -1, 4 }, dtype);
+    builder.AddInput("x", { 1, 4 }, dtype);
+    builder.AddTensor("a", { -1, 4 }, dtype);
+    builder.AddOutput("y", { -1, 4 }, dtype);
+    builder.AddNode("relu", "Relu", { "w" }, { "a" });
+    builder.AddNode("add", "Add", { "a", "x" }, { "y" }).SetSinceVersion(13);
+
+    framework::SpineExecutorOptions rt;
+    rt.num_threads          = 2;
+    rt.core_arch_info.value = Options(2).arch;
+    operator_impl::SpineDefaultGraphExecutor executor(builder.Build(), rt);
+    executor.Compile();
+
+    Buffer w_small(dtype, { 4, 4 }), x(dtype, { 1, 4 }), y_small(dtype, { 4, 4 });
+    for (int64_t i = 0; i < w_small.Count(); ++i) {
+        w_small.Set(i, i + 1);
+    }
+    for (int64_t i = 0; i < x.Count(); ++i) {
+        x.Set(i, 2);
+    }
+    executor.BindInputs({ &w_small.view, &x.view });
+    executor.PrepareForRun();
+    executor.BindOutputs({ &y_small.view });
+    ASSERT_TRUE(executor.Predict().ok());
+
+    void * const old_internal = FindItem(executor, "pd_op.relu").GetOutput(0).data;
+    const size_t old_cap      = executor.ArenaCapacityBytes();
+    ASSERT_NE(old_internal, nullptr);
+    ASSERT_GT(old_cap, 0u);
+    // Larger frame would grow & free the old arena; borrowing old_internal for x must be rejected first.
+    Buffer w_big(dtype, { 256, 4 }), y_big(dtype, { 256, 4 });
+    for (int64_t i = 0; i < w_big.Count(); ++i) {
+        w_big.Set(i, 1);
+    }
+    DLTensor borrowed_x = x.view;
+    borrowed_x.data     = old_internal;
+    executor.BindInputs({ &w_big.view, &borrowed_x });
+    EXPECT_THROW(executor.PrepareForRun(), std::exception);
+    // Logical metrics stay consistent (both 0 when not ready) while retained capacity remains intact.
+    EXPECT_EQ(executor.TemporaryBytes(), 0u);
+    EXPECT_EQ(executor.WorkspaceBytes(), 0u);
+    EXPECT_EQ(executor.ArenaCapacityBytes(), old_cap);
+    // Retrying without rebinding must still reject (old arena kept intact) and Predict stays unauthorized.
+    EXPECT_THROW(executor.PrepareForRun(), std::exception);
+    EXPECT_THROW((void) executor.Predict(), std::exception);
+
+    // Rebinding the original signature restores readiness without reallocation.
+    executor.BindInputs({ &w_small.view, &x.view });
+    executor.PrepareForRun();
+    EXPECT_GT(executor.TemporaryBytes(), 0u);
+    EXPECT_EQ(executor.ArenaCapacityBytes(), old_cap);
+
+    // Rebinding the larger valid input grows and executes cleanly.
+    executor.BindInputs({ &w_big.view, &x.view });
+    executor.PrepareForRun();
+    EXPECT_GT(executor.TemporaryBytes(), 0u);
+    EXPECT_GE(executor.ArenaCapacityBytes(), executor.TemporaryBytes());
+    executor.BindOutputs({ &y_big.view });
+    ASSERT_TRUE(executor.Predict().ok());
+    for (int64_t i = 0; i < y_big.Count(); ++i) {
+        EXPECT_EQ(y_big.Get(i), 3.0);
+    }
+}
+
+TEST(DefaultTensorLayoutPlan, DynamicShapeCacheEvictionRestoresAliasesAndWorkspaces) {
+    // Cache bucket = 2, sequence A -> B -> A -> C -> B with dynamic Split alias offsets + Softmax workspace.
+    // A(rows=4) -> B(rows=32, grows arena) -> A(hit #1) -> C(rows=16, evicts B) -> B(miss, redispatches & reuses arena).
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("dynamic_cache_alias_workspace");
+    builder.AddInput("x", { -1, 16 }, dtype);
+    builder.AddTensor("u", { -1, 16 }, dtype);
+    builder.AddTensor("p", { -1, 6 }, dtype);
+    builder.AddTensor("q", { -1, 10 }, dtype);
+    builder.AddTensor("sp", { -1, 6 }, dtype);
+    builder.AddTensor("sq", { -1, 10 }, dtype);
+    builder.AddOutput("y", { -1, 16 }, dtype);
+    builder.AddNode("relu", "Relu", { "x" }, { "u" });
+    auto & split = builder.AddNode("split", "Split", { "u" }, { "p", "q" });
+    split.AddAttribute("axis", -1);
+    split.AddAttribute("split", Dims{ 6, 10 });
+    auto & sm0 = builder.AddNode("sm0", "Softmax", { "p" }, { "sp" });
+    sm0.SetSinceVersion(13);
+    sm0.AddAttribute("axis", 1);
+    auto & sm1 = builder.AddNode("sm1", "Softmax", { "q" }, { "sq" });
+    sm1.SetSinceVersion(13);
+    sm1.AddAttribute("axis", 1);
+    builder.AddNode("concat", "Concat", { "sp", "sq" }, { "y" }).AddAttribute("axis", -1);
+
+    framework::SpineExecutorOptions rt;
+    rt.num_threads          = 2;
+    rt.core_arch_info.value = Options(2).arch;
+    operator_impl::SpineDefaultExecutorOptions opts;
+    opts.shape_bucket_size = 2;
+    operator_impl::SpineDefaultGraphExecutor executor(builder.Build(), rt, opts);
+    executor.Compile();
+
+    size_t                                        peak_cap = 0;
+    const std::vector<std::pair<int64_t, size_t>> seq{
+        { 4,  0 },
+        { 32, 0 },
+        { 4,  1 },
+        { 16, 1 },
+        { 32, 1 },
+    };
+    for (size_t step = 0; step < seq.size(); ++step) {
+        const auto [rows, expected_hits] = seq[step];
+        SCOPED_TRACE(step);
+        Buffer x(dtype, { rows, 16 }), y(dtype, { rows, 16 });
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t c = 0; c < 16; ++c) {
+                x.Set(r * 16 + c, (c == 0 || c == 6) ? static_cast<double>((r + step) % 3) : 0.0);
+            }
+        }
+        executor.BindInputs({ &x.view });
+        executor.PrepareForRun();
+        EXPECT_EQ(executor.ShapeCacheHits(), expected_hits);
+        EXPECT_GT(executor.WorkspaceBytes(), 0u);
+        EXPECT_GE(executor.ArenaCapacityBytes(), peak_cap);
+        peak_cap = executor.ArenaCapacityBytes();
+        executor.BindOutputs({ &y.view });
+        ASSERT_TRUE(executor.Predict().ok());
+        // Verify Split aliases u at +0 and +6*sizeof(float).
+        const auto & split_item = FindItem(executor, "pd_op.split");
+        EXPECT_EQ(split_item.GetOutput(0).data, FindItem(executor, "pd_op.relu").GetOutput(0).data);
+        EXPECT_EQ(split_item.GetOutput(1).data,
+                  static_cast<uint8_t *>(split_item.GetOutput(0).data) + 6 * sizeof(float));
+        for (int64_t r = 0; r < rows; ++r) {
+            const double e0 = std::exp(std::max(0.0, x.Get(r * 16)));
+            const double e6 = std::exp(std::max(0.0, x.Get(r * 16 + 6)));
+            for (int64_t c = 0; c < 6; ++c) {
+                EXPECT_NEAR(y.Get(r * 16 + c), (c == 0 ? e0 : 1.0) / (e0 + 5.0), 1e-5);
+            }
+            for (int64_t c = 0; c < 10; ++c) {
+                EXPECT_NEAR(y.Get(r * 16 + 6 + c), (c == 0 ? e6 : 1.0) / (e6 + 9.0), 1e-5);
+            }
+        }
+        y.ExpectGuards();
+    }
+}
+
+TEST(DefaultTensorLayoutPlan, NonRootExactReshapeOutputAndRejectedRejoinPreserveSemantics) {
+    // 1) Non-root exact reshape exported as graph output: producer writes directly to external y.
+    {
+        const auto dtype = core::dtype::kFloat32;
+        Builder    builder("non_root_reshape_output");
+        builder.AddInput("x", { 6 }, dtype);
+        builder.AddTensor("u", { 6 }, dtype);
+        builder.AddInitializer("shape", { 2 }, core::dtype::kInt64);
+        builder.AddOutput("y", { 2, 3 }, dtype);
+        builder.AddNode("relu", "Relu", { "x" }, { "u" });
+        builder.AddNode("reshape", "Reshape", { "u", "shape" }, { "y" }).SetSinceVersion(14);
+        Buffer x(dtype, { 6 }), shape(core::dtype::kInt64, { 2 }), y(dtype, { 2, 3 });
+        shape.Set(0, 2);
+        shape.Set(1, 3);
+        for (int64_t i = 0; i < 6; ++i) {
+            x.Set(i, i + 1);
+        }
+        auto executor = CompileGraph(builder.Build(),
+                                     {
+                                         { "x", &x }
+        },
+                                     { { "shape", &shape } });
+        executor->BindOutputs({ &y.view });
+        ASSERT_TRUE(executor->Predict().ok());
+        EXPECT_EQ(FindItem(*executor, "pd_op.relu").GetOutput(0).data, y.view.data);
+        for (int64_t i = 0; i < 6; ++i) {
+            EXPECT_EQ(y.Get(i), i + 1);
+        }
+    }
+
+    // 2) Borrowed input -> Split -> Concat -> output (rejoin rejected because output cannot alias borrowed input).
+    // Verify directly on TensorLayoutPlan (without frontend Split+Concat folding) that Split stays admitted
+    // with exact slice offsets while Concat falls back to materialization without corrupting partition_specs_.
+    {
+        const auto dtype = core::dtype::kFloat32;
+        Builder    builder("borrowed_split_concat_rejoin_rejected");
+        builder.AddInput("x", { 2, 5 }, dtype);
+        builder.AddTensor("p", { 2, 2 }, dtype);
+        builder.AddTensor("q", { 2, 3 }, dtype);
+        builder.AddOutput("y", { 2, 5 }, dtype);
+        auto & split = builder.AddNode("split", "Split", { "x" }, { "p", "q" });
+        split.AddAttribute("axis", -1);
+        split.AddAttribute("split", Dims{ 2, 3 });
+        builder.AddNode("concat", "Concat", { "p", "q" }, { "y" }).AddAttribute("axis", -1);
+
+        auto                            imported = cinn::tile_compiler::SpineGraphImporter::Import(*builder.Build());
+        operator_impl::TensorLayoutPlan plan;
+        plan.Analyze(imported, /*parallel_stages=*/true);
+
+        const pir::Operation * split_op  = nullptr;
+        const pir::Operation * concat_op = nullptr;
+        for (auto & op : *imported.program->block()) {
+            if (op.name() == "pd_op.split") {
+                split_op = &op;
+            } else if (op.name() == "pd_op.concat") {
+                concat_op = &op;
+            }
+        }
+        ASSERT_NE(split_op, nullptr);
+        ASSERT_NE(concat_op, nullptr);
+        EXPECT_TRUE(plan.AliasOnly(split_op));
+        EXPECT_FALSE(plan.AliasOnly(concat_op));
+
+        std::vector<operator_impl::TensorLayoutPlan::Resolved> resolved;
+        plan.Resolve(resolved);
+        const auto & values        = plan.Values();
+        const auto   find_resolved = [&](pir::Value v) -> const operator_impl::TensorLayoutPlan::Resolved & {
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (values[i] == v) {
+                    return resolved[i];
+                }
+            }
+            SPINE_THROW_EX("missing value in TensorLayoutPlan");
+        };
+        const auto & res_p = find_resolved(split_op->result(0));
+        const auto & res_q = find_resolved(split_op->result(1));
+        const auto & res_y = find_resolved(concat_op->result(0));
+        EXPECT_EQ(res_p.root, imported.inputs[0]);
+        EXPECT_EQ(res_p.offset, 0);
+        EXPECT_EQ(res_q.root, imported.inputs[0]);
+        EXPECT_EQ(res_q.offset, static_cast<int64_t>(2 * sizeof(float)));
+        EXPECT_EQ(res_y.root, concat_op->result(0));
+        EXPECT_NE(res_y.root, imported.inputs[0]);
     }
 }
 }  // namespace
