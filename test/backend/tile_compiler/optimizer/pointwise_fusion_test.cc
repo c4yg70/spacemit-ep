@@ -50,8 +50,10 @@ TEST(OptimizerPointwiseFusion, ConsumerAndNativeEncodingSetsStayIndependent) {
     for (const auto * name : { "relu", "leaky_relu", "hard_sigmoid", "sigmoid", "elu", "abs", "erf", "tanh" }) {
         check(name, true, false, false, true);
     }
-    for (const auto * name : { "celu", "selu", "sqrt", "rsqrt", "neg", "exp", "log", "reciprocal", "softplus",
-                               "softsign", "sin", "cos", "tan", "sinh", "cosh", "floor", "ceil" }) {
+    for (const auto * name : { "celu", "selu",       "sqrt",     "rsqrt",           "neg",  "exp",
+                               "log",  "reciprocal", "softplus", "softsign",        "sin",  "cos",
+                               "tan",  "sinh",       "cosh",     "floor",           "ceil", "round",
+                               "sign", "mish",       "shrink",   "thresholded_relu" }) {
         check(name, true, false, false, false);
     }
     for (const auto * name : { "add", "multiply" }) {
@@ -80,8 +82,11 @@ TEST(OptimizerPointwiseFusion, AxisPropagationAndLoweringHaveDifferentBoundaries
         EXPECT_EQ(op->axis_rule, rule);
         EXPECT_EQ(op->tile_elementwise, tile);
     };
-    for (const auto * name : { "tanh", "sigmoid", "relu", "abs", "exp", "clip", "swish", "hard_sigmoid", "hard_swish",
-                               "gelu", "erf", "sqrt", "log", "neg", "softplus", "sin", "cos" }) {
+    for (const auto * name : { "tanh",  "sigmoid", "relu",         "abs",        "exp",
+                               "round", "sign",    "mish",         "shrink",     "thresholded_relu",
+                               "clip",  "swish",   "hard_sigmoid", "hard_swish", "gelu",
+                               "erf",   "sqrt",    "log",          "neg",        "softplus",
+                               "sin",   "cos" }) {
         check(name, PointwiseFamily::kUnary, 1, AxisRule::kPreserve, true);
     }
     for (const auto * name : { "leaky_relu", "elu", "celu", "selu", "rsqrt", "reciprocal", "softsign", "tan", "sinh",
@@ -115,24 +120,29 @@ TEST(OptimizerPointwiseFusion, LoweringPreservesUnaryAndBinaryTokens) {
     using namespace cinn::backends;
     // GeluTanh is a lowered variant tag. It must never become an extra PIR op.
     for (const auto & [name, token] : std::initializer_list<std::pair<const char *, const char *>>{
-             { "abs",          "Abs"         },
-             { "sin",          "Sin"         },
-             { "cos",          "Cos"         },
-             { "neg",          "Neg"         },
-             { "softplus",     "Softplus"    },
-             { "log",          "Log"         },
-             { "erf",          "Erf"         },
-             { "sqrt",         "Sqrt"        },
-             { "tanh",         "Tanh"        },
-             { "sigmoid",      "Sigmoid"     },
-             { "relu",         "Relu"        },
-             { "exp",          "Exp"         },
-             { "clip",         "Clip"        },
-             { "swish",        "Swish"       },
-             { "hard_sigmoid", "HardSigmoid" },
-             { "hard_swish",   "HardSwish"   },
-             { "gelu",         "GeluErf"     },
-             { "gelu_tanh",    "GeluTanh"    }
+             { "abs",              "Abs"             },
+             { "sin",              "Sin"             },
+             { "cos",              "Cos"             },
+             { "neg",              "Neg"             },
+             { "softplus",         "Softplus"        },
+             { "log",              "Log"             },
+             { "erf",              "Erf"             },
+             { "sqrt",             "Sqrt"            },
+             { "tanh",             "Tanh"            },
+             { "sigmoid",          "Sigmoid"         },
+             { "relu",             "Relu"            },
+             { "exp",              "Exp"             },
+             { "round",            "Round"           },
+             { "sign",             "Sign"            },
+             { "mish",             "Mish"            },
+             { "shrink",           "Shrink"          },
+             { "thresholded_relu", "ThresholdedRelu" },
+             { "clip",             "Clip"            },
+             { "swish",            "Swish"           },
+             { "hard_sigmoid",     "HardSigmoid"     },
+             { "hard_swish",       "HardSwish"       },
+             { "gelu",             "GeluErf"         },
+             { "gelu_tanh",        "GeluTanh"        }
     }) {
         EXPECT_EQ(SpeUnaryOpEnum(std::string("pd_op.") + name), std::string("spe_unary_op::") + token);
     }
