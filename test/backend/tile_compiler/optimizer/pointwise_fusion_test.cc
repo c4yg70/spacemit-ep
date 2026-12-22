@@ -50,8 +50,8 @@ TEST(OptimizerPointwiseFusion, ConsumerAndNativeEncodingSetsStayIndependent) {
     for (const auto * name : { "relu", "leaky_relu", "hard_sigmoid", "sigmoid", "elu", "abs", "erf", "tanh" }) {
         check(name, true, false, false, true);
     }
-    for (const auto * name : { "celu", "selu", "sqrt", "rsqrt", "neg", "log", "reciprocal", "softplus", "softsign",
-                               "sin", "cos", "tan", "sinh", "cosh", "floor", "ceil" }) {
+    for (const auto * name : { "celu", "selu", "sqrt", "rsqrt", "neg", "exp", "log", "reciprocal", "softplus",
+                               "softsign", "sin", "cos", "tan", "sinh", "cosh", "floor", "ceil" }) {
         check(name, true, false, false, false);
     }
     for (const auto * name : { "add", "multiply" }) {
@@ -61,8 +61,8 @@ TEST(OptimizerPointwiseFusion, ConsumerAndNativeEncodingSetsStayIndependent) {
     for (const auto * name : { "subtract", "divide", "pow" }) {
         check(name, false, true, false, false);
     }
-    for (const auto * name : { "exp", "geglu", "swiglu", "quantize_linear", "dequantize_linear", "requantize_linear",
-                               "cast", "copy", "logical_not", "logical_and", "logical_or", "logical_xor", "bitwise_not",
+    for (const auto * name : { "geglu", "swiglu", "quantize_linear", "dequantize_linear", "requantize_linear", "cast",
+                               "copy", "logical_not", "logical_and", "logical_or", "logical_xor", "bitwise_not",
                                "bitwise_and", "bitwise_or", "bitwise_xor", "gelu_tanh", "geglu_tanh", "unknown" }) {
         check(name, false, false, false, false);
     }

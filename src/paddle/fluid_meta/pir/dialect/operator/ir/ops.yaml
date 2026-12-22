@@ -173,7 +173,7 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   traits: paddle::dialect::ForwardOnlyTrait
 - op: exp
-  args: (Tensor x)
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, str precision="float")
   output: Tensor(out)
   infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
   kernel: {func: exp}
@@ -775,12 +775,30 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: ElementwiseInferMeta}
   kernel: {func: add}
-- op: add_n
+- op: sum_n
   args: (Tensor[] x)
   output: Tensor(out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: ElementwiseInferMeta}
-  kernel: {func: add_n}
+  kernel: {func: sum_n}
+- op: mean_n
+  args: (Tensor[] x)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+  infer_meta: {func: ElementwiseInferMeta}
+  kernel: {func: mean_n}
+- op: max_n
+  args: (Tensor[] x)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+  infer_meta: {func: ElementwiseInferMeta}
+  kernel: {func: max_n}
+- op: min_n
+  args: (Tensor[] x)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+  infer_meta: {func: ElementwiseInferMeta}
+  kernel: {func: min_n}
 - op: subtract
   args: (Tensor x, Tensor y, Tensor x_scale, Tensor x_zp, Tensor y_scale, Tensor y_zp, Tensor out_scale, Tensor out_zp, str precision="float")
   output: Tensor(out)

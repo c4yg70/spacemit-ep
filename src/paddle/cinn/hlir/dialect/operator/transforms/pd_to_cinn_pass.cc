@@ -736,30 +736,6 @@ class SplitWithNumOpPattern : public pir::OpRewritePattern<paddle::dialect::Spli
     }
 };
 
-class AddNOpPattern : public pir::OpRewritePattern<paddle::dialect::AddNOp> {
-  public:
-    using pir::OpRewritePattern<paddle::dialect::AddNOp>::OpRewritePattern;
-
-    bool MatchAndRewrite(paddle::dialect::AddNOp op, pir::PatternRewriter & rewriter) const override {
-        pir::CombineOp combine_op = CastDefinedTo<pir::CombineOp>(op, 0);
-        auto           input_ops  = combine_op.inputs();
-        auto           tmp        = input_ops[0];
-
-        for (size_t i = 1; i < input_ops.size(); ++i) {
-            tmp = rewriter.Build<paddle::dialect::AddOp>(tmp, input_ops[i]).result(0);
-        }
-
-        rewriter.ReplaceAllUsesWith(op.result(0), tmp);
-
-        rewriter.EraseOp(op);
-        if (combine_op->use_empty()) {
-            rewriter.EraseOp(combine_op);
-        }
-
-        return true;
-    }
-};
-
 class ExpandOpPattern : public pir::OpRewritePattern<paddle::dialect::ExpandOp> {
   public:
     using pir::OpRewritePattern<paddle::dialect::ExpandOp>::OpRewritePattern;
@@ -1076,7 +1052,6 @@ pir::RewritePatternSet PdOpToCinnOpPass::InitializePatterns(pir::IrContext * con
     ps.Add<PowOpPattern>(context);
     ps.Add<ConcatOpPattern>(context);
     ps.Add<SliceOpPattern>(context);
-    ps.Add<AddNOpPattern>(context);
     ps.Add<SplitWithNumOpPattern>(context);
     ps.Add<SplitOpPattern>(context);
     ps.Add<ExpandOpPattern>(context);

@@ -352,7 +352,7 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op, const framework:
     if (op.OpType() == "ConvTranspose") {
         return op.InputCount() >= 2 && op.Input(0).Dim().size() == 4 && ResolveConvTranspose(op);
     }
-    if (op.OpType() == "Neg" || op.OpType() == "Softplus") {
+    if (op.OpType() == "Exp" || op.OpType() == "Neg" || op.OpType() == "Softplus") {
         return (op.OpDomain().empty() || op.OpDomain() == "ai.onnx") && op.Attributes().empty() &&
                SupportsFloatPrimitive(op, false);
     }
@@ -484,6 +484,7 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
         // Guarded standalone primitives also keep unfused normalization/GELU
         // decompositions executable when their intermediates are observable.
         "Abs",
+        "Exp",
         "Log",
         "Neg",
         "Softplus",

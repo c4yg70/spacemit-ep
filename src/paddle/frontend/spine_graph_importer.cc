@@ -125,7 +125,10 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Mul",                                "pd_op.multiply"                },
         { "Div",                                "pd_op.divide"                  },
         { "Pow",                                "pd_op.pow"                     },
-        { "Sum",                                "pd_op.add_n"                   },
+        { "Sum",                                "pd_op.sum_n"                   },
+        { "Mean",                               "pd_op.mean_n"                  },
+        { "Max",                                "pd_op.max_n"                   },
+        { "Min",                                "pd_op.min_n"                   },
         { "PRelu",                              "pd_op.prelu"                   },
         { "SwiGLU",                             "pd_op.swiglu"                  },
         { "GeGLU",                              "pd_op.geglu"                   },
@@ -1004,6 +1007,12 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
         attrs["strides"] = array(steps);
         attrs.erase("steps");
         operands.resize(1);
+    }
+
+    if (pd_op_name == "pd_op.sum_n" || pd_op_name == "pd_op.mean_n" || pd_op_name == "pd_op.max_n" ||
+        pd_op_name == "pd_op.min_n") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveNaryElementwise(node),
+                     "Unsupported {} schema or geometry at {}", node.OpType(), node.Name());
     }
 
     if (pd_op_name == "pd_op.swiglu" || pd_op_name == "pd_op.geglu") {

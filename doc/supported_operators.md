@@ -75,7 +75,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Elu` | FP16/FP32 同型同形，保留 `alpha`，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Equal` | opset 7+ 无旧广播属性，两输入同型（FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64 或 BOOL），BOOL 输出，支持尾轴多向广播、动态维度、标量与空张量。 | — |
 | `Erf` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
-| `Exp` | — | — |
+| `Exp` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4，标准无属性 schema。 |
 | `Expand` | 不可变 INT64 `shape` 按尾轴广播，目标秩不超过输入秩。重复次数能在导入时确定的广播归一为 `pd_op.tile`，数据类型与 Tile 相同。 | — |
 | `Flatten` | FP16/FP32、INT8/UINT8、INT32 或 BOOL 同型。已知逻辑秩、轴在 `[-rank, rank]` 内，支持符号维度及标量输入 `axis=0`，输出为二维。 | FP16/FP32、INT8/UINT8、INT32 同型视图。输入需已知逻辑 rank，`axis` 可为负或等于 rank，按 ONNX 语义分别合并两段维度。 |
 | `Floor` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
@@ -105,7 +105,10 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `LSTM` | v7+。单向 forward、layout=0、默认激活、FP32/FP16 同型输入与输出。W/R 为常量，支持可选 bias、初始隐藏和细胞状态及三个可选输出。序列与 batch 维度可动态变化。输入投影降为普通 MatMul，FP16 时以 FP16 MatMul 计算、循环权重 R 保持 FP16 并走 FP16 `spe_mv`，门更新与细胞状态保持 FP32。暂不支持 sequence_lens、peephole、clip 和耦合门。 | — |
 | `MatMul` | 同型 FP16/FP32，A 至少二维。常量 B 为二维，运行时 B 至少二维且批次维右对齐广播。可融合满足编码条件的 INT8 QDQ，运行时 B 的融合使用 FP32 实域和逐张量编码。 | FP16/FP32，矩阵操作数 rank≥2。常量 rank-2 RHS 可预打包，并可参与符合条件的 有符号 INT8 QDQ 融合。运行时 RHS 要求两输入和输出同 rank、各 batch 维逐一相等，浮点计算。 |
 | `MatMulInteger` | opset 10+，A/B 为 INT8/UINT8（矩阵秩≥2，支持静态与动态维度及可选标量/逐通道零点），输出 INT32。独立算子须满足 FP32 精确累积范围；配合 `DynamicQuantizeLinear`、常量 INT8 权重及 `Cast(FP32)->Mul` 反量化缩放时可解除 FP32 精确范围限制，融合成精确 INT32 累积的 INT8 `matmul_mmt4d_constant`。 | — |
+| `Max` | opset 6+（opset 8+ 支持多向尾轴广播，opset 12+ 支持整数），支持 `N >= 1` 个同型输入（FP16/FP32 或全部 8 种整数类型），浮点遵循 PropagateNaN，支持动态维度、标量与空张量；导入为独立 `pd_op.max_n`。 | — |
 | `MaxPool` | 1D/2D/3D、仅值输出、`storage_order=0`、同型 FP16/FP32。支持膨胀、ceil mode、非对称填充，静态逐张量 INT8 QDQ 可保持编码传递。 | FP16/FP32，仅四维二维窗口、单输出，`ceil_mode=0`、`storage_order=0`，不提供索引。窗口需匹配目标构件。符合条件的逐张量 INT8 Q/DQ 保持整数编码。 |
+| `Mean` | opset 6+（opset 8+ 支持多向尾轴广播），支持 `N >= 1` 个同型 FP16/FP32 输入（FP16 按 FP32 累加求均），支持动态维度、标量与空张量；导入为独立 `pd_op.mean_n`。 | — |
+| `Min` | opset 6+（opset 8+ 支持多向尾轴广播，opset 12+ 支持整数），支持 `N >= 1` 个同型输入（FP16/FP32 或全部 8 种整数类型），浮点遵循 PropagateNaN，支持动态维度、标量与空张量；导入为独立 `pd_op.min_n`。 | — |
 | `Mul` | FP16/FP32、INT32/INT64 同型，按尾轴进行多向广播。浮点路径可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持右对齐广播，维度角色须兼容。符合条件的逐张量 有符号 INT8 QDQ 可融合。 |
 | `Neg` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4，标准无属性 schema。 |
 | `Not` | 输入与输出均为 BOOL 同形，支持动态维度、标量与空张量；非零字节按逻辑真取反输出 `0`/`1`。 | 输入与输出均为 BOOL 同形，静态正尺寸，rank 1–4。 |
@@ -139,7 +142,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `Sqrt` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Squeeze` | FP16/FP32、INT8/UINT8、INT32/INT64 或 BOOL 同型。axes 为属性或不可变输入，指定轴的运行时长度须为 1，支持动态维度和标量结果。 | FP16/FP32、INT8/UINT8、INT32 同型，输入/输出逻辑 rank≤4、静态正尺寸，可得逻辑标量。axes 属性或可折叠常量 INT64 轴向量，归一化后只能删除唯一的单例轴。省略或空 axes 删除所有单例轴。 |
 | `Sub` | FP16/FP32、INT32/INT64 同型，按尾轴进行多向广播。浮点路径可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持右对齐广播，维度角色须兼容。量化图中的计算保留浮点路径。 |
-| `Sum` | — | — |
+| `Sum` | opset 6+（opset 8+ 支持多向尾轴广播），支持 `N >= 1` 个同型 FP16/FP32 输入，支持动态维度、标量与空张量；导入为独立 `pd_op.sum_n`。 | — |
 | `SwiGLU` | opset 28+，`Swish(A) * B`，仅支持省略 `alpha` 或显式 `alpha=1.0`。A、B、Y 为同型 FP16/FP32，必须同形，支持已知秩的动态维度。 | 同样的类型、属性和同形要求，静态正尺寸，rank 1–4。 |
 | `Swish` | opset 24+ 同型同形 FP16/FP32，保留 `alpha`，可融合符合条件的逐张量 INT8 QDQ。 | **仅融合**匹配的 Sigmoid + Mul 子图。 |
 | `Tan` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |

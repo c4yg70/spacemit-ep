@@ -1541,6 +1541,62 @@ bool ResolveGlu(const ::spacemit::framework::SpineNode & node) {
            MatchesLogicalShape(y, shape) && MatchesLogicalShape(y, b.Dim());
 }
 
+bool IsNaryElementwiseOp(const std::string & op_type) {
+    return op_type == "Sum" || op_type == "Mean" || op_type == "Max" || op_type == "Min";
+}
+
+bool ResolveNaryElementwise(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    using namespace ::spacemit::framework;
+    const auto & op = node.OpType();
+    if (!IsNaryElementwiseOp(op) || (node.OpDomain() != kOnnxDomain && node.OpDomain() != kOnnxDomainAlias) ||
+        !node.Attributes().empty() || node.InputCount() == 0 || node.OutputCount() != 1 || !node.OutputPtr(0) ||
+        !node.Output(0).Exists()) {
+        return false;
+    }
+    const int since = node.SinceVersion();
+    if (since != 0 && since < 6) {
+        return false;
+    }
+    for (size_t i = 0; i < node.InputCount(); ++i) {
+        const auto * input = node.InputPtr(i);
+        if (!input || !input->Exists() || !input->HasKnownRank()) {
+            return false;
+        }
+    }
+    const auto elem_dtype = DTypeForCapability(node.Input(0));
+    const bool is_float   = elem_dtype == dtype::kFloat16 || elem_dtype == dtype::kFloat32;
+    const bool is_int     = IsElementwiseInteger(elem_dtype);
+    const bool allow_int  = (op == "Max" || op == "Min") && (since == 0 || since >= 12);
+    if (!is_float && !(allow_int && is_int)) {
+        return false;
+    }
+    if (DTypeForCapability(node.Output(0)) != elem_dtype) {
+        return false;
+    }
+    for (size_t i = 1; i < node.InputCount(); ++i) {
+        if (DTypeForCapability(node.Input(i)) != elem_dtype) {
+            return false;
+        }
+    }
+    if (since != 0 && since < 8) {
+        // ONNX opset 6-7 Sum/Mean/Max/Min require identical shapes without broadcasting.
+        const auto shape = node.Input(0).Dim();
+        if (shape.size() > ::common::DDim::kMaxRank || !MatchesLogicalShape(node.Output(0), shape)) {
+            return false;
+        }
+        for (size_t i = 1; i < node.InputCount(); ++i) {
+            const auto dims = node.Input(i).Dim();
+            if (dims.size() != shape.size() || !MatchesLogicalShape(node.Input(i), shape) ||
+                !MatchesLogicalShape(node.Output(0), dims)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return MatchesBroadcastOutput(node);
+}
+
 bool IsBitwiseOp(const std::string & op_type) {
     return op_type == "BitwiseNot" || op_type == "BitwiseAnd" || op_type == "BitwiseOr" || op_type == "BitwiseXor";
 }

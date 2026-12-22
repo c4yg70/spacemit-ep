@@ -321,6 +321,10 @@ bool SupportsUnaryFloat(const framework::SpineNode & node, const framework::Spin
            node.Output(0).Type() == node.Input(0).Type();
 }
 
+bool SupportsNaryElementwise(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveNaryElementwise(node);
+}
+
 bool SupportsBinaryArithmetic(const framework::SpineNode & node, const framework::SpineGraph &) {
     if (HasLegacyBinaryBroadcast(node) || node.InputCount() != 2 || !node.Input(1).Exists() ||
         node.OutputCount() != 1) {
@@ -706,6 +710,10 @@ const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapability
         { "Einsum",                           { &SupportsEinsum, DomainPolicy::kCustom }                },
         { "YoloDecode",                       { &SupportsYoloDecode, DomainPolicy::kCustom }            },
         { "Where",                            { &SupportsWhere, DomainPolicy::kCustom }                 },
+        { "Sum",                              { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
+        { "Mean",                             { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
+        { "Max",                              { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
+        { "Min",                              { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
         { "SwiGLU",                           { &SupportsGlu, DomainPolicy::kCustom }                   },
         { "GeGLU",                            { &SupportsGlu, DomainPolicy::kCustom }                   },
         { "Equal",                            { &SupportsCompare, DomainPolicy::kCustom }               },
@@ -750,6 +758,7 @@ const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapability
         { "Selu",                             { &SupportsUnaryFloat }                                   },
         { "Sqrt",                             { &SupportsUnaryFloat }                                   },
         { "Neg",                              { &SupportsUnaryFloat }                                   },
+        { "Exp",                              { &SupportsUnaryFloat }                                   },
         { "Log",                              { &SupportsUnaryFloat }                                   },
         { "Erf",                              { &SupportsUnaryFloat }                                   },
         { "Reciprocal",                       { &SupportsUnaryFloat }                                   },

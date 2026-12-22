@@ -129,6 +129,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"shape", Kind::kIntArray, true},
             {"dtype", Kind::kDataType},
             {"place", Kind::kPlace}};
+  if (op_name == "pd_op.exp")
+    return {{"precision", Kind::kString}};
   if (op_name == "pd_op.flatten")
     return {{"start_axis", Kind::kInt32},
             {"stop_axis", Kind::kInt32}};
@@ -1139,6 +1141,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.conv3d") return 9;
   if (op_name == "pd_op.data") return 0;
   if (op_name == "pd_op.empty") return 0;
+  if (op_name == "pd_op.exp") return 5;
   if (op_name == "pd_op.full") return 0;
   if (op_name == "pd_op.gather_nd") return 2;
   if (op_name == "pd_op.gather") return 2;
@@ -1349,7 +1352,10 @@ PD_DEFINE_GENERIC_OP(WhereOp, "where");
 PD_DEFINE_GENERIC_OP(GridSampleOp, "grid_sample");
 PD_DEFINE_GENERIC_OP(LayerNormOp, "layer_norm");
 PD_DEFINE_GENERIC_OP(AddOp, "add");
-PD_DEFINE_GENERIC_OP(AddNOp, "add_n");
+PD_DEFINE_GENERIC_OP(SumNOp, "sum_n");
+PD_DEFINE_GENERIC_OP(MeanNOp, "mean_n");
+PD_DEFINE_GENERIC_OP(MaxNOp, "max_n");
+PD_DEFINE_GENERIC_OP(MinNOp, "min_n");
 PD_DEFINE_GENERIC_OP(SubtractOp, "subtract");
 PD_DEFINE_GENERIC_OP(MultiplyOp, "multiply");
 PD_DEFINE_GENERIC_OP(DivideOp, "divide");
@@ -1501,7 +1507,10 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::WhereOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GridSampleOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LayerNormOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AddOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AddNOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SumNOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MeanNOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MaxNOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MinNOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SubtractOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MultiplyOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DivideOp)
@@ -1641,7 +1650,10 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(GridSampleOp) \
   X(LayerNormOp) \
   X(AddOp) \
-  X(AddNOp) \
+  X(SumNOp) \
+  X(MeanNOp) \
+  X(MaxNOp) \
+  X(MinNOp) \
   X(SubtractOp) \
   X(MultiplyOp) \
   X(DivideOp) \

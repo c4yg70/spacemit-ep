@@ -57,7 +57,7 @@ struct PointwiseOpDescriptor {
     X(tanh,         Tanh,        kPreserve, true,  true,  true,  false, true)            \
     X(floor,        Floor,       kSpecial,  true,  false, true,  false, false)           \
     X(ceil,         Ceil,        kSpecial,  true,  false, true,  false, false)           \
-    X(exp,          Exp,         kPreserve, false, true,  false, false, false)
+    X(exp,          Exp,         kPreserve, true,  true,  true,  false, false)
 
 // Binary columns: PIR suffix, opcode, Default QDQ, Tile QDQ, native QDQ.
 #define SPINE_POINTWISE_BINARY(X)             \

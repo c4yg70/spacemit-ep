@@ -16,13 +16,13 @@ constexpr float  kSeluAlpha = 1.5f, kSeluGamma = 1.125f;
 constexpr double kClipMin = -.75, kClipMax = 1.25;
 
 TEST(OperatorUnaryRegistry, RegistryExcludesTileOnlyAndLoweredVariantNames) {
-    for (const auto * name : { "relu", "leaky_relu", "hard_sigmoid", "hard_swish", "sigmoid",  "swish",    "gelu",
-                               "elu",  "celu",       "selu",         "clip",       "sqrt",     "rsqrt",    "abs",
-                               "neg",  "log",        "erf",          "reciprocal", "softplus", "softsign", "sin",
-                               "cos",  "tan",        "sinh",         "cosh",       "tanh",     "floor",    "ceil" }) {
+    for (const auto * name : { "relu", "leaky_relu", "hard_sigmoid", "hard_swish", "sigmoid",  "swish", "gelu", "elu",
+                               "celu", "selu",       "clip",         "sqrt",       "rsqrt",    "abs",   "neg",  "exp",
+                               "log",  "erf",        "reciprocal",   "softplus",   "softsign", "sin",   "cos",  "tan",
+                               "sinh", "cosh",       "tanh",         "floor",      "ceil" }) {
         EXPECT_TRUE(operator_impl::OperatorManager::Has(std::string("pd_op.") + name)) << name;
     }
-    for (const auto * name : { "pd_op.exp", "pd_op.gelu_tanh", "pd_op.unknown" }) {
+    for (const auto * name : { "pd_op.gelu_tanh", "pd_op.unknown" }) {
         EXPECT_FALSE(operator_impl::OperatorManager::Has(name)) << name;
     }
 }
@@ -45,6 +45,9 @@ std::vector<double> UnaryInputs(const std::string & op) {
             values[0] = 0;
         }
         return values;
+    }
+    if (op == "Exp") {
+        return { -3.0, -2.5, -2.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.125, 0.25, 0.5, 0.75, 1.0, 1.125, 1.25 };
     }
     if (op == "Tan" || op == "Sinh" || op == "Cosh") {
         const double        step = op == "Tan" ? .125 : .25;
@@ -117,6 +120,9 @@ double UnaryReference(const UnaryCase & test, double x) {
     }
     if (op == "Neg") {
         return -x;
+    }
+    if (op == "Exp") {
+        return std::exp(x);
     }
     if (op == "Log") {
         return std::log(x);
@@ -584,10 +590,10 @@ std::vector<UnaryCase> UnaryCases() {
     }) {
         for (const auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
             for (const auto * op :
-                 { "Relu", "LeakyRelu", "HardSigmoid", "HardSwish",  "Sigmoid",  "Swish",    "Gelu",
-                   "Elu",  "Celu",      "Selu",        "Clip",       "Sqrt",     "RSqrt",    "Abs",
-                   "Neg",  "Log",       "Erf",         "Reciprocal", "Softplus", "Softsign", "Sin",
-                   "Cos",  "Tan",       "Sinh",        "Cosh",       "Tanh",     "Floor",    "Ceil" }) {
+                 { "Relu", "LeakyRelu", "HardSigmoid", "HardSwish", "Sigmoid",  "Swish", "Gelu", "Elu",
+                   "Celu", "Selu",      "Clip",        "Sqrt",      "RSqrt",    "Abs",   "Neg",  "Exp",
+                   "Log",  "Erf",       "Reciprocal",  "Softplus",  "Softsign", "Sin",   "Cos",  "Tan",
+                   "Sinh", "Cosh",      "Tanh",        "Floor",     "Ceil" }) {
                 if (std::string_view(op) == "Gelu") {
                     for (const auto * domain : { "com.microsoft", "" }) {
                         cases.push_back({ op, "none", precision, shape, domain });

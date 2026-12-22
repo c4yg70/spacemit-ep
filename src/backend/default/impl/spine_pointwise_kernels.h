@@ -24,10 +24,12 @@ using LogicalUnary2DFunction  = decltype(&ext::scalar::spe_logical_unary_2d<ext:
 using LogicalBinary2DFunction = decltype(&ext::scalar::spe_logical_binary_2d<ext::spe_logical_op::And>);
 using BitwiseUnary2DFunction  = decltype(&ext::scalar::spe_bitwise_unary_2d<int32_t, ext::spe_bitwise_op::Not>);
 using BitwiseBinary2DFunction = decltype(&ext::scalar::spe_bitwise_binary_2d<int32_t, ext::spe_bitwise_op::And>);
+using Nary2DFunction          = decltype(&ext::scalar::spe_nary_2d<float, sk::spe_nary_op::Sum>);
 using Quantize2DFunction      = decltype(&ext::scalar::spe_quantize_2d<float, int8_t>);
 using Dequantize2DFunction    = decltype(&ext::scalar::spe_dequantize_2d<int8_t, float>);
 
 sk::spe_binary_op BinaryOperation(std::string_view kind);
+sk::spe_nary_op   NaryOperation(std::string_view kind);
 
 // Resolve only during dispatch initialization. Exact artifact selectors own
 // architecture fallback; these bindings preserve each extension's typed ABI.
@@ -41,6 +43,7 @@ LogicalUnary2DFunction  SelectLogicalUnary2D(uint64_t arch, ext::spe_logical_op 
 LogicalBinary2DFunction SelectLogicalBinary2D(uint64_t arch, ext::spe_logical_op op);
 BitwiseUnary2DFunction  SelectBitwiseUnary2D(uint64_t arch, DLDataType dtype, ext::spe_bitwise_op op);
 BitwiseBinary2DFunction SelectBitwiseBinary2D(uint64_t arch, DLDataType dtype, ext::spe_bitwise_op op);
+Nary2DFunction          SelectNary2D(uint64_t arch, DLDataType dtype, sk::spe_nary_op op);
 DLDataType              QuantizeDivisionDtype(const OperatorItem & item);
 Quantize2DFunction      SelectQuantize2D(uint64_t   arch,
                                          DLDataType input,
