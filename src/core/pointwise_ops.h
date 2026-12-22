@@ -71,6 +71,7 @@ struct PointwiseOpDescriptor {
     X(multiply, MUL,      true,  true,  true)  \
     X(divide,   DIV,      true,  false, false) \
     X(pow,      POW,      true,  false, false) \
+    X(mod,      ModFloor, true,  false, false) \
     X(prelu,    PReLU,    true,  false, true)  \
     X(geglu,    GegluErf, false, false, false) \
     X(swiglu,   Swiglu,   false, false, false)
@@ -80,11 +81,13 @@ struct PointwiseOpDescriptor {
     X(logical_and, And, 2, kBroadcast)     \
     X(logical_or,  Or,  2, kBroadcast)     \
     X(logical_xor, Xor, 2, kBroadcast)
-#define SPINE_POINTWISE_BITWISE(X)         \
-    X(bitwise_not, Not, 1, kPreserve)      \
-    X(bitwise_and, And, 2, kBroadcast)     \
-    X(bitwise_or,  Or,  2, kBroadcast)     \
-    X(bitwise_xor, Xor, 2, kBroadcast)
+#define SPINE_POINTWISE_BITWISE(X)                \
+    X(bitwise_not,         Not,        1, kPreserve)  \
+    X(bitwise_and,         And,        2, kBroadcast) \
+    X(bitwise_or,          Or,         2, kBroadcast) \
+    X(bitwise_xor,         Xor,        2, kBroadcast) \
+    X(bitwise_left_shift,  ShiftLeft,  2, kBroadcast) \
+    X(bitwise_right_shift, ShiftRight, 2, kBroadcast)
 
 inline constexpr PointwiseOpDescriptor kPointwiseOps[] = {
 #define UNARY_ROW(name, op, rule, def, tile, dq, tq, native) \

@@ -232,10 +232,11 @@ bool IsUnary(const std::string & n) {
 bool IsBinary(const std::string & n) {
     static const std::unordered_set<std::string> ops = {
         "pd_op.add",          "pd_op.subtract",     "pd_op.multiply",      "pd_op.divide",
-        "pd_op.pow",          "pd_op.elementwise_pow", "pd_op.prelu",
+        "pd_op.mod",          "pd_op.pow",          "pd_op.elementwise_pow", "pd_op.prelu",
         "pd_op.equal",        "pd_op.greater_than", "pd_op.greater_equal", "pd_op.less_than",
         "pd_op.less_equal",   "pd_op.logical_and",  "pd_op.logical_or",    "pd_op.logical_xor",
         "pd_op.bitwise_and",  "pd_op.bitwise_or",   "pd_op.bitwise_xor",
+        "pd_op.bitwise_left_shift", "pd_op.bitwise_right_shift",
     };
     return ops.count(n) > 0;
 }

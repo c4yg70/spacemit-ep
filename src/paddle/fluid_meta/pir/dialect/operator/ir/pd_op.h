@@ -371,6 +371,9 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.divide")
     return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.mod")
+    return {{"fmod", Kind::kInt32},
+            {"precision", Kind::kString}};
   if (op_name == "pd_op.einsum")
     return {{"equation", Kind::kString}};
   if (op_name == "pd_op.matmul")
@@ -1146,7 +1149,9 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.accuracy_check") return 2;
   if (op_name == "pd_op.atan2") return 2;
   if (op_name == "pd_op.bitwise_and") return 2;
+  if (op_name == "pd_op.bitwise_left_shift") return 2;
   if (op_name == "pd_op.bitwise_or") return 2;
+  if (op_name == "pd_op.bitwise_right_shift") return 2;
   if (op_name == "pd_op.bitwise_xor") return 2;
   if (op_name == "pd_op.conv1d") return 9;
   if (op_name == "pd_op.conv2d") return 9;
@@ -1211,6 +1216,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.subtract") return 8;
   if (op_name == "pd_op.multiply") return 8;
   if (op_name == "pd_op.divide") return 8;
+  if (op_name == "pd_op.mod") return 8;
   if (op_name == "pd_op.elementwise_pow") return 2;
   if (op_name == "pd_op.equal") return 2;
   if (op_name == "pd_op.not_equal") return 2;
@@ -1289,8 +1295,10 @@ PD_DEFINE_GENERIC_OP(ArgminOp, "argmin");
 PD_DEFINE_GENERIC_OP(AssignValue_Op, "assign_value_");
 PD_DEFINE_GENERIC_OP(Atan2Op, "atan2");
 PD_DEFINE_GENERIC_OP(BitwiseAndOp, "bitwise_and");
+PD_DEFINE_GENERIC_OP(BitwiseLeftShiftOp, "bitwise_left_shift");
 PD_DEFINE_GENERIC_OP(BitwiseNotOp, "bitwise_not");
 PD_DEFINE_GENERIC_OP(BitwiseOrOp, "bitwise_or");
+PD_DEFINE_GENERIC_OP(BitwiseRightShiftOp, "bitwise_right_shift");
 PD_DEFINE_GENERIC_OP(BitwiseXorOp, "bitwise_xor");
 PD_DEFINE_GENERIC_OP(CastOp, "cast");
 PD_DEFINE_GENERIC_OP(ConcatOp, "concat");
@@ -1382,6 +1390,7 @@ PD_DEFINE_GENERIC_OP(MinNOp, "min_n");
 PD_DEFINE_GENERIC_OP(SubtractOp, "subtract");
 PD_DEFINE_GENERIC_OP(MultiplyOp, "multiply");
 PD_DEFINE_GENERIC_OP(DivideOp, "divide");
+PD_DEFINE_GENERIC_OP(ModOp, "mod");
 PD_DEFINE_GENERIC_OP(ElementwisePowOp, "elementwise_pow");
 PD_DEFINE_GENERIC_OP(EqualOp, "equal");
 PD_DEFINE_GENERIC_OP(NotEqualOp, "not_equal");
@@ -1449,8 +1458,10 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ArgminOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AssignValue_Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Atan2Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseAndOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseLeftShiftOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseNotOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseOrOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseRightShiftOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseXorOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::CastOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ConcatOp)
@@ -1542,6 +1553,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MinNOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SubtractOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MultiplyOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DivideOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ModOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ElementwisePowOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::EqualOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::NotEqualOp)
@@ -1597,8 +1609,10 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(AssignValue_Op) \
   X(Atan2Op) \
   X(BitwiseAndOp) \
+  X(BitwiseLeftShiftOp) \
   X(BitwiseNotOp) \
   X(BitwiseOrOp) \
+  X(BitwiseRightShiftOp) \
   X(BitwiseXorOp) \
   X(CastOp) \
   X(ConcatOp) \
@@ -1690,6 +1704,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(SubtractOp) \
   X(MultiplyOp) \
   X(DivideOp) \
+  X(ModOp) \
   X(ElementwisePowOp) \
   X(EqualOp) \
   X(NotEqualOp) \

@@ -2123,5 +2123,131 @@ TEST(TileCompilerExtendedOps, RoundSignMishShrinkThresholdedReluExecutionAndCapa
     run_int_op.template operator()<uint16_t>(kUInt16, { 0, 1, 2, 3, 10, 100, 1000, 65535 });
 }
 
+TEST(TileCompilerExtendedOps, ModAndBitShiftExecutionAndCapability) {
+    using namespace ::spacemit::core::dtype;
+    uint64_t seed = 0x7C10ULL;
+
+    // Capability rejection checks
+    {
+        SpineGraphTestBuilder b("tc_bad_mod_float_fmod0");
+        b.AddInput("a", { 2, 4 }, kFloat32);
+        b.AddInput("b", { 2, 4 }, kFloat32);
+        b.AddOutput("y", { 2, 4 }, kFloat32);
+        auto & n = b.AddNode("m", "Mod", { "a", "b" }, { "y" });
+        n.SetSinceVersion(13);
+        n.AddAttribute("fmod", 0);
+        auto g = b.Build();
+        EXPECT_FALSE(SpineTileCompilerCapability::Support(*g->GetSpineNodes().front(), g.get()));
+    }
+    {
+        SpineGraphTestBuilder b("tc_bad_bitshift_signed");
+        b.AddInput("a", { 2, 4 }, kInt32);
+        b.AddInput("b", { 2, 4 }, kInt32);
+        b.AddOutput("y", { 2, 4 }, kInt32);
+        auto & n = b.AddNode("s", "BitShift", { "a", "b" }, { "y" });
+        n.SetSinceVersion(11);
+        n.AddAttribute("direction", std::string("LEFT"));
+        auto g = b.Build();
+        EXPECT_FALSE(SpineTileCompilerCapability::Support(*g->GetSpineNodes().front(), g.get()));
+    }
+
+    // Integer Mod (fmod=0 and fmod=1) on int32 and int8 with broadcast
+    for (int fmod : { 0, 1 }) {
+        SpineGraphTestBuilder b("tc_mod_i32");
+        b.AddInput("a", { 2, 4 }, kInt32);
+        b.AddInput("b", { 1, 4 }, kInt32);
+        b.AddOutput("y", { 2, 4 }, kInt32);
+        auto & n = b.AddNode("m", "Mod", { "a", "b" }, { "y" });
+        n.SetSinceVersion(13);
+        n.AddAttribute("fmod", fmod);
+        auto                       in_a = HostTensorBuffer::Make("a", kInt32, { 2, 4 });
+        auto                       in_b = HostTensorBuffer::Make("b", kInt32, { 1, 4 });
+        const std::vector<int32_t> av{ INT32_MIN, -7, -7, 7, 7, 0, INT32_MAX, -1 };
+        const std::vector<int32_t> bv{ -1, 3, -3, -3 };
+        WriteTyped(in_a, av);
+        WriteTyped(in_b, bv);
+        const auto out = ExecuteGraph(b.Build(), {}, { in_a, in_b }, 2, seed++);
+        const auto got = ReadTyped<int32_t>(out[0]);
+        ASSERT_EQ(got.size(), 8u);
+        for (size_t i = 0; i < 8; ++i) {
+            const int32_t x   = av[i];
+            const int32_t y   = bv[i % 4];
+            int32_t       ref = 0;
+            if (!(x == INT32_MIN && y == -1)) {
+                const int32_t rem = x % y;
+                ref               = (fmod == 0 && rem != 0 && ((rem < 0) != (y < 0))) ? rem + y : rem;
+            }
+            EXPECT_EQ(got[i], ref) << "fmod=" << fmod << " i=" << i;
+        }
+    }
+
+    // Float Mod (fmod=1) on F32 and F16 with broadcast
+    auto run_float_mod = [&]<typename T>(DLDataType dtype) {
+        SpineGraphTestBuilder b("tc_mod_float");
+        b.AddInput("a", { 2, 4 }, dtype);
+        b.AddInput("b", { 1, 4 }, dtype);
+        b.AddOutput("y", { 2, 4 }, dtype);
+        auto & n = b.AddNode("m", "Mod", { "a", "b" }, { "y" });
+        n.SetSinceVersion(13);
+        n.AddAttribute("fmod", 1);
+        auto           in_a = HostTensorBuffer::Make("a", dtype, { 2, 4 });
+        auto           in_b = HostTensorBuffer::Make("b", dtype, { 1, 4 });
+        std::vector<T> av{
+            static_cast<T>(-5.5f), static_cast<T>(-2.25f), static_cast<T>(7.5f),  static_cast<T>(4.25f),
+            static_cast<T>(-3.5f), static_cast<T>(0.0f),   static_cast<T>(1.25f), static_cast<T>(-0.5f)
+        };
+        std::vector<T> bv{ static_cast<T>(2.0f), static_cast<T>(-1.5f), static_cast<T>(2.5f), static_cast<T>(-2.0f) };
+        WriteTyped(in_a, av);
+        WriteTyped(in_b, bv);
+        const auto   out = ExecuteGraph(b.Build(), {}, { in_a, in_b }, 2, seed++);
+        const auto   got = ReadTyped<T>(out[0]);
+        const double tol = std::is_same_v<T, _spe_fp16_> ? 2e-3 : 1e-5;
+        ASSERT_EQ(got.size(), 8u);
+        for (size_t i = 0; i < 8; ++i) {
+            const float expected =
+                static_cast<float>(static_cast<T>(std::fmod(static_cast<float>(av[i]), static_cast<float>(bv[i % 4]))));
+            EXPECT_NEAR(static_cast<float>(got[i]), expected, tol);
+        }
+    };
+    run_float_mod.template operator()<float>(kFloat32);
+    run_float_mod.template operator()<_spe_fp16_>(kFloat16);
+
+    // BitShift LEFT & RIGHT on uint8, uint32, uint64 with broadcast & shift >= bitwidth
+    auto run_bitshift = [&]<typename T>(DLDataType dtype) {
+        constexpr unsigned kBits = sizeof(T) * 8;
+        for (const std::string dir : { "LEFT", "RIGHT" }) {
+            SpineGraphTestBuilder b("tc_bitshift_" + dir);
+            b.AddInput("a", { 2, 4 }, dtype);
+            b.AddInput("b", { 1, 4 }, dtype);
+            b.AddOutput("y", { 2, 4 }, dtype);
+            auto & n = b.AddNode("s", "BitShift", { "a", "b" }, { "y" });
+            n.SetSinceVersion(11);
+            n.AddAttribute("direction", dir);
+            auto           in_a = HostTensorBuffer::Make("a", dtype, { 2, 4 });
+            auto           in_b = HostTensorBuffer::Make("b", dtype, { 1, 4 });
+            std::vector<T> av{ static_cast<T>(0x01ULL), static_cast<T>(0xA5A5A5A5A5A5A5A5ULL),
+                               static_cast<T>(~0ULL),   static_cast<T>(1ULL << (kBits - 1)),
+                               static_cast<T>(0x5AULL), static_cast<T>(0xF0ULL),
+                               static_cast<T>(7ULL),    static_cast<T>(0ULL) };
+            std::vector<T> bv{ T(0), T(1), static_cast<T>(kBits - 1), static_cast<T>(kBits) };
+            WriteTyped(in_a, av);
+            WriteTyped(in_b, bv);
+            const auto out = ExecuteGraph(b.Build(), {}, { in_a, in_b }, 2, seed++);
+            const auto got = ReadTyped<T>(out[0]);
+            ASSERT_EQ(got.size(), 8u);
+            for (size_t i = 0; i < 8; ++i) {
+                const T s   = bv[i % 4];
+                const T ref = static_cast<uint64_t>(s) >= kBits ?
+                                  T(0) :
+                                  (dir == "LEFT" ? static_cast<T>(av[i] << s) : static_cast<T>(av[i] >> s));
+                EXPECT_EQ(got[i], ref) << dir << " i=" << i;
+            }
+        }
+    };
+    run_bitshift.template operator()<uint8_t>(kUInt8);
+    run_bitshift.template operator()<uint32_t>(kUInt32);
+    run_bitshift.template operator()<uint64_t>(kUInt64);
+}
+
 }  // namespace
 }  // namespace onnxruntime::spacemit

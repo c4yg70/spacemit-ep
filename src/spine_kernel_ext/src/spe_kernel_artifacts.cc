@@ -1163,6 +1163,9 @@ int SpeKernelBinaryOpId(std::string_view semantic) {
     if (semantic == "pd_op.geglu_tanh") {
         return static_cast<int>(spe_binary_op::GegluTanh);
     }
+    if (semantic == "pd_op.mod_trunc") {
+        return static_cast<int>(spe_binary_op::ModTrunc);
+    }
     return ::spacemit::core::BinaryOpcode<spe_binary_op>(semantic);
 }
 

@@ -199,10 +199,7 @@ bool SupportsConstantOfShape(const SpineNode & op, const framework::SpineGraph *
            HasStaticPositiveRank4Shape(out.Dim(), value_dtype);
 }
 
-bool SupportsLogicalOrBitwise(const SpineNode & op, bool logical) {
-    if (logical ? !ResolveLogical(op) : !ResolveBitwise(op)) {
-        return false;
-    }
+bool SupportsStaticRank4Broadcast(const SpineNode & op) {
     const auto out_dtype = op.Output(0).Type();
     if (!HasStaticPositiveRank4Shape(op.Output(0).Dim(), out_dtype)) {
         return false;
@@ -221,6 +218,13 @@ bool SupportsLogicalOrBitwise(const SpineNode & op, bool logical) {
         }
     }
     return true;
+}
+
+bool SupportsLogicalOrBitwise(const SpineNode & op, bool logical) {
+    if (logical ? !ResolveLogical(op) : !ResolveBitwise(op)) {
+        return false;
+    }
+    return SupportsStaticRank4Broadcast(op);
 }
 
 bool SupportsResize(const SpineNode & op) {
@@ -443,6 +447,12 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op, const framework:
     if (::onnxruntime::spacemit::IsBitwiseOp(op.OpType())) {
         return SupportsLogicalOrBitwise(op, /*logical=*/false);
     }
+    if (op.OpType() == "BitShift") {
+        return ::onnxruntime::spacemit::ResolveBitShift(op) && SupportsStaticRank4Broadcast(op);
+    }
+    if (op.OpType() == "Mod") {
+        return ::onnxruntime::spacemit::ResolveMod(op) && SupportsStaticRank4Broadcast(op);
+    }
     if (op.OpType() == "Cast") {
         return SupportsCast(op);
     }
@@ -529,6 +539,7 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
         "BitwiseAnd",
         "BitwiseOr",
         "BitwiseXor",
+        "BitShift",
 
         // Unary dtype conversion (guarded by the registered pair matrix)
         "Cast",
@@ -542,6 +553,7 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
         "Sub",
         "Mul",
         "Div",
+        "Mod",
         "PRelu",
         "SwiGLU",
         "GeGLU",

@@ -124,6 +124,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Sub",                                "pd_op.subtract"                },
         { "Mul",                                "pd_op.multiply"                },
         { "Div",                                "pd_op.divide"                  },
+        { "Mod",                                "pd_op.mod"                     },
         { "Pow",                                "pd_op.pow"                     },
         { "Sum",                                "pd_op.sum_n"                   },
         { "Mean",                               "pd_op.mean_n"                  },
@@ -192,6 +193,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "BitwiseAnd",                         "pd_op.bitwise_and"             },
         { "BitwiseOr",                          "pd_op.bitwise_or"              },
         { "BitwiseXor",                         "pd_op.bitwise_xor"             },
+        { "BitShift",                           "pd_op.bitwise_left_shift"      },
         // Normalization
         { "LayerNormalization",                 "pd_op.layer_norm"              },
         { "RMSNormalization",                   "pd_op.rms_norm"                },
@@ -711,6 +713,12 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
     const auto * mapped = SpineGraphImporter::LookupPdOp(source_op);
     if (!mapped) throw std::invalid_argument("SpineGraphImporter: unsupported op type '" + source_op + "'");
     std::string pd_op_name = *mapped;
+    if (node.OpType() == "BitShift") {
+        std::string direction;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveBitShift(node, &direction),
+                     "SpineGraphImporter: unsupported BitShift schema or geometry at {}", node.Name());
+        pd_op_name = direction == "LEFT" ? "pd_op.bitwise_left_shift" : "pd_op.bitwise_right_shift";
+    }
     if (node.OpType() == "AveragePool" || node.OpType() == "MaxPool") {
         const auto rank = node.Input(0).Dim().size();
         SPINE_EXPECT(rank >= 3 && rank <= 5, "SpineGraphImporter: local Pool requires rank 3/4/5");
@@ -1039,6 +1047,16 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
         SPINE_EXPECT(onnxruntime::spacemit::ResolveThresholdedRelu(node, &alpha),
                      "Unsupported ThresholdedRelu schema or geometry at {}", node.Name());
         attrs["alpha"] = ::pir::FloatAttribute::get(ctx, alpha);
+    }
+
+    if (pd_op_name == "pd_op.bitwise_left_shift" || pd_op_name == "pd_op.bitwise_right_shift") {
+        attrs.erase("direction");
+    }
+    if (pd_op_name == "pd_op.mod") {
+        int64_t fmod = 0;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveMod(node, &fmod),
+                     "SpineGraphImporter: unsupported Mod schema or geometry at {}", node.Name());
+        attrs["fmod"] = ::pir::Int64Attribute::get(ctx, fmod);
     }
 
     if (pd_op_name == "pd_op.sum_n" || pd_op_name == "pd_op.mean_n" || pd_op_name == "pd_op.max_n" ||

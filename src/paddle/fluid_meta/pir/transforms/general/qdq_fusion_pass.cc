@@ -1587,6 +1587,18 @@ static bool ValidatePointwiseQdq(const Operation * compute, const Operation * ou
             for (size_t slot = data_count; slot < compute->num_operands(); ++slot)
                 if (compute->operand_source(slot)) return false;
         }
+        if (kind == "pd_op.mod") {
+            const auto fmod = compute->attribute("fmod");
+            int64_t    val  = 0;
+            if (auto v = fmod.dyn_cast<Int64Attribute>()) {
+                val = v.data();
+            } else if (auto v = fmod.dyn_cast<Int32Attribute>()) {
+                val = v.data();
+            } else {
+                return false;
+            }
+            if (val != 1) return false;
+        }
         for (const auto & attribute : compute->attributes()) {
             const auto & key = attribute.first;
             if (key == "sym_shape_str" || key.rfind("spine.", 0) == 0 || IsSourceProvenance(key)) continue;
@@ -1627,6 +1639,10 @@ static bool ValidatePointwiseQdq(const Operation * compute, const Operation * ou
                 if (auto value = attribute.second.dyn_cast<StrAttribute>()) {
                     if (value.AsString() == "none" || value.AsString() == "tanh") continue;
                 }
+            }
+            if (kind == "pd_op.mod" && key == "fmod") {
+                if (auto value = attribute.second.dyn_cast<Int64Attribute>(); value && value.data() == 1) continue;
+                if (auto value = attribute.second.dyn_cast<Int32Attribute>(); value && value.data() == 1) continue;
             }
             return false;
         }

@@ -1695,6 +1695,62 @@ bool ResolveNaryElementwise(const ::spacemit::framework::SpineNode & node) {
     return MatchesBroadcastOutput(node);
 }
 
+bool ResolveMod(const ::spacemit::framework::SpineNode & node, int64_t * fmod) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "Mod" || !HasElementwiseInputs(node, 2, 10, "fmod")) {
+        return false;
+    }
+    int64_t fmod_val = 0;
+    if (!node.Attributes().empty()) {
+        const auto & attr = node.Attributes().begin()->second;
+        if (attr.type() != ONNX_NAMESPACE::AttributeProto::INT || (attr.i() != 0 && attr.i() != 1)) {
+            return false;
+        }
+        fmod_val = attr.i();
+    }
+    const auto lhs_dtype = DTypeForCapability(node.Input(0));
+    const auto rhs_dtype = DTypeForCapability(node.Input(1));
+    const auto out_dtype = DTypeForCapability(node.Output(0));
+    if (lhs_dtype != rhs_dtype || out_dtype != lhs_dtype) {
+        return false;
+    }
+    const bool is_int   = IsElementwiseInteger(lhs_dtype);
+    const bool is_float = lhs_dtype == dtype::kFloat16 || lhs_dtype == dtype::kFloat32;
+    if (!is_int && !(fmod_val == 1 && is_float)) {
+        return false;
+    }
+    if (!MatchesBroadcastOutput(node)) {
+        return false;
+    }
+    if (fmod) {
+        *fmod = fmod_val;
+    }
+    return true;
+}
+
+bool ResolveBitShift(const ::spacemit::framework::SpineNode & node, std::string * direction) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "BitShift" || !HasElementwiseInputs(node, 2, 11, "direction") || node.Attributes().empty()) {
+        return false;
+    }
+    const auto & attr = node.Attributes().begin()->second;
+    if (attr.type() != ONNX_NAMESPACE::AttributeProto::STRING || (attr.s() != "LEFT" && attr.s() != "RIGHT")) {
+        return false;
+    }
+    const auto lhs_dtype = DTypeForCapability(node.Input(0));
+    const auto rhs_dtype = DTypeForCapability(node.Input(1));
+    const auto out_dtype = DTypeForCapability(node.Output(0));
+    const bool is_uint   = lhs_dtype == dtype::kUInt8 || lhs_dtype == dtype::kUInt16 || lhs_dtype == dtype::kUInt32 ||
+                           lhs_dtype == dtype::kUInt64;
+    if (!is_uint || rhs_dtype != lhs_dtype || out_dtype != lhs_dtype || !MatchesBroadcastOutput(node)) {
+        return false;
+    }
+    if (direction) {
+        *direction = attr.s();
+    }
+    return true;
+}
+
 bool IsBitwiseOp(const std::string & op_type) {
     return op_type == "BitwiseNot" || op_type == "BitwiseAnd" || op_type == "BitwiseOr" || op_type == "BitwiseXor";
 }

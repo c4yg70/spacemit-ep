@@ -345,6 +345,14 @@ bool SupportsThresholdedRelu(const framework::SpineNode & node, const framework:
     return onnxruntime::spacemit::ResolveThresholdedRelu(node);
 }
 
+bool SupportsMod(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveMod(node);
+}
+
+bool SupportsBitShift(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveBitShift(node);
+}
+
 bool SupportsBinaryArithmetic(const framework::SpineNode & node, const framework::SpineGraph &) {
     if (HasLegacyBinaryBroadcast(node) || node.InputCount() != 2 || !node.Input(1).Exists() ||
         node.OutputCount() != 1) {
@@ -739,6 +747,8 @@ const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapability
         { "Mish",                             { &SupportsMish, DomainPolicy::kCustom }                  },
         { "Shrink",                           { &SupportsShrink, DomainPolicy::kCustom }                },
         { "ThresholdedRelu",                  { &SupportsThresholdedRelu, DomainPolicy::kCustom }       },
+        { "Mod",                              { &SupportsMod, DomainPolicy::kCustom }                   },
+        { "BitShift",                         { &SupportsBitShift, DomainPolicy::kCustom }              },
         { "SwiGLU",                           { &SupportsGlu, DomainPolicy::kCustom }                   },
         { "GeGLU",                            { &SupportsGlu, DomainPolicy::kCustom }                   },
         { "Equal",                            { &SupportsCompare, DomainPolicy::kCustom }               },

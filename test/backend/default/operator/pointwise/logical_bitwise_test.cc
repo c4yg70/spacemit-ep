@@ -317,5 +317,119 @@ TEST(OperatorBitwise, CapabilityRejectsUnsupportedOpsetOrDtype) {
     }
 }
 
+template <typename T> void VerifyBitShiftForType(DType dtype) {
+    constexpr unsigned kBits    = sizeof(T) * 8;
+    auto               make_raw = [&](const Dims & s, const std::vector<T> & vals) {
+        Tensor t{ dtype, s, std::vector<uint8_t>(vals.size() * sizeof(T)) };
+        std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
+        return t;
+    };
+    const auto shift_ref = [](T x, T s, bool left) -> T {
+        if (static_cast<uint64_t>(s) >= kBits) {
+            return T(0);
+        }
+        return left ? static_cast<T>(x << s) : static_cast<T>(x >> s);
+    };
+
+    // Test both LEFT and RIGHT with (a) 2D broadcast rhs, (b) scalar lhs broadcast to vector rhs (non-commutative xv!).
+    for (const std::string & dir : { "LEFT", "RIGHT" }) {
+        const bool left = dir == "LEFT";
+        // Case A: lhs {2, 6}, rhs {1, 6} (includes shift == 0, 1, kBits-1, kBits, kBits+5)
+        {
+            const Dims     a_shape{ 2, 6 }, b_shape{ 1, 6 };
+            std::vector<T> a_vals{ static_cast<T>(0x01ULL),
+                                   static_cast<T>(0xA5A5A5A5A5A5A5A5ULL),
+                                   static_cast<T>(~0ULL),
+                                   static_cast<T>(1ULL << (kBits - 1)),
+                                   static_cast<T>(0x5A3C96F1A5C3690FULL),
+                                   static_cast<T>(0x80ULL),
+                                   static_cast<T>(0x0FULL),
+                                   static_cast<T>(0xF0F0F0F0F0F0F0F0ULL),
+                                   static_cast<T>(0x123456789ABCDEF0ULL),
+                                   static_cast<T>(7ULL),
+                                   static_cast<T>(0ULL),
+                                   static_cast<T>(~0ULL) };
+            std::vector<T> b_vals{
+                T(0), T(1), T(3), static_cast<T>(kBits - 1), static_cast<T>(kBits), static_cast<T>(kBits + 5)
+            };
+            GraphBuilder builder("bitshift_" + dir);
+            builder.AddInput("a", a_shape, dtype);
+            builder.AddInput("b", b_shape, dtype);
+            builder.AddOutput("y", a_shape, dtype);
+            auto & n = builder.AddNode("sh", "BitShift", { "a", "b" }, { "y" });
+            n.SetSinceVersion(11);
+            n.AddAttribute("direction", dir);
+
+            const auto     out = RunGraph(builder.Build(),
+                                          {
+                                          { "a", make_raw(a_shape, a_vals) },
+                                          { "b", make_raw(b_shape, b_vals) }
+            },
+                                          {}, 3, "bitwise_binary");
+            std::vector<T> expected(a_vals.size());
+            for (size_t i = 0; i < a_vals.size(); ++i) {
+                expected[i] = shift_ref(a_vals[i], b_vals[i % 6], left);
+            }
+            EXPECT_EQ(out.at("y").bytes, make_raw(a_shape, expected).bytes) << dir;
+        }
+        // Case B: scalar lhs {}, vector rhs {6} (non-commutative xv path)
+        {
+            const Dims     a_shape{}, b_shape{ 6 };
+            std::vector<T> a_vals{ static_cast<T>(0xA5A5A5A5A5A5A5A5ULL) };
+            std::vector<T> b_vals{
+                T(0), T(1), T(2), static_cast<T>(kBits - 1), static_cast<T>(kBits), static_cast<T>(kBits + 3)
+            };
+            GraphBuilder builder("bitshift_xv_" + dir);
+            builder.AddInput("a", a_shape, dtype);
+            builder.AddInput("b", b_shape, dtype);
+            builder.AddOutput("y", b_shape, dtype);
+            auto & n = builder.AddNode("sh", "BitShift", { "a", "b" }, { "y" });
+            n.SetSinceVersion(11);
+            n.AddAttribute("direction", dir);
+
+            const auto     out = RunGraph(builder.Build(),
+                                          {
+                                          { "a", make_raw(a_shape, a_vals) },
+                                          { "b", make_raw(b_shape, b_vals) }
+            },
+                                          {}, 2, "bitwise_binary");
+            std::vector<T> expected(b_vals.size());
+            for (size_t i = 0; i < b_vals.size(); ++i) {
+                expected[i] = shift_ref(a_vals[0], b_vals[i], left);
+            }
+            EXPECT_EQ(out.at("y").bytes, make_raw(b_shape, expected).bytes) << dir << " xv";
+        }
+    }
+}
+
+TEST(OperatorBitShift, ExecutesAllFourUnsignedTypesAndEnforcesCapability) {
+    VerifyBitShiftForType<uint8_t>(core::dtype::kUInt8);
+    VerifyBitShiftForType<uint16_t>(core::dtype::kUInt16);
+    VerifyBitShiftForType<uint32_t>(core::dtype::kUInt32);
+    VerifyBitShiftForType<uint64_t>(core::dtype::kUInt64);
+
+    auto cap = [](DType dtype, const std::string & dir, int opset) {
+        GraphBuilder b("cap_bitshift");
+        b.AddInput("a", { 4 }, dtype);
+        b.AddInput("b", { 4 }, dtype);
+        b.AddOutput("y", { 4 }, dtype);
+        auto & n = b.AddNode("sh", "BitShift", { "a", "b" }, { "y" });
+        n.SetSinceVersion(opset);
+        if (!dir.empty()) {
+            n.AddAttribute("direction", dir);
+        }
+        auto g = b.Build();
+        return operator_impl::IsDefaultNodeSupported(*g->GetSpineNodes().front(), *g);
+    };
+    EXPECT_TRUE(cap(core::dtype::kUInt32, "LEFT", 11));
+    EXPECT_TRUE(cap(core::dtype::kUInt64, "RIGHT", 11));
+    EXPECT_FALSE(cap(core::dtype::kInt32, "LEFT", 11));
+    EXPECT_FALSE(cap(core::dtype::kInt8, "RIGHT", 11));
+    EXPECT_FALSE(cap(core::dtype::kFloat32, "LEFT", 11));
+    EXPECT_FALSE(cap(core::dtype::kUInt32, "", 11));
+    EXPECT_FALSE(cap(core::dtype::kUInt32, "UP", 11));
+    EXPECT_FALSE(cap(core::dtype::kUInt32, "LEFT", 10));
+}
+
 }  // namespace
 }  // namespace spacemit::test
