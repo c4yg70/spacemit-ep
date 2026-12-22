@@ -6,8 +6,8 @@
 #include "utils/utils.h"
 
 namespace spacemit::operator_impl {
-// Allocation intervals are half-open. Reads at item i remain live through
-// i+1, so an ordinary output cannot overwrite a last-use input at the same item.
+// Half-open lifetimes use forward stages (or sequential preparation items).
+// A last-use input stays live until all writes in the same stage finish.
 class RuntimeMemoryPlan {
   public:
     struct Allocation {

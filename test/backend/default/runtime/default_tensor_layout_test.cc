@@ -17,6 +17,7 @@
 #include <cstring>
 #include <future>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <set>
 #include <vector>
@@ -1004,6 +1005,251 @@ TEST(DefaultTensorLayoutPlan, InvalidBroadcastDoesNotPoisonExecutor) {
     EXPECT_EQ(y.Get(1), 22);
 }
 
+TEST(DefaultExecutionStages, OnlyDirectSiblingsShareAStageBeforeDepthFirstDescent) {
+    const auto dtype = core::dtype::kFloat32;
+    const Dims shape{ 67 };
+    Builder    builder("parallel_branches");
+    builder.AddInput("x", shape, dtype);
+    for (const auto * name : { "r", "a1", "a2", "a3", "b1", "b2", "b3" }) {
+        builder.AddTensor(name, shape, dtype);
+    }
+    builder.AddOutput("y", shape, dtype);
+    builder.AddNode("root", "Neg", { "x" }, { "r" });
+    builder.AddNode("left", "Abs", { "r" }, { "a1" });
+    builder.AddNode("left_neg", "Neg", { "a1" }, { "a2" });
+    builder.AddNode("left_abs", "Abs", { "a2" }, { "a3" });
+    builder.AddNode("right", "Relu", { "r" }, { "b1" });
+    builder.AddNode("right_neg", "Neg", { "b1" }, { "b2" });
+    builder.AddNode("right_abs", "Abs", { "b2" }, { "b3" });
+    builder.AddNode("join", "Sub", { "a3", "b3" }, { "y" });
+
+    Buffer                                x(dtype, shape), y(dtype, shape);
+    const std::map<std::string, Buffer *> inputs{
+        { "x", &x }
+    };
+    auto         executor = CompileGraph(builder.Build(), inputs, {});
+    const auto & native   = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    const auto & stages   = native.ExecutionStages();
+    ASSERT_EQ(stages.size(), 7u);
+    for (size_t i = 0; i < stages.size(); ++i) {
+        ASSERT_EQ(stages[i].size(), i == 1 ? 2u : 1u);
+    }
+    const auto & root = native.OperatorAt(stages[0][0]).GetOutput(0);
+    // Either branch can occur first in PIR. Finish it before descending the
+    // other branch, even when both last operations feed the same join.
+    for (size_t branch = 0; branch < 2; ++branch) {
+        const auto & first  = native.OperatorAt(stages[1][branch]);
+        const auto & second = native.OperatorAt(stages[2 + branch * 2][0]);
+        const auto & third  = native.OperatorAt(stages[3 + branch * 2][0]);
+        EXPECT_EQ(&first.GetInput(0), &root);
+        EXPECT_EQ(&second.GetInput(0), &first.GetOutput(0));
+        EXPECT_EQ(&third.GetInput(0), &second.GetOutput(0));
+    }
+    EXPECT_EQ(native.OperatorAt(stages.back()[0]).OpType(), "pd_op.subtract");
+    executor->BindOutputs({ &y.view });
+    for (int frame = 0; frame < 4; ++frame) {
+        for (int64_t i = 0; i < x.Count(); ++i) {
+            x.Set(i, i - 31 + frame);
+        }
+        ASSERT_TRUE(executor->Predict().ok());
+        for (int64_t i = 0; i < y.Count(); ++i) {
+            EXPECT_EQ(y.Get(i), std::max(0., x.Get(i)));
+        }
+    }
+    // The common input remains live during both sibling writes.
+    const auto & a = native.OperatorAt(stages[1][0]).GetOutput(0);
+    const auto & b = native.OperatorAt(stages[1][1]).GetOutput(0);
+    EXPECT_NE(a.data, b.data);
+    EXPECT_NE(root.data, a.data);
+    EXPECT_NE(root.data, b.data);
+    EXPECT_EQ(native.WorkspaceBytes(), 0u);
+    y.ExpectGuards();
+}
+
+TEST(DefaultExecutionStages, SharedPredecessorDoesNotBypassOtherOperands) {
+    const auto dtype = core::dtype::kFloat32;
+    const Dims shape{ 5 };
+    Builder    builder("dependent_siblings");
+    builder.AddInput("x", shape, dtype);
+    builder.AddTensor("r", shape, dtype);
+    builder.AddTensor("twice", shape, dtype);
+    builder.AddOutput("y", shape, dtype);
+    builder.AddNode("root", "Neg", { "x" }, { "r" });
+    builder.AddNode("twice", "Add", { "r", "r" }, { "twice" });
+    builder.AddNode("join", "Add", { "r", "twice" }, { "y" });
+    Buffer                                x(dtype, shape), y(dtype, shape);
+    const std::map<std::string, Buffer *> inputs{
+        { "x", &x }
+    };
+    auto         executor = CompileGraph(builder.Build(), inputs, {});
+    const auto & native   = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    ASSERT_EQ(native.ExecutionStages().size(), 3u);
+    for (const auto & stage : native.ExecutionStages()) {
+        EXPECT_EQ(stage.size(), 1u);
+    }
+    for (int64_t i = 0; i < x.Count(); ++i) {
+        x.Set(i, i - 2);
+    }
+    executor->BindOutputs({ &y.view });
+    ASSERT_TRUE(executor->Predict().ok());
+    for (int64_t i = 0; i < y.Count(); ++i) {
+        EXPECT_EQ(y.Get(i), -3 * x.Get(i));
+    }
+}
+
+TEST(DefaultExecutionStages, IndependentWorkspacesFollowCachedShapes) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("parallel_softmax");
+    builder.AddInput("x", { 6, -1 }, dtype);
+    builder.AddTensor("a", { 3, -1 }, dtype);
+    builder.AddTensor("b", { 3, -1 }, dtype);
+    auto & split = builder.AddNode("split", "Split", { "x" }, { "a", "b" });
+    split.AddAttribute("axis", 0);
+    split.AddAttribute("split", Dims{ 3, 3 });
+    for (const std::string name : { "a", "b" }) {
+        builder.AddTensor(name + "_rows", { 3, -1 }, dtype);
+        auto & op = builder.AddNode(name + "_softmax", "Softmax", { name }, { name + "_rows" });
+        op.SetSinceVersion(13);
+        op.AddAttribute("axis", 1);
+    }
+    builder.AddOutput("y", { 3, -1 }, dtype);
+    builder.AddNode("join", "Add", { "a_rows", "b_rows" }, { "y" });
+    operator_impl::SpineDefaultExecutorOptions options;
+    options.shape_bucket_size = 2;
+    framework::SpineExecutorOptions runtime;
+    runtime.num_threads = 3;
+    operator_impl::SpineDefaultGraphExecutor executor(builder.Build(), runtime, options);
+    executor.Compile();
+    const auto & stages = executor.ExecutionStages();
+    ASSERT_EQ(stages.size(), 2u);
+    ASSERT_EQ(stages.front().size(), 2u);
+    size_t capacity = 0;
+    for (int64_t width : { 7, 257, 7, 257 }) {
+        SCOPED_TRACE(width);
+        const Dims shape{ 3, width };
+        Buffer     x(dtype, { 6, width }), y(dtype, shape);
+        for (int64_t i = 0; i < y.Count(); ++i) {
+            x.Set(i, 0);
+            x.Set(i + y.Count(), i % width == 0 ? 1 : 0);
+        }
+        executor.BindInputs({ &x.view });
+        executor.PrepareForRun();
+        size_t bytes = 0;
+        for (auto index : stages.front()) {
+            const auto & item = executor.OperatorAt(index);
+            EXPECT_EQ(item.DispatchName(), "softmax");
+            ASSERT_GT(item.WorkspaceBytes(), 0u);
+            bytes += utils::ceil_align<size_t>(item.WorkspaceBytes(), SPINE_CACHE_LINE);
+        }
+        capacity = std::max(capacity, bytes);
+        EXPECT_EQ(executor.WorkspaceBytes(), capacity);
+        executor.BindOutputs({ &y.view });
+        ASSERT_TRUE(executor.Predict().ok());
+        for (int64_t i = 0; i < y.Count(); ++i) {
+            EXPECT_NEAR(y.Get(i), 1. / width + std::exp(x.Get(i + y.Count())) / (width - 1 + std::exp(1.)), 1e-5);
+        }
+        y.ExpectGuards();
+    }
+    EXPECT_EQ(executor.ShapeCacheHits(), 2u);  // Both widths are revisited after the workspace grows.
+}
+
+TEST(DefaultExecutionStages, FailureCompletesSiblingCollectiveButStopsConsumers) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("collective_siblings");
+    builder.AddInput("x", { 4 }, dtype);
+    builder.AddTensor("neg", { 4 }, dtype);
+    builder.AddTensor("a", { 2 }, dtype);
+    builder.AddTensor("b", { 2 }, dtype);
+    builder.AddNode("negate", "Neg", { "x" }, { "neg" });
+    auto & split = builder.AddNode("split", "Split", { "neg" }, { "a", "b" });
+    split.AddAttribute("axis", 0);
+    split.AddAttribute("split", Dims{ 2, 2 });
+    for (const std::string name : { "a", "b" }) {
+        builder.AddTensor(name + "_q", { 2 }, core::dtype::kUInt8);
+        builder.AddTensor(name + "_s", {}, dtype);
+        builder.AddTensor(name + "_z", {}, core::dtype::kUInt8);
+        builder
+            .AddNode(name + "_quantize", "DynamicQuantizeLinear", { name }, { name + "_q", name + "_s", name + "_z" })
+            .SetSinceVersion(11);
+    }
+    builder.AddOutput("y", {}, dtype);
+    builder.AddNode("sum", "Add", { "a_s", "b_s" }, { "y" });
+    Buffer                                x(dtype, { 4 }), y(dtype, {});
+    const std::map<std::string, Buffer *> inputs{
+        { "x", &x }
+    };
+    auto         executor = CompileGraph(builder.Build(), inputs, {});
+    const auto & native   = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    const auto & stages   = native.ExecutionStages();
+    ASSERT_EQ(stages.size(), 3u);
+    ASSERT_EQ(stages[0].size(), 1u);
+    ASSERT_EQ(stages[1].size(), 2u);
+    const auto & first  = native.OperatorAt(stages[1][0]);
+    const auto & second = native.OperatorAt(stages[1][1]);
+    ASSERT_EQ(first.DispatchName(), "dynamic_quantize_linear");
+    ASSERT_EQ(second.DispatchName(), "dynamic_quantize_linear");
+    ASSERT_GT(native.GetThreadNum(), 2);
+    EXPECT_EQ(native.WorkspaceBytes(), utils::ceil_align<size_t>(first.WorkspaceBytes(), SPINE_CACHE_LINE) +
+                                           utils::ceil_align<size_t>(second.WorkspaceBytes(), SPINE_CACHE_LINE));
+    executor->BindOutputs({ &y.view });
+    x.Set(0, 0);
+    x.Set(1, 255);
+    x.Set(2, 0);
+    x.Set(3, 510);
+    ASSERT_TRUE(executor->Predict().ok());
+    EXPECT_EQ(y.Get(0), 3);
+    // Each reduction has fewer elements than workers. Fail the first one
+    // in PIR order, also when the first consumer reads the second slice.
+    const auto & split_item = FindItem(*executor, "pd_op.split");
+    const auto   bad        = first.GetInput(0).data == split_item.GetOutput(0).data ? 1 : 3;
+    const auto   valid      = x.Get(bad);
+    x.Set(bad, std::numeric_limits<float>::infinity());
+    auto *     sibling_scale  = static_cast<float *>(second.GetOutput(1).data);
+    const auto expected_scale = *sibling_scale;
+    *sibling_scale            = -1;
+    y.Set(0, -1);
+    EXPECT_THROW((void) executor->Predict(), std::exception);
+    EXPECT_EQ(*sibling_scale, expected_scale);
+    EXPECT_EQ(y.Get(0), -1);
+    x.Set(bad, valid);
+    ASSERT_TRUE(executor->Predict().ok());
+    EXPECT_EQ(y.Get(0), 3);
+}
+
+TEST(DefaultExecutionStages, DuplicateExportCanRebindToSeparateDestinations) {
+    const auto dtype = core::dtype::kFloat32;
+    Builder    builder("repeated_exports");
+    builder.AddInput("x", { 7 }, dtype);
+    for (const std::string name : { "a", "b" }) {
+        builder.AddOutput(name, { 7 }, dtype);
+        builder.AddNode(name + "_view", "Identity", { "x" }, { name });
+    }
+    Buffer       x(dtype, { 7 }), a(dtype, { 7 }), b(dtype, { 7 });
+    auto         executor = CompileGraph(builder.Build(),
+                                         {
+                                     { "x", &x }
+    },
+                                         {});
+    const auto & native   = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    // A graph input alone is not a common producer operation.
+    ASSERT_EQ(native.ExecutionStages().size(), 2u);
+    for (auto * target : { &a, &b, &a }) {
+        for (int64_t i = 0; i < x.Count(); ++i) {
+            x.Set(i, i + (target == &a ? 10 : 20));
+        }
+        executor->BindOutputs({ &a.view, &target->view });
+        ASSERT_TRUE(executor->Predict().ok());
+        for (int64_t i = 0; i < x.Count(); ++i) {
+            EXPECT_EQ(a.Get(i), x.Get(i));
+            EXPECT_EQ(target->Get(i), x.Get(i));
+        }
+    }
+    auto overlap = a.view;
+    overlap.data = static_cast<float *>(a.view.data) + 1;
+    executor->BindOutputs({ &a.view, &overlap });
+    EXPECT_THROW((void) executor->Predict(), std::exception);
+}
+
 TEST(DefaultTensorLayoutPlan, SequentialItemsShareOneExternalWorkspace) {
     const auto dtype = core::dtype::kFloat32;
     const Dims shape{ 2, 3 };
@@ -1029,8 +1275,9 @@ TEST(DefaultTensorLayoutPlan, SequentialItemsShareOneExternalWorkspace) {
                                  {});
     ASSERT_NE(executor, nullptr);
     const auto & native = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
-    size_t       sum = 0, maximum = 0;
-    size_t       scratch_users = 0;
+    ASSERT_EQ(native.ExecutionStages().size(), 2u);
+    size_t sum = 0, maximum = 0;
+    size_t scratch_users = 0;
     for (size_t i = 0; i < native.OperatorCount(); ++i) {
         const auto bytes = native.OperatorAt(i).WorkspaceBytes();
         if (bytes) {
@@ -1067,7 +1314,12 @@ TEST(DefaultTensorLayoutPlan, ConcatPlacesProducersInReboundOutputWithDynamicRow
     },
                                          {});
     const auto & item     = FindItem(*executor, "pd_op.concat");
-    const auto * stable   = &item.GetInput(0);
+    const auto & native   = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    // The two producers share only a Concat successor and its storage.
+    ASSERT_EQ(native.ExecutionStages().size(), 2u);
+    EXPECT_EQ(native.ExecutionStages()[0].size(), 1u);
+    EXPECT_EQ(native.ExecutionStages()[1].size(), 1u);
+    const auto * stable = &item.GetInput(0);
     for (int64_t rows : { 2, 2, 3, 2 }) {
         Buffer x(core::dtype::kFloat32, { rows, 2 }), z(core::dtype::kFloat32, { rows, 3 }),
             y(core::dtype::kFloat32, { rows, 5 });
@@ -1359,8 +1611,16 @@ TEST(DefaultTensorLayoutPlan, SplitCanAliasReadOnlyConvAddResidual) {
     }
     executor->BindOutputs(outputs);
     ASSERT_TRUE(executor->Predict().ok());
-    const auto & item  = FindItem(*executor, "pd_op.split");
-    const auto & fused = FindItem(*executor, "pd_op.conv2d_im2col_mmt4d_with_binary");
+    const auto & item   = FindItem(*executor, "pd_op.split");
+    const auto & fused  = FindItem(*executor, "pd_op.conv2d_im2col_mmt4d_with_binary");
+    // ConvAdd reads a Split result, the other branch reads the original
+    // quantization. They share storage, but have different direct producers.
+    const auto & native = dynamic_cast<const operator_impl::SpineDefaultGraphExecutor &>(*executor);
+    const auto & stages = native.ExecutionStages();
+    for (const auto & stage : stages) {
+        ASSERT_EQ(stage.size(), 1u);
+        EXPECT_NE(&native.OperatorAt(stage.front()), &item);
+    }
     EXPECT_NE(fused.GetInput(9).data, fused.GetOutput(0).data);
     EXPECT_EQ(item.GetOutput(0).data, item.GetInput(0).data);
     EXPECT_EQ(fused.GetInput(9).strides[2], 6);

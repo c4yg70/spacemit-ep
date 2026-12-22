@@ -22,6 +22,8 @@ class SpineDefaultGraphExecutor final : public framework::SpineGraphExecutor {
     std::string                                DumpProgram() const;
     size_t                                     OperatorCount() const;
     const OperatorItem &                       OperatorAt(size_t) const;
+    // Each stage lists OperatorAt indices in worker execution order.
+    const std::vector<std::vector<size_t>> &   ExecutionStages() const;
     size_t                                     PreparedConstantCount() const;
     const void *                               PreparedConstantData(size_t index) const;
     size_t                                     AdoptedConstantBytes() const;
