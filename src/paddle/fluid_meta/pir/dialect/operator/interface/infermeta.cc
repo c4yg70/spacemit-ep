@@ -203,11 +203,15 @@ bool IsUnary(const std::string & n) {
 
 bool IsBinary(const std::string & n) {
     static const std::unordered_set<std::string> ops = {
-        "pd_op.add",          "pd_op.subtract",     "pd_op.multiply", "pd_op.divide",
-        "pd_op.pow",          "pd_op.elementwise_pow", "pd_op.add_n", "pd_op.prelu",
+        "pd_op.add",         "pd_op.subtract", "pd_op.multiply", "pd_op.divide",
+        "pd_op.pow",         "pd_op.elementwise_pow", "pd_op.prelu",
         "pd_op.bitwise_and",  "pd_op.bitwise_or",   "pd_op.bitwise_xor",
     };
     return ops.count(n) > 0;
+}
+
+bool IsNary(const std::string & n) {
+    return n == "pd_op.sum_n" || n == "pd_op.mean_n" || n == "pd_op.max_n" || n == "pd_op.min_n";
 }
 
 }  // namespace
@@ -358,6 +362,31 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         phi::MetaTensor y = MakeMeta(inputs[1]);
         phi::MetaTensor out;
         phi::BinaryInferMeta(x, y, &out);
+        return make_single(out);
+    }
+
+    if (IsNary(name)) {
+        if (inputs.empty() || !inputs[0]) {
+            SPINE_THROW_INVALID_ARGUMENT("{} requires at least one tensor operand", name);
+        }
+        const auto first_type = inputs[0].type().dyn_cast<::pir::DenseTensorType>();
+        if (!first_type) {
+            SPINE_THROW_INVALID_ARGUMENT("{} requires dense tensor operands", name);
+        }
+        phi::MetaTensor out = MakeMeta(inputs[0]);
+        for (size_t i = 1; i < inputs.size(); ++i) {
+            if (!inputs[i]) {
+                SPINE_THROW_INVALID_ARGUMENT("{} has an absent operand at slot {}", name, i);
+            }
+            const auto rhs_type = inputs[i].type().dyn_cast<::pir::DenseTensorType>();
+            if (!rhs_type || rhs_type.dtype() != first_type.dtype()) {
+                SPINE_THROW_INVALID_ARGUMENT("{} requires matching operand dtypes", name);
+            }
+            phi::MetaTensor rhs = MakeMeta(inputs[i]);
+            phi::MetaTensor merged;
+            phi::BinaryInferMeta(out, rhs, &merged);
+            out = merged;
+        }
         return make_single(out);
     }
 

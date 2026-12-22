@@ -1972,5 +1972,54 @@ TEST(TileCompilerExtendedOps, FloatingGeluPrecisionModeDefaultsToQuickGeluAndHon
     }
 }
 
+TEST(TileCompilerExtendedOps, ExpCapabilityAndExecutionAndNaryRejected) {
+    using namespace ::spacemit::core::dtype;
+    uint64_t seed = 0x7A10ULL;
+
+    // Capability checks: Exp accepts FP32/FP16, rejects FP64/INT32; N-ary ops remain Default-only.
+    for (const auto dtype : { kFloat32, kFloat16, kFloat64, kInt32 }) {
+        SpineGraphTestBuilder b("tc_cap_exp");
+        b.AddInput("x", { 2, 6 }, dtype);
+        b.AddOutput("y", { 2, 6 }, dtype);
+        b.AddNode("exp", "Exp", { "x" }, { "y" }).SetSinceVersion(13);
+        auto       g  = b.Build();
+        const bool ok = SpineTileCompilerCapability::Support(*g->GetSpineNodes().front(), g.get());
+        EXPECT_EQ(ok, dtype == kFloat32 || dtype == kFloat16);
+    }
+    for (const char * op : { "Sum", "Mean", "Max", "Min" }) {
+        SpineGraphTestBuilder b("tc_cap_" + std::string(op));
+        b.AddInput("x0", { 2, 6 }, kFloat32);
+        b.AddInput("x1", { 2, 6 }, kFloat32);
+        b.AddOutput("y", { 2, 6 }, kFloat32);
+        b.AddNode("n", op, { "x0", "x1" }, { "y" }).SetSinceVersion(13);
+        auto g = b.Build();
+        EXPECT_FALSE(SpineTileCompilerCapability::Support(*g->GetSpineNodes().front(), g.get())) << op;
+    }
+
+    const std::vector<float> vals{ -3.0f, -2.0f, -1.0f, -0.5f, 0.0f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f, -0.125f };
+    auto                     run_exp = [&]<typename T>(DLDataType dtype) {
+        SpineGraphTestBuilder b("tc_exp");
+        b.AddInput("x", { 2, 6 }, dtype);
+        b.AddOutput("y", { 2, 6 }, dtype);
+        b.AddNode("exp", "Exp", { "x" }, { "y" }).SetSinceVersion(13);
+        auto           in = HostTensorBuffer::Make("x", dtype, { 2, 6 });
+        std::vector<T> typed(vals.size());
+        for (size_t i = 0; i < vals.size(); ++i) {
+            typed[i] = static_cast<T>(vals[i]);
+        }
+        WriteTyped(in, typed);
+        const auto   out = ExecuteGraph(b.Build(), {}, { in }, 2, seed++);
+        const auto   got = ReadTyped<T>(out[0]);
+        const double tol = std::is_same_v<T, _spe_fp16_> ? 2e-3 : 2e-5;
+        ASSERT_EQ(got.size(), typed.size());
+        for (size_t i = 0; i < typed.size(); ++i) {
+            const float expected = static_cast<float>(static_cast<T>(std::exp(static_cast<double>(typed[i]))));
+            EXPECT_NEAR(static_cast<float>(got[i]), expected, tol + tol * std::abs(expected));
+        }
+    };
+    run_exp.template operator()<float>(kFloat32);
+    run_exp.template operator()<_spe_fp16_>(kFloat16);
+}
+
 }  // namespace
 }  // namespace onnxruntime::spacemit

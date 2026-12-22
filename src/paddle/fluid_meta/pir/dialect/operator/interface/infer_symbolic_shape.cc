@@ -231,12 +231,16 @@ bool IsUnary(const std::string & n) {
 bool IsBinary(const std::string & n) {
     static const std::unordered_set<std::string> ops = {
         "pd_op.add",          "pd_op.subtract",     "pd_op.multiply",      "pd_op.divide",
-        "pd_op.pow",          "pd_op.elementwise_pow", "pd_op.add_n",      "pd_op.prelu",
+        "pd_op.pow",          "pd_op.elementwise_pow", "pd_op.prelu",
         "pd_op.equal",        "pd_op.greater_than", "pd_op.greater_equal", "pd_op.less_than",
         "pd_op.less_equal",   "pd_op.logical_and",  "pd_op.logical_or",    "pd_op.logical_xor",
         "pd_op.bitwise_and",  "pd_op.bitwise_or",   "pd_op.bitwise_xor",
     };
     return ops.count(n) > 0;
+}
+
+bool IsNary(const std::string & n) {
+    return n == "pd_op.sum_n" || n == "pd_op.mean_n" || n == "pd_op.max_n" || n == "pd_op.min_n";
 }
 
 }  // namespace
@@ -414,6 +418,23 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         SetShape(ctx, op->result(0), result);
         return true;
     }
+    if (IsNary(name)) {
+        if (op->num_operands() == 0 || op->num_results() != 1) {
+            return false;
+        }
+        for (uint32_t i = 0; i < op->num_operands(); ++i) {
+            if (!op->operand_source(i)) {
+                return false;
+            }
+        }
+        auto result = GetShape(ctx, op->operand_source(0));
+        for (uint32_t i = 1; i < op->num_operands(); ++i) {
+            result = BroadcastDims(result, GetShape(ctx, op->operand_source(i)));
+        }
+        SetShape(ctx, op->result(0), result);
+        return true;
+    }
+
     if (name == "pd_op.where" && op->num_operands() >= 3) {
         const auto condition = GetShape(ctx, op->operand_source(0));
         const auto x = GetShape(ctx, op->operand_source(1));

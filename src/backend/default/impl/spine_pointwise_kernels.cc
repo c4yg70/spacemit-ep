@@ -13,6 +13,7 @@ using U             = sk::spe_unary_op;
 using B             = sk::spe_binary_op;
 using L             = ext::spe_logical_op;
 using BW            = ext::spe_bitwise_op;
+using N             = sk::spe_nary_op;
 using Ns            = artifacts::SpeKernelNs;
 
 int KernelDType(DLDataType dtype) {
@@ -253,12 +254,47 @@ template <typename T> BitwiseBinary2DFunction BitwiseBinaryKernel(Ns ns, BW op) 
             SPINE_THROW_INVALID_ARGUMENT("unavailable Default bitwise binary 2D op");
     }
 }
+
+template <typename T> Nary2DFunction NaryKernel(Ns ns, N op) {
+    UNUSED_PARAMETER(ns);
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, _spe_fp16_>) {
+        switch (op) {
+            case N::Sum:
+                return SPINE_2D_KERNEL(spe_nary_2d, T, N::Sum);
+            case N::Mean:
+                return SPINE_2D_KERNEL(spe_nary_2d, T, N::Mean);
+            case N::Max:
+                return SPINE_2D_KERNEL(spe_nary_2d, T, N::Max);
+            case N::Min:
+                return SPINE_2D_KERNEL(spe_nary_2d, T, N::Min);
+            default:
+                SPINE_THROW_INVALID_ARGUMENT("unavailable Default floating n-ary 2D op");
+        }
+    } else {
+        switch (op) {
+            case N::Max:
+                return SPINE_2D_KERNEL(spe_nary_2d, T, N::Max);
+            case N::Min:
+                return SPINE_2D_KERNEL(spe_nary_2d, T, N::Min);
+            default:
+                SPINE_THROW_INVALID_ARGUMENT("unavailable Default integer n-ary 2D op");
+        }
+    }
+}
 }  // namespace
 
 sk::spe_binary_op BinaryOperation(std::string_view kind) {
     const auto op = static_cast<sk::spe_binary_op>(artifacts::SpeKernelBinaryOpId(kind));
     if (op == sk::spe_binary_op::BINARY_NONE) {
         SPINE_THROW_INVALID_ARGUMENT("unsupported native binary operation: {}", kind);
+    }
+    return op;
+}
+
+sk::spe_nary_op NaryOperation(std::string_view kind) {
+    const auto op = static_cast<sk::spe_nary_op>(artifacts::SpeKernelNaryOpId(kind));
+    if (op == sk::spe_nary_op::NARY_NONE) {
+        SPINE_THROW_INVALID_ARGUMENT("unsupported native n-ary operation: {}", kind);
     }
     return op;
 }
@@ -502,6 +538,34 @@ BitwiseBinary2DFunction SelectBitwiseBinary2D(uint64_t arch, DLDataType dtype, B
             return BitwiseBinaryKernel<uint64_t>(ns, op);
         default:
             SPINE_THROW_INVALID_ARGUMENT("unavailable Default bitwise binary 2D dtype");
+    }
+}
+
+Nary2DFunction SelectNary2D(uint64_t arch, DLDataType dtype, N op) {
+    const auto ns = artifacts::SelectSpeNary2DNs(arch, KernelDType(dtype), static_cast<int>(op));
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat32):
+            return NaryKernel<float>(ns, op);
+        case core::DTypeKey(core::dtype::kFloat16):
+            return NaryKernel<_spe_fp16_>(ns, op);
+        case core::DTypeKey(core::dtype::kInt8):
+            return NaryKernel<int8_t>(ns, op);
+        case core::DTypeKey(core::dtype::kUInt8):
+            return NaryKernel<uint8_t>(ns, op);
+        case core::DTypeKey(core::dtype::kInt16):
+            return NaryKernel<int16_t>(ns, op);
+        case core::DTypeKey(core::dtype::kUInt16):
+            return NaryKernel<uint16_t>(ns, op);
+        case core::DTypeKey(core::dtype::kInt32):
+            return NaryKernel<int32_t>(ns, op);
+        case core::DTypeKey(core::dtype::kUInt32):
+            return NaryKernel<uint32_t>(ns, op);
+        case core::DTypeKey(core::dtype::kInt64):
+            return NaryKernel<int64_t>(ns, op);
+        case core::DTypeKey(core::dtype::kUInt64):
+            return NaryKernel<uint64_t>(ns, op);
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unavailable Default n-ary 2D dtype");
     }
 }
 

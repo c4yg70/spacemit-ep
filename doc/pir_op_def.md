@@ -1,6 +1,6 @@
 # PIR 算子定义
 
-本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **183 个 `pd_op.*`**。其中 **136** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
+本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **186 个 `pd_op.*`**。其中 **139** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
 `SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
 
@@ -26,7 +26,6 @@ MatMul 绑定原节点的结果和来源信息。
 | --- | --- | --- | --- |
 | `pd_op.abs` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素取绝对值。 |
 | `pd_op.add` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 按广播规则相加。 |
-| `pd_op.add_n` | `x[]` → `out` | 无 | 对输入列表逐元素求和。 |
 | `pd_op.atan2` | `x, y` → `out` | 无 | 以 `x` 为纵坐标、`y` 为横坐标，求带象限的角。 |
 | `pd_op.bitwise_and` | `x, y` → `out` | 无 | 逐元素按位与。 |
 | `pd_op.bitwise_not` | `x` → `out` | 无 | 逐元素按位取反。 |
@@ -43,7 +42,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.elu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `alpha: float = 1.0f`, `precision: str = "float"` | ELU 激活，`alpha` 缩放负半轴的指数支路。 |
 | `pd_op.equal` | `x, y` → `out` | 无 | 逐元素相等比较。 |
 | `pd_op.erf` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素误差函数。 |
-| `pd_op.exp` | `x` → `out` | 无 | 逐元素自然指数。 |
+| `pd_op.exp` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素自然指数。 |
 | `pd_op.floor` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素向下取整。 |
 | `pd_op.floor_divide` | `x, y` → `out` | 无 | 逐元素相除后向下取整。 |
 | `pd_op.gelu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `approximate: bool = false`, `precision: str = "float"` | 高斯误差线性激活。YAML 的 `approximate` 为布尔值，Default 执行使用字符串 `"none"`（erf 公式）或 `"tanh"`。 [Default 一元算子] |
@@ -63,7 +62,10 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.logical_not` | `x` → `out` | 无 | 逐元素逻辑非。 |
 | `pd_op.logical_or` | `x, y` → `out` | 无 | 逐元素逻辑或。 |
 | `pd_op.logical_xor` | `x, y` → `out` | 无 | 逐元素逻辑异或。 |
+| `pd_op.max_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型张量按广播规则逐元素取最大值（浮点遵循 PropagateNaN）。 |
 | `pd_op.maximum` | `x, y` → `out` | 无 | 按广播规则取两个值的较大值。 |
+| `pd_op.mean_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型浮点张量按广播规则逐元素求算术平均。 |
+| `pd_op.min_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型张量按广播规则逐元素取最小值（浮点遵循 PropagateNaN）。 |
 | `pd_op.minimum` | `x, y` → `out` | 无 | 按广播规则取两个值的较小值。 |
 | `pd_op.multiply` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 按广播规则相乘。 |
 | `pd_op.neg` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素取负。 |
@@ -83,6 +85,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.softsign` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 计算 `x / (1 + abs(x))`。 |
 | `pd_op.sqrt` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素平方根。 |
 | `pd_op.subtract` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 按广播规则相减。 |
+| `pd_op.sum_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型浮点张量按广播规则逐元素求和。 |
 | `pd_op.swish` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 计算 `x * sigmoid(x)`。Default 的推理属性 `beta` 可将 sigmoid 的输入改为 `beta * x`，缺省为 `1`。 [Default 一元算子] |
 | `pd_op.tan` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素正切。 |
 | `pd_op.tanh` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素双曲正切。 |
@@ -188,7 +191,7 @@ MatMul 绑定原节点的结果和来源信息。
 
 ### 导入和构造的实际表示
 
-- 张量列表构造形式以 `builtin.combine` 的单个 `VectorType` 值传给 `pd_op.concat` 或 `pd_op.add_n`。导入形式可把列表元素直接排成操作数。通用 `pd_op.split` 构造路径返回一个含分段成员的 `VectorType` 值，可用 `builtin.slice` 或 `builtin.split` 读取。导入形式每段一个结果，分段属性为 `split`、`num` 或 `num_outputs`，后者表示向上取整的段长和可能更短的尾段。兼容定义 `pd_op.split_with_num` 的通用构造沿用单结果回退，调用方可指定向量结果类型。 [通用构造] [SpineGraph 导入器] [CINN 兼容改写]
+- 张量列表构造形式以 `builtin.combine` 的单个 `VectorType` 值传给 `pd_op.concat`。导入形式可把列表元素直接排成操作数。通用 `pd_op.split` 构造路径返回一个含分段成员的 `VectorType` 值，可用 `builtin.slice` 或 `builtin.split` 读取。导入形式每段一个结果，分段属性为 `split`、`num` 或 `num_outputs`，后者表示向上取整的段长和可能更短的尾段。兼容定义 `pd_op.split_with_num` 的通用构造沿用单结果回退，调用方可指定向量结果类型。 [通用构造] [SpineGraph 导入器] [CINN 兼容改写]
 - 直接构造时，星号参数按声明顺序成为操作数。例如 `pd_op.scale(x, scale, bias)` 显式传值时两个标量都可物化，省略时构造器补标量 `scale=1` 和属性 `bias=0`。用于承载标量的 `pd_op.full` 本身由生成器直接写入 `shape`、`value`、`dtype`、`place` 属性。导入形式可把 `reshape` 的 `shape`、`squeeze` 或 `unsqueeze` 的 `axis` 以及常量归约 `axis` 留在属性里。`reshape` 的 `result_axis_roles` 若显式存在，其长度等于结果秩，每项取 `AxisRole` 枚举之一。空数组描述零秩结果，省略属性表示由分析推导。 [通用构造] [SpineGraph 导入器] [Reshape 轴角色]
 - `pd_op.assign_value` 的 `values` 长度必须为 1 或等于结果元素数。`shape=[]` 产生一个标量，含零长维的形状允许空列表。静态和符号推断可读取一维 INT32/INT64 结果作为参数。编译器把可解析的 view 参数折入属性，把用作数据的结果放进 `pd_op.module_init` 统一物化。TileCompiler 对物化张量沿用各维长度为正的约束。 [字面量读取] [初始化准备]
 - 通用定义中的计算模式 `precision` 为 `"float"` 或 `"int8"`，张量元素类型由各个 SSA 值的类型给出。Conv、MatMul 和归一化等固定槽位形式会补空操作数。例如普通的无偏置浮点 Conv/MatMul 会保留空偏置槽和空编码槽。逐元素浮点形式保留实际操作数，编码一元形式统一为 `(x, x_scale, x_zp, out_scale, out_zp)`，编码二元形式统一为 `(x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp)`。其中 `clip` 的 `min`、`max`，以及编码 `mean`、`sum` 的 `axis` 保留为属性。Conv/MatMul 的 `out_dtype` 可显式选择 INT8 计算的 F16/F32 实值结果，此时两个输出编码槽留空。 [通用构造] [量化操作数] [QDQ 表示]

@@ -121,6 +121,10 @@ std::unique_ptr<ComputeDispatch> CreateBitwiseDispatch(const OperatorItem &,
                                                        const std::vector<SpineTensorInfo> &,
                                                        const SpineTensorInfo &,
                                                        const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateNaryDispatch(const OperatorItem &,
+                                                    const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
+                                                    const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreatePadDispatch(const OperatorItem &,
                                                    const std::vector<SpineTensorInfo> &,
                                                    const SpineTensorInfo &,
