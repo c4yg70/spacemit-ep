@@ -6,11 +6,32 @@
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
 
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <type_traits>
 
 namespace mlir::speir::spekernel_ext::scalar {
 using namespace mlir::speir::spekernel;
+
+namespace {
+inline double RoundHalfToEven(double x) {
+    if (!std::isfinite(x) || x == 0.0) {
+        return x;
+    }
+    const double ax = std::fabs(x);
+    if (ax >= 4503599627370496.0) {
+        return x;
+    }
+    const double floor_ax = std::floor(ax);
+    const double frac     = ax - floor_ax;
+    double       rounded  = floor_ax;
+    if (frac > 0.5 || (frac == 0.5 && (static_cast<uint64_t>(floor_ax) & 1ULL) != 0ULL)) {
+        rounded += 1.0;
+    }
+    return std::copysign(rounded, x);
+}
+}  // namespace
 
 template <typename in_type, typename out_type, spekernel::spe_unary_op op>
 void spe_unary_2d(void *  in,
@@ -38,6 +59,54 @@ void spe_unary_2d(void *  in,
                     const in_type v = in_ptr[i];
                     out_ptr[i]      = v < 0 ? static_cast<in_type>(U{ 0 } - static_cast<U>(v)) : v;
                 }
+            }
+            continue;
+        }
+        if constexpr (op == spe_unary_op::Sign && std::is_same_v<in_type, out_type> && std::is_integral_v<in_type>) {
+            for (int64_t i = 0; i < x1; ++i) {
+                const in_type v = in_ptr[i];
+                if constexpr (std::is_unsigned_v<in_type>) {
+                    out_ptr[i] = v > 0 ? out_type{ 1 } : out_type{ 0 };
+                } else {
+                    out_ptr[i] = v > 0 ? out_type{ 1 } : (v < 0 ? out_type{ -1 } : out_type{ 0 });
+                }
+            }
+            continue;
+        }
+        if constexpr (op == spe_unary_op::Shrink) {
+            const float bias  = unary_cfg ? unary_cfg->parameters.Shrink.bias : 0.0f;
+            const float lambd = unary_cfg ? unary_cfg->parameters.Shrink.lambd : 0.5f;
+            for (int64_t i = 0; i < x1; ++i) {
+                const float val = static_cast<float>(in_ptr[i]);
+                float       res = 0.0f;
+                if (val < -lambd) {
+                    res = val + bias;
+                } else if (val > lambd) {
+                    res = val - bias;
+                }
+                out_ptr[i] = static_cast<out_type>(res);
+            }
+            continue;
+        }
+        if constexpr (op == spe_unary_op::ThresholdedRelu) {
+            const float alpha = unary_cfg ? unary_cfg->parameters.ThresholdedRelu.alpha : 1.0f;
+            for (int64_t i = 0; i < x1; ++i) {
+                const float val = static_cast<float>(in_ptr[i]);
+                out_ptr[i]      = val > alpha ? static_cast<out_type>(in_ptr[i]) : static_cast<out_type>(0.0f);
+            }
+            continue;
+        }
+        if constexpr (op == spe_unary_op::Round && std::is_same_v<in_type, out_type>) {
+            for (int64_t i = 0; i < x1; ++i) {
+                if constexpr (std::is_same_v<in_type, _spe_fp16_>) {
+                    uint16_t raw = 0;
+                    std::memcpy(&raw, &in_ptr[i], sizeof(raw));
+                    if ((raw & 0x7FFFu) == 0u) {
+                        out_ptr[i] = in_ptr[i];
+                        continue;
+                    }
+                }
+                out_ptr[i] = static_cast<out_type>(RoundHalfToEven(static_cast<double>(in_ptr[i])));
             }
             continue;
         }
@@ -144,6 +213,17 @@ void spe_unary_2d(void *  in,
                 out_val = std::floor(in_val);
             } else if constexpr (op == spe_unary_op::Ceil) {
                 out_val = std::ceil(in_val);
+            } else if constexpr (op == spe_unary_op::Expm1) {
+                out_val = std::expm1(in_val);
+            } else if constexpr (op == spe_unary_op::Log1p) {
+                out_val = std::log1p(in_val);
+            } else if constexpr (op == spe_unary_op::Round) {
+                out_val = RoundHalfToEven(in_val);
+            } else if constexpr (op == spe_unary_op::Sign) {
+                out_val = (in_val > 0.0) ? 1.0 : ((in_val < 0.0) ? -1.0 : 0.0);
+            } else if constexpr (op == spe_unary_op::Mish) {
+                const double sp = std::max(in_val, 0.0) + std::log1p(std::exp(-std::abs(in_val)));
+                out_val         = in_val * std::tanh(sp);
             }
             out_ptr[i] = static_cast<out_type>(out_val);
         }
@@ -762,5 +842,36 @@ template void spe_unary_2d<uint64_t, uint64_t, spe_unary_op::Abs>(void *,
                                                                   int64_t,
                                                                   int64_t,
                                                                   void *);
+
+#define INSTANTIATE_UNARY_SAME(T, OP)                                                                               \
+    template void spe_unary_2d<T, T, spe_unary_op::OP>(void *, int64_t, int64_t, void *, int64_t, int64_t, int64_t, \
+                                                       int64_t, void *);
+
+#define INSTANTIATE_UNARY_FLOAT(OP)   \
+    INSTANTIATE_UNARY_SAME(float, OP) \
+    INSTANTIATE_UNARY_SAME(_spe_fp16_, OP)
+
+#define INSTANTIATE_UNARY_TEN_TYPES(OP)  \
+    INSTANTIATE_UNARY_FLOAT(OP)          \
+    INSTANTIATE_UNARY_SAME(int8_t, OP)   \
+    INSTANTIATE_UNARY_SAME(uint8_t, OP)  \
+    INSTANTIATE_UNARY_SAME(int16_t, OP)  \
+    INSTANTIATE_UNARY_SAME(uint16_t, OP) \
+    INSTANTIATE_UNARY_SAME(int32_t, OP)  \
+    INSTANTIATE_UNARY_SAME(uint32_t, OP) \
+    INSTANTIATE_UNARY_SAME(int64_t, OP)  \
+    INSTANTIATE_UNARY_SAME(uint64_t, OP)
+
+INSTANTIATE_UNARY_FLOAT(Expm1)
+INSTANTIATE_UNARY_FLOAT(Log1p)
+INSTANTIATE_UNARY_FLOAT(Round)
+INSTANTIATE_UNARY_FLOAT(Mish)
+INSTANTIATE_UNARY_FLOAT(ThresholdedRelu)
+INSTANTIATE_UNARY_TEN_TYPES(Sign)
+INSTANTIATE_UNARY_TEN_TYPES(Shrink)
+
+#undef INSTANTIATE_UNARY_TEN_TYPES
+#undef INSTANTIATE_UNARY_FLOAT
+#undef INSTANTIATE_UNARY_SAME
 
 }  // namespace mlir::speir::spekernel_ext::scalar

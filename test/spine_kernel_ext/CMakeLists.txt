@@ -190,8 +190,9 @@ add_test(NAME ${SPINE_KERNEL_EXT_GDW_TEST} COMMAND ${SPINE_KERNEL_EXT_GDW_TEST})
 # Link the actual core exports, including every retained 2D template instance.
 set(SPINE_KERNEL_EXT_POINTWISE_TEST
     spacemit_spekernel_ext_pointwise_2d_unit_test)
-add_executable(${SPINE_KERNEL_EXT_POINTWISE_TEST}
-               spe_kernel_ext_pointwise_2d_test.cc)
+add_executable(
+  ${SPINE_KERNEL_EXT_POINTWISE_TEST} spe_kernel_ext_pointwise_2d_test.cc
+                                     spe_kernel_ext_pointwise_new_ops_test.cc)
 target_include_directories(${SPINE_KERNEL_EXT_POINTWISE_TEST}
                            PRIVATE ${SPINE_KERNEL_EXT_TEST_INCLUDES})
 target_compile_features(${SPINE_KERNEL_EXT_POINTWISE_TEST} PRIVATE cxx_std_17)

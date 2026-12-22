@@ -6,6 +6,12 @@
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_common_inner.h"
 
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
+
 namespace mlir::speir::spekernel_ext::scalar {
 using namespace mlir::speir::spekernel;
 
@@ -38,6 +44,57 @@ void spe_binary_2d(void *  lhs,
     const int64_t rows = pointwise_detail::BroadcastExtent(x0, x2);
     const int64_t cols = pointwise_detail::BroadcastExtent(x1, x3);
     if (pointwise_detail::Empty(rows, cols)) {
+        return;
+    }
+    if constexpr ((op == spe_binary_op::ModFloor || op == spe_binary_op::ModTrunc) &&
+                  std::is_same_v<lhs_type, rhs_type> && std::is_same_v<lhs_type, out_type> &&
+                  std::is_integral_v<lhs_type>) {
+        const int64_t rhs_rows = (x2 == 1) ? 1 : rows;
+        for (int64_t r = 0; r < rhs_rows; ++r) {
+            const auto * rhs_ptr = pointwise_detail::Row<rhs_type>(rhs, rhs_offset, rhs_stride, r);
+            for (int64_t c = 0; c < x3; ++c) {
+                if (rhs_ptr[c] == rhs_type{ 0 }) {
+                    throw std::invalid_argument("Integer modulo by zero");
+                }
+            }
+        }
+        for (int64_t row = 0; row < rows; ++row) {
+            const auto * lhs_ptr = pointwise_detail::Row<lhs_type>(lhs, lhs_offset, lhs_stride, x0 == 1 ? 0 : row);
+            const auto * rhs_ptr = pointwise_detail::Row<rhs_type>(rhs, rhs_offset, rhs_stride, x2 == 1 ? 0 : row);
+            auto *       out_ptr = pointwise_detail::Row<out_type>(out, out_offset, out_stride, row);
+            for (int64_t i = 0; i < cols; ++i) {
+                const lhs_type a = lhs_ptr[x1 == 1 ? 0 : i];
+                const rhs_type b = rhs_ptr[x3 == 1 ? 0 : i];
+                if constexpr (std::is_signed_v<lhs_type>) {
+                    if (a == std::numeric_limits<lhs_type>::min() && b == rhs_type{ -1 }) {
+                        out_ptr[i] = out_type{ 0 };
+                    } else {
+                        out_type res = static_cast<out_type>(a % b);
+                        if constexpr (op == spe_binary_op::ModFloor) {
+                            if (res != 0 && ((res < 0) != (b < 0))) {
+                                res = static_cast<out_type>(res + b);
+                            }
+                        }
+                        out_ptr[i] = res;
+                    }
+                } else {
+                    out_ptr[i] = static_cast<out_type>(a % b);
+                }
+            }
+        }
+        return;
+    }
+    if constexpr (op == spe_binary_op::ModTrunc && !std::is_integral_v<lhs_type>) {
+        for (int64_t row = 0; row < rows; ++row) {
+            const auto * lhs_ptr = pointwise_detail::Row<lhs_type>(lhs, lhs_offset, lhs_stride, x0 == 1 ? 0 : row);
+            const auto * rhs_ptr = pointwise_detail::Row<rhs_type>(rhs, rhs_offset, rhs_stride, x2 == 1 ? 0 : row);
+            auto *       out_ptr = pointwise_detail::Row<out_type>(out, out_offset, out_stride, row);
+            for (int64_t i = 0; i < cols; ++i) {
+                const float a = static_cast<float>(lhs_ptr[x1 == 1 ? 0 : i]);
+                const float b = static_cast<float>(rhs_ptr[x3 == 1 ? 0 : i]);
+                out_ptr[i]    = static_cast<out_type>(std::fmod(a, b));
+            }
+        }
         return;
     }
     for (int64_t row = 0; row < rows; ++row) {
@@ -661,5 +718,28 @@ template void spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::S
                                                                                        int64_t,
                                                                                        int64_t,
                                                                                        int64_t);
+
+#define INSTANTIATE_BINARY_SAME(T, OP)                                                                           \
+    template void spe_binary_2d<T, T, T, spe_binary_op::OP>(void *, int64_t, int64_t, void *, int64_t, int64_t,  \
+                                                            void *, int64_t, int64_t, int64_t, int64_t, int64_t, \
+                                                            int64_t);
+
+#define INSTANTIATE_BINARY_INTEGERS(OP)   \
+    INSTANTIATE_BINARY_SAME(int8_t, OP)   \
+    INSTANTIATE_BINARY_SAME(uint8_t, OP)  \
+    INSTANTIATE_BINARY_SAME(int16_t, OP)  \
+    INSTANTIATE_BINARY_SAME(uint16_t, OP) \
+    INSTANTIATE_BINARY_SAME(int32_t, OP)  \
+    INSTANTIATE_BINARY_SAME(uint32_t, OP) \
+    INSTANTIATE_BINARY_SAME(int64_t, OP)  \
+    INSTANTIATE_BINARY_SAME(uint64_t, OP)
+
+INSTANTIATE_BINARY_INTEGERS(ModFloor)
+INSTANTIATE_BINARY_INTEGERS(ModTrunc)
+INSTANTIATE_BINARY_SAME(float, ModTrunc)
+INSTANTIATE_BINARY_SAME(_spe_fp16_, ModTrunc)
+
+#undef INSTANTIATE_BINARY_INTEGERS
+#undef INSTANTIATE_BINARY_SAME
 
 }  // namespace mlir::speir::spekernel_ext::scalar

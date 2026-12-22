@@ -114,6 +114,7 @@ NC 预留开头 `c` 个槽，随后放置 `[n,c]` 分块。CN 使用含 `n` 个�
 LUT 跨行保留。u8 再量化与二元浮点回退覆盖所有 VL 迭代，遵守 PReLU 斜率偏移。
 混合数据类型 MUL vv 和量化 PReLU sv 的扩展标量回退见相关说明。
 `spe_binary_2d` 新增同类型 FP32/FP16 的 `GegluErf`、`GegluTanh` 与 `Swiglu` 零溢出 2D RVV 内联汇编实例（仅 `vv` 同形，拒绝广播）：常量表放 `.rodata` 且在 2D 外层行循环之前一次性加载；FP32 `GegluErf` 使用 `e32m4`（8 组满载、无常量预广播），FP32 `GegluTanh` 使用 `e32m2`、GeGLU FP16 均使用 `e16m1` 扩宽至 `e32m2` 并在外层行循环前预广播多项式常量，`Swiglu` FP32/FP16 分别使用 `e32m4` 与 `e16m2` 扩宽至 `e32m4`（11 个 `SpeSigmoidConstants` 常量全部常驻 `ft0..ft10`），均在 FP32 域完成激活与门控乘法后仅窄化写回一次；`GegluTanh` 先算 `0.5 * (1 + tanh(t))` 再乘 `x` 避免 FP32 大值提前溢出，仅对 Padé 自变量钳位至 `[-9, 9]`，不对最终输出截断；`Swiglu` FP16 直接使用 `vfncvt` 窄化以保留 `NaN`/`±Inf`。
+此外，`spe_unary_2d` 新增 `Round`/`Mish`/`ThresholdedRelu`（FP32/FP16）与 `Sign`/`Shrink`（10 种类型）的 RVV 向量实现（`Round` 显式使用 `__RISCV_FRM_RNE`，`Mish` 使用单次 `exp(-|x|)` 有理形式）；`spe_binary_2d` 新增 8 种整数 `ModFloor`/`ModTrunc`（前置向量零除数检测与 `vrem`/`vremu`）；`spe_bitwise_binary_2d` 新增 4 种无符号整数 `ShiftLeft`/`ShiftRight`（区分 `vv`/`vx`/`xv` 且对 `shift >= bitwidth` 掩码归零）；新增 `spe_nary_2d.cc` 提供 `Sum`/`Mean`（FP32/FP16，FP16 扩宽 FP32 累加）与 `Max`/`Min`（10 种类型，浮点通过 `vmfne` 显式 PropagateNaN）。`Expm1`/`Log1p` 与浮点 `ModTrunc` 首期保持标量回退。
 
 s8 到 f32 的二维反量化仅在输入行紧密排列、输出行有额外间距且运行时向量容量可跨至少两行复用时批量处理。
 一个寄存器组保存整批转换结果，另一组逐行提取，保留字节行距和原数值运算顺序。不符合条件的几何配置及单行尾部沿用逐行循环，无需新增产物或临时内存。
