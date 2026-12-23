@@ -10,6 +10,151 @@
 #include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 
 namespace spacemit::optimizer_test {
+TEST(OptimizerPassOptions, AttentionCastDoesNotCrossMatrixTransposes) {
+    namespace fe     = cinn::tile_compiler;
+    const auto check = [](const SpineDims & input, const SpineDims & perm, const SpineDims & axes) {
+        // Use the same head layout for all cases, including a trailing unit axis and
+        // a complex permutation whose single-axis decomposition touches the last axis.
+        const SpineDims       heads{ 2, 2, 32, 64 };
+        const auto            f32 = core::dtype::kFloat32;
+        SpineGraphTestBuilder b("matrix_transpose");
+        b.AddInput("x", input, f32);
+        b.AddInput("k", heads, f32);
+        b.AddInput("v", heads, f32);
+        SpineDims transposed;
+        for (auto axis : perm) {
+            transposed.push_back(input[axis]);
+        }
+        b.AddTensor("t", transposed, f32);
+        b.AddNode("t", "Transpose", { "x" }, { "t" }).AddAttribute("perm", perm);
+        if (!axes.empty()) {
+            b.AddTensor("q", heads, f32);
+            b.AddNode("q", "Squeeze", { "t" }, { "q" }).AddAttribute("axes", axes);
+        }
+        b.AddTensor("ctx", heads, f32);
+        b.AddNode("attention", "Attention", { axes.empty() ? "t" : "q", "k", "v" }, { "ctx" })
+            .AddAttribute("q_num_heads", 2);
+        b.AddOutput("y", { 2, 2, 64, 32 }, f32);
+        b.AddNode("y", "Transpose", { "ctx" }, { "y" }).AddAttribute("perm", SpineDims{ 0, 1, 3, 2 });
+        auto graph = b.Build();
+        auto g     = fe::SpineGraphImporter::ImportForAnalysis(*graph);
+        fe::RunPassesFrontendCommon(g, fe::DefaultFrontendOptions(1));
+        EXPECT_TRUE(HasValidSsaOrder(*g.program->block()));
+        int count = 0;
+        for (auto & op : *g.program->block()) {
+            if (op.name() == "pd_op.transpose") {
+                ++count;
+                EXPECT_TRUE(pir::ValueDtype(op.result(0)).isa<pir::Float32Type>());
+            }
+        }
+        EXPECT_EQ(count, 2);
+        auto * out = g.outputs.at(0).defining_op();
+        ASSERT_TRUE(out && out->name() == "pd_op.transpose");
+        auto * cast = out->operand_source(0).defining_op();
+        ASSERT_TRUE(cast && cast->name() == "pd_op.cast");
+        EXPECT_TRUE(pir::ValueDtype(cast->operand_source(0)).isa<pir::Float16Type>());
+    };
+    check({ 2, 2, 64, 32 }, { 0, 1, 3, 2 }, {});
+    check({ 2, 2, 64, 32, 1 }, { 0, 1, 3, 2, 4 }, { 4 });
+    check({ 2, 32, 2, 1, 64 }, { 0, 3, 2, 1, 4 }, { 1 });
+}
+
+TEST(OptimizerPassOptions, AttentionCastMovementPreservesMasksAndOutputBindings) {
+    namespace fe     = cinn::tile_compiler;
+    const auto check = [](const fe::FrontendPassOptions & options, bool move, bool observe) {
+        SpineGraphTestBuilder b("attention_layout");
+        const auto            f32 = core::dtype::kFloat32;
+        const SpineDims       heads{ 1, 2, 7, 3 };
+        b.AddInput("x", { 7, 2, 3 }, f32);
+        b.AddTensor("shared", { 2, 7, 3 }, f32);
+        b.AddNode("shared", "Transpose", { "x" }, { "shared" }).AddAttribute("perm", SpineDims{ 1, 0, 2 });
+        b.AddTensor("qk", heads, f32);
+        b.AddNode("qk", "Unsqueeze", { "shared" }, { "qk" }).AddAttribute("axes", SpineDims{ 0 });
+        b.AddInput("v", { 7, 2, 1, 3 }, f32);
+        b.AddTensor("vt", { 2, 7, 1, 3 }, f32);
+        b.AddNode("vt", "Transpose", { "v" }, { "vt" }).AddAttribute("perm", SpineDims{ 1, 0, 2, 3 });
+        b.AddTensor("value", heads, f32);
+        b.AddNode("value", "Reshape", { "vt" }, { "value" }).AddAttribute("shape", heads);
+        b.AddInput("bias", { 7, 2, 7 }, f32);
+        b.AddTensor("mask", { 2, 7, 7 }, f32);
+        b.AddNode("mask", "Transpose", { "bias" }, { "mask" }).AddAttribute("perm", SpineDims{ 1, 0, 2 });
+        if (observe) {
+            b.AddOutput("context", heads, f32);
+        } else {
+            b.AddTensor("context", heads, f32);
+        }
+        b.AddNode("attn", "Attention", { "qk", "qk", "value", "mask" }, { "context" }).AddAttribute("q_num_heads", 2);
+        b.AddTensor("squeezed", { 2, 7, 3 }, f32);
+        b.AddNode("squeezed", "Squeeze", { "context" }, { "squeezed" }).AddAttribute("axes", SpineDims{ 0 });
+        b.AddOutput("y", { 7, 2, 3 }, f32);
+        b.AddNode("y", "Transpose", { "squeezed" }, { "y" }).AddAttribute("perm", SpineDims{ 1, 0, 2 });
+        auto graph = b.Build();
+        auto g     = fe::SpineGraphImporter::ImportForAnalysis(*graph);
+        fe::RunPassesFrontendCommon(g, options);
+        EXPECT_TRUE(HasValidSsaOrder(*g.program->block()));
+        size_t casts = 0, transposes = 0, half_transposes = 0;
+        for (auto & op : *g.program->block()) {
+            if (op.name() == "pd_op.cast") {
+                ++casts;
+            }
+            if (op.name() == "pd_op.transpose") {
+                ++transposes;
+                if (pir::ValueDtype(op.result(0)).isa<pir::Float16Type>()) {
+                    ++half_transposes;
+                }
+            }
+            if (op.name() == "pd_op.attention") {
+                EXPECT_EQ(op.operand_source(0), op.operand_source(1));
+                if (options.fp32_attention_to_fp16) {
+                    auto * mask = op.operand_source(3).defining_op();
+                    ASSERT_TRUE(mask && mask->name() == "pd_op.cast");
+                    auto * v = op.operand_source(2).defining_op();
+                    ASSERT_TRUE(v);
+                    EXPECT_EQ(v->name(), move ? "pd_op.reshape" : "pd_op.cast");
+                }
+            }
+        }
+        EXPECT_EQ(transposes, 4u);
+        EXPECT_EQ(half_transposes, move ? (observe ? 1u : 2u) : 0u);
+        EXPECT_EQ(casts, options.fp32_attention_to_fp16 ? 4u : 0u);
+        ASSERT_EQ(g.outputs.size(), observe ? 2u : 1u);
+        for (auto out : g.outputs) {
+            EXPECT_TRUE(pir::ValueDtype(out).isa<pir::Float32Type>());
+        }
+        EXPECT_EQ(pir::ValueDims(g.outputs.back()), (SpineDims{ 7, 2, 3 }));
+        EXPECT_EQ(g.outputs.back().defining_op()->name(), move && !observe ? "pd_op.cast" : "pd_op.transpose");
+    };
+    check(fe::DefaultFrontendOptions(1), true, false);
+    check(fe::DefaultFrontendOptions(1), true, true);
+    check(fe::TileFrontendOptions(1), false, false);
+    check(fe::DefaultFrontendOptions(0), false, false);
+}
+
+TEST(OptimizerPassOptions, AttentionCastBeforeTransposeDominatesItsUse) {
+    namespace fe = cinn::tile_compiler;
+    const SpineDims       shape{ 1, 2, 2, 3 };
+    SpineGraphTestBuilder b("shared_source_before_transpose");
+    b.AddInput("x", shape, core::dtype::kFloat32);
+    b.AddTensor("v", shape, core::dtype::kFloat32);
+    b.AddNode("permute", "Transpose", { "x" }, { "v" }).AddAttribute("perm", SpineDims{ 0, 2, 1, 3 });
+    b.AddOutput("y", shape, core::dtype::kFloat32);
+    b.AddNode("attention", "Attention", { "x", "x", "v" }, { "y" }).AddAttribute("q_num_heads", 2);
+    auto graph = b.Build();
+    auto g     = fe::SpineGraphImporter::ImportForAnalysis(*graph);
+    fe::RunPassesFrontendCommon(g, fe::DefaultFrontendOptions(1));
+    // Q and K can share the cast inserted just before Attention. V needs its input
+    // before the earlier transpose, even though all three inputs originate at x.
+    EXPECT_TRUE(HasValidSsaOrder(*g.program->block()));
+    auto * restore = g.outputs.at(0).defining_op();
+    ASSERT_TRUE(restore && restore->name() == "pd_op.cast");
+    auto * attention = restore->operand_source(0).defining_op();
+    ASSERT_TRUE(attention && attention->name() == "pd_op.attention");
+    EXPECT_EQ(attention->operand_source(0), attention->operand_source(1));
+    auto * v = attention->operand_source(2).defining_op();
+    ASSERT_TRUE(v && v->name() == "pd_op.transpose");
+    EXPECT_TRUE(pir::ValueDtype(v->operand_source(0)).isa<pir::Float16Type>());
+}
+
 TEST(OptimizerPassOptions, InitializerOrderAndReadDomains) {
     pir::TensorDataContext data;
     auto *                 ctx = pir::IrContext::Instance();

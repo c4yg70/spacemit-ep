@@ -181,6 +181,12 @@ std::vector<int64_t> MoveAxisShape(const std::vector<int64_t> & shape, int64_t f
 
 }  // namespace
 
+bool IsSingleOuterAxisMove(const std::vector<int64_t> & perm) {
+    int64_t from, to;
+    return !perm.empty() && perm.back() == static_cast<int64_t>(perm.size()) - 1 &&
+           IsSingleAxisMove(perm, from, to);
+}
+
 void RewriteTranspose(::pir::Builder & builder, ::pir::Operation * transpose, std::vector<::pir::Value> * outputs) {
     PADDLE_ENFORCE_EQ(transpose->num_operands() == 1 && transpose->num_results() == 1, true,
                       ::common::errors::InvalidArgument("transpose requires one input and one output"));

@@ -15,6 +15,7 @@ build/x86_64/Debug/test/backend/tile_compiler/spacemit_ep_test_backend_tile_comp
 | 验证项 | 所需证据 |
 |---|---|
 | 前端优化选项 | `pass_options_test.cc` 使用活跃 SSA 值和调用方输出，检查共享、默认和动态 QDQ 控制项、禁用传输后绑定以及推迟推导的行为。 |
+| Attention 的 Cast 移动 | `OptimizerPassOptions.AttentionCast*` 检查单轴移动、静态单例视图、共享和导出保护、掩码及 SSA 顺序，并拒绝末轴转置、单例末维和需多步分解的置换。Default 的 `AttentionKeepsPitchedQkvSplitViews` 通过实际前端和布局规划核对末轴 Split 别名与 FP32 K 缩放。 |
 | 目标特化选项 | ConvAdd 测试固定前端，仅切换是否允许覆盖原数据的融合，并保留已有消费者与 HP 边界用例。 |
 | ConvAdd 特征读取移动 | 原 Conv 在残差覆盖前读取特征，融合不能将读取移至写入之后。通过具名输出确认哪个 Add 仍独立执行。 |
 | ConvAdd 残差视图 | 必须有真实消费者在 Add 之后读取旧视图。仅提前创建视图不足以禁止覆盖。 |

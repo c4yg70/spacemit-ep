@@ -9,8 +9,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
 #include "paddle/fluid_meta/pir/transforms/general/static_tensor_utils.h"
+#include "paddle/fluid_meta/pir/transforms/general/transpose_rewrite_pass.h"
 #include "paddle/pir/include/core/builtin_op.h"
 #include "paddle/pir/include/dialect/shape/utils/shape_analysis.h"
 #include "paddle/pir/include/pass/pass_registry.h"
@@ -99,7 +101,59 @@ Operation * CreateCastBefore(Operation * anchor, Block & block, Value src, phi::
     return cast;
 }
 
+bool StaticSingletonView(Operation * op, const TensorDataContext * constants) {
+    if (IsNamed(op, "pd_op.reshape")) {
+        if (!static_tensor::Reshape(op, constants)) return false;
+        const auto non_unit = [](Value value) {
+            auto dims = ValueDims(value);
+            dims.erase(std::remove(dims.begin(), dims.end(), 1), dims.end());
+            return dims;
+        };
+        return non_unit(op->operand_source(0)) == non_unit(op->result(0));
+    }
+    if (!IsNamed(op, "pd_op.squeeze") && !IsNamed(op, "pd_op.unsqueeze")) return false;
+    // Imported constant axes are canonical attributes. Never rely on a declared
+    // result shape to prove a runtime axis or an unresolved singleton.
+    int64_t count;
+    if (op->num_operands() != 1 || !static_tensor::Product(ValueDims(op->operand_source(0)), &count)) return false;
+    try {
+        const auto types = paddle::dialect::InferMetaForOp(op->name(), op->operands_source(), op->attributes());
+        return types.size() == 1 && types.front() == op->result(0).type();
+    } catch (const std::invalid_argument &) {
+        return false;
+    }
+}
+
+// Walk outwards from Attention. Only move as far as the last permutation:
+// views by themselves save no traffic and may belong to the packed path.
+std::vector<Operation *> PrivateLayout(Value edge, bool input, Block & block,
+                                      const std::vector<Value> & outputs, const TensorDataContext * constants) {
+    std::vector<Operation *> path;
+    size_t end = 0;
+    while (static_tensor::Private(edge, &outputs)) {
+        if (!input && edge.use_begin()->index() != 0) break;
+        auto * op = input ? edge.defining_op() : edge.use_begin()->owner();
+        if (!op || op->GetParent() != &block || op->num_operands() == 0 || !op->operand_source(0) ||
+            op->num_results() != 1 || !ValueDtype(op->operand_source(0)).isa<Float32Type>() ||
+            !ValueDtype(op->result(0)).isa<Float32Type>()) break;
+        static_tensor::Dims perm;
+        if (static_tensor::Permutation(op, &perm)) {
+            // Keep matrix transposes in their original dtype. A multi-step
+            // decomposition can move the last axis even when the final perm does not.
+            if (!IsSingleOuterAxisMove(perm) || ValueDims(op->result(0)).back() <= 1) break;
+            end = path.size() + 1;
+        } else if (!StaticSingletonView(op, constants)) {
+            break;
+        }
+        path.push_back(op);
+        edge = input ? op->operand_source(0) : op->result(0);
+    }
+    path.resize(end);
+    return path;
+}
+
 bool ConvertFloatingToHalf(Operation * attention, Block & block, std::vector<Value> * outputs,
+                           bool move_casts, const TensorDataContext * constants,
                            std::unordered_map<Value, Value> * f32_to_f16_cache,
                            ShapeConstraintIRAnalysis * shape_analysis) {
     const bool swin = IsNamed(attention, "pd_op.swin_attention");
@@ -129,6 +183,20 @@ bool ConvertFloatingToHalf(Operation * attention, Block & block, std::vector<Val
     // so shared masks (e.g. a graph-level attention_mask) are cast once.
     for (uint32_t i = 0; i < n_in; ++i) {
         const Value src = attention->operand_source(i);
+        if (move_casts && i < 3) {
+            const auto path = PrivateLayout(src, true, block, *outputs, constants);
+            if (!path.empty()) {
+                // Insert before the first layout op. A cached cast of its source
+                // may have been inserted later and need not dominate this use.
+                auto * first = path.back();
+                const auto raw = first->operand_source(0);
+                const auto half = CreateCastBefore(first, block, raw, phi::DataType::FLOAT16, HalfType(raw))->result(0);
+                if (shape_analysis) shape_analysis->ShareShapeOrData(raw, half);
+                first->operand(0).set_source(half);
+                for (auto * op : path) op->result(0).set_type(HalfType(op->result(0)));
+                continue;
+            }
+        }
         Value half_val;
         if (auto it = f32_to_f16_cache->find(src); it != f32_to_f16_cache->end()) {
             half_val = it->second;
@@ -141,6 +209,14 @@ bool ConvertFloatingToHalf(Operation * attention, Block & block, std::vector<Val
         attention->operand(i).set_source(half_val);
     }
 
+    auto * anchor = attention;
+    if (move_casts) {
+        for (auto * op : PrivateLayout(result, false, block, *outputs, constants)) {
+            result.set_type(HalfType(result));
+            anchor = op;
+            result = op->result(0);
+        }
+    }
     std::vector<OpOperand> old_uses;
     for (auto it = result.use_begin(); it != result.use_end(); ++it) old_uses.push_back(*it);
     const Type original_type = result.type();
@@ -150,7 +226,7 @@ bool ConvertFloatingToHalf(Operation * attention, Block & block, std::vector<Val
     auto * out_cast = Operation::Create(
         {result}, {{"dtype", paddle::dialect::DataTypeAttribute::get(ctx, phi::DataType::FLOAT32)}}, {original_type},
         ctx->GetRegisteredOpInfo("pd_op.cast"));
-    block.insert(std::next(Block::Iterator(*attention)), out_cast);
+    block.insert(std::next(Block::Iterator(*anchor)), out_cast);
     const Value restored = out_cast->result(0);
     if (shape_analysis) shape_analysis->ShareShapeOrData(result, restored);
     for (auto & use : old_uses) use.set_source(restored);
@@ -164,8 +240,8 @@ bool ConvertFloatingToHalf(Operation * attention, Block & block, std::vector<Val
 
 }  // namespace
 
-AttentionPrecisionPass::AttentionPrecisionPass(bool cast_fp32_to_fp16)
-    : Pass("attention_precision_pass", 1), cast_fp32_to_fp16_(cast_fp32_to_fp16) {}
+AttentionPrecisionPass::AttentionPrecisionPass(bool cast_fp32_to_fp16, bool move_casts)
+    : Pass("attention_precision_pass", 1), cast_fp32_to_fp16_(cast_fp32_to_fp16), move_casts_(move_casts) {}
 
 void AttentionPrecisionPass::Run(Operation * op) {
     const auto * constants = ::pir::GraphTensors(*this);
@@ -189,13 +265,14 @@ void AttentionPrecisionPass::Run(Operation * op) {
     for (auto * candidate : candidates) {
         if (constants && outputs && ConvertClosedQuantized(candidate, *constants, *outputs)) continue;
         if (cast_fp32_to_fp16_) {
-            ConvertFloatingToHalf(candidate, block, outputs, &f32_to_f16_cache, shape_analysis);
+            ConvertFloatingToHalf(candidate, block, outputs, move_casts_ && outputs, constants,
+                                  &f32_to_f16_cache, shape_analysis);
         }
     }
 }
 
-std::unique_ptr<Pass> CreateAttentionPrecisionPass(bool cast_fp32_to_fp16) {
-    return std::make_unique<AttentionPrecisionPass>(cast_fp32_to_fp16);
+std::unique_ptr<Pass> CreateAttentionPrecisionPass(bool cast_fp32_to_fp16, bool move_casts) {
+    return std::make_unique<AttentionPrecisionPass>(cast_fp32_to_fp16, move_casts);
 }
 
 }  // namespace pir

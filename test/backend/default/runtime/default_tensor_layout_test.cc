@@ -10,6 +10,8 @@
 #include "backend/spine_executor_factory.h"
 #include "core/core.h"
 #include "framework/constant_buffer.h"
+#include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
+#include "paddle/frontend/frontend_optimize.h"
 #include "pir_item_fixture.h"
 #include "spacemit_ep_core.h"
 #include "spert_arch_info.h"
@@ -791,6 +793,83 @@ TEST(DefaultTensorLayoutPlan, ExternalInputCannotBorrowPersistentPreparationStor
     ASSERT_TRUE(executor->Predict().ok());
     for (int64_t i = 0; i < y.Count(); ++i) {
         EXPECT_EQ(y.Get(i), x.Get(i) + (i % 4 < 2 ? 2 : 3));
+    }
+}
+
+TEST(DefaultTensorLayoutPlan, AttentionKeepsPitchedQkvSplitViews) {
+    namespace fe = cinn::tile_compiler;
+    for (int64_t s : { 1, 5 }) {
+        SCOPED_TRACE(s);
+        const auto f32 = core::dtype::kFloat32;
+        const Dims heads{ 1, 2, s, 3 };
+        Builder    b("pitched_qkv");
+        b.AddInput("x", { s, 2, 9 }, f32);
+        b.AddInput("scale", {}, f32);
+        b.AddTensor("qkv", { s, 2, 9 }, f32);
+        b.AddNode("qkv", "Relu", { "x" }, { "qkv" });
+        for (const auto * name : { "q", "k", "v" }) {
+            b.AddTensor(name, { s, 2, 3 }, f32);
+        }
+        auto & split = b.AddNode("split", "Split", { "qkv" }, { "q", "k", "v" });
+        split.AddAttribute("axis", 2);
+        split.AddAttribute("split", Dims{ 3, 3, 3 });
+        for (const std::string name : { "q", "v" }) {
+            b.AddTensor(name + "t", { 2, s, 3 }, f32);
+            b.AddNode(name + "t", "Transpose", { name }, { name + "t" }).AddAttribute("perm", Dims{ 1, 0, 2 });
+            b.AddTensor(name + "4", heads, f32);
+            b.AddNode(name + "4", "Unsqueeze", { name + "t" }, { name + "4" }).AddAttribute("axes", Dims{ 0 });
+        }
+        b.AddTensor("k4", { 1, s, 2, 3 }, f32);
+        b.AddNode("k4", "Unsqueeze", { "k" }, { "k4" }).AddAttribute("axes", Dims{ 0 });
+        b.AddTensor("scaled", { 1, s, 2, 3 }, f32);
+        b.AddNode("scaled", "Mul", { "k4", "scale" }, { "scaled" });
+        b.AddTensor("kt", { 1, 2, 3, s }, f32);
+        b.AddNode("kt", "Transpose", { "scaled" }, { "kt" }).AddAttribute("perm", Dims{ 0, 2, 3, 1 });
+        b.AddTensor("dot", { 1, 2, s, s }, f32);
+        b.AddNode("dot", "MatMul", { "q4", "kt" }, { "dot" });
+        b.AddTensor("p", { 1, 2, s, s }, f32);
+        b.AddNode("p", "Softmax", { "dot" }, { "p" }).AddAttribute("axis", -1);
+        b.AddTensor("ctx", heads, f32);
+        b.AddNode("ctx", "MatMul", { "p", "v4" }, { "ctx" });
+        b.AddTensor("out", { 1, s, 2, 3 }, f32);
+        b.AddNode("out", "Transpose", { "ctx" }, { "out" }).AddAttribute("perm", Dims{ 0, 2, 1, 3 });
+        b.AddOutput("y", { s, 6 }, f32);
+        b.AddNode("y", "Reshape", { "out" }, { "y" }).AddAttribute("shape", Dims{ s, 6 });
+        auto graph = b.Build();
+        auto g     = fe::SpineGraphImporter::Import(*graph);
+        fe::FrontendOptimizer::Optimize(g);
+        operator_impl::TensorLayoutPlan plan;
+        plan.Analyze(g);
+        int splits = 0, attentions = 0, permutes = 0, multiplies = 0;
+        for (auto & op : *g.program->block()) {
+            if (op.name() == "pd_op.split") {
+                ++splits;
+                EXPECT_TRUE(plan.AliasOnly(&op));
+            } else if (op.name() == "pd_op.attention") {
+                ++attentions;
+                EXPECT_EQ(pir::ValueDims(op.result(0)), heads);
+                EXPECT_TRUE(pir::ValueDtype(op.result(0)).isa<pir::Float16Type>());
+                if (s > 1) {
+                    auto * key = op.operand_source(1).defining_op();
+                    ASSERT_TRUE(key && key->name() == "pd_op.permute_single_axis");
+                    auto * cast = key->operand_source(0).defining_op();
+                    ASSERT_TRUE(cast && cast->name() == "pd_op.cast");
+                    auto * scale = cast->operand_source(0).defining_op();
+                    ASSERT_TRUE(scale && scale->name() == "pd_op.multiply");
+                }
+            } else if (op.name() == "pd_op.permute_single_axis") {
+                ++permutes;
+                EXPECT_TRUE(pir::ValueDtype(op.result(0)).isa<pir::Float16Type>());
+            } else if (op.name() == "pd_op.multiply") {
+                ++multiplies;
+                EXPECT_TRUE(pir::ValueDtype(op.result(0)).isa<pir::Float32Type>());
+            }
+        }
+        EXPECT_EQ(splits, 1);
+        EXPECT_EQ(attentions, 1);
+        EXPECT_EQ(multiplies, 1);
+        EXPECT_EQ(permutes, s == 1 ? 0 : 4);
+        EXPECT_TRUE(pir::ValueDtype(g.outputs.at(0)).isa<pir::Float32Type>());
     }
 }
 

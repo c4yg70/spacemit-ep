@@ -859,10 +859,18 @@ void Cooperative(const Context &         c,
     const int64_t first = keys.begin * k.nb, cols = std::min(c.sequence, keys.end * k.nb) - first;
     const int64_t key_bytes   = (keys.end - keys.begin) * dc * bb;
     const int64_t panel_bytes = sc * bb;
-    auto *        scores      = reinterpret_cast<T *>(shared + plan.scores);
+    const int64_t panels      = CeilDiv(c.value_dimension, k.nb);
+    // IME2 needs at least two panels per call to use its full-width pack loop.
+    // Budget the largest sequence shard so all tiles agree, even with uneven splits or no local TCM.
+    const bool    shard_v = std::is_same_v<T, _Float16> && k.mb == 16 && k.nb == 32 && k.kb == 8 && !k.value_nk_view &&
+                         c.attributes.v_scale == 1.f && c.value_dimension >= 2 * k.nb &&
+                         c.strides_bytes[2][c.rank == 3 ? 1 : 2] / element >= c.value_dimension &&
+                         plan.local_bytes / bb / panels >= static_cast<size_t>(CeilDiv(sc, workers));
+    const auto values  = workspace_detail::PartitionWork(sc, id, workers);
+    auto *     scores  = reinterpret_cast<T *>(shared + plan.scores);
     // A grid may have more tiles than resident workers. Never hold a
     // blocking shared allocation while another tile needs it to reach sync.
-    const auto    scratch     = [&]() {
+    const auto scratch = [&]() {
         const auto view = workspace_detail::AlignView(worker.shared_buffer());
         return view.size >= plan.local_bytes ? static_cast<char *>(view.data) : local + plan.packed_q;
     };
@@ -871,11 +879,20 @@ void Cooperative(const Context &         c,
     sk::spe_epilogue_params_t<float> epilogue{};
     for (int64_t head = 0; head < c.batch * c.attributes.heads; ++head) {
         const int64_t b = head / c.attributes.heads, h = head % c.attributes.heads;
-        // Disjoint complete panels preserve the v2 pack kernel's compact output strides.
-        for (int64_t panel = id; panel < CeilDiv(c.value_dimension, k.nb); panel += workers) {
-            const int64_t d = panel * k.nb;
-            PackInput<T>(c, inputs, 2, b, h, 0, d, c.sequence, std::min(k.nb, c.value_dimension - d), scratch(),
-                         shared + panel * panel_bytes, pad);
+        if (shard_v) {
+            const int64_t row    = values.begin * k.kb;
+            const int64_t rows   = std::min(c.sequence, values.end * k.kb) - row;
+            const int64_t bytes  = (values.end - values.begin) * bb;
+            auto *        packed = scratch();
+            PackInput<T>(c, inputs, 2, b, h, row, 0, rows, c.value_dimension, nullptr, packed, pad);
+            // Copy complete blocks including the padding of the last sequence and value tiles.
+            k.copy(packed, 0, bytes, shared, values.begin * bb, panel_bytes, panels, bytes / element);
+        } else {
+            for (int64_t panel = id; panel < panels; panel += workers) {
+                const int64_t d = panel * k.nb;
+                PackInput<T>(c, inputs, 2, b, h, 0, d, c.sequence, std::min(k.nb, c.value_dimension - d), scratch(),
+                             shared + panel * panel_bytes, pad);
+            }
         }
         PackInput<T>(c, inputs, 1, b, h, first, 0, cols, c.qk_dimension, scratch(), local, pad);
         for (int64_t q = 0; q < c.sequence;) {
