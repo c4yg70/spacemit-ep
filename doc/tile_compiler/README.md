@@ -47,7 +47,7 @@
 ## 验证和维护流程
 
 构建目标、定向测试与 K3 部署见 [build-verify](../../.agents/skills/build-verify/SKILL.md)。
-测试用例和诊断开关随实现在 `test/backend/tile_compiler/` 中维护。用所选测试程序列出当前用例，历史数量仅供参考。
+- `test/optimizer/` 与 `test/e2e_models/` 维护共享前端优化器单测和整模型 E2E 测试。用所选测试程序列出当前用例，历史数量仅供参考。
 
 回归归因和分块基准测试见 [tile-compiler-perf](../../.agents/skills/tile-compiler-perf/SKILL.md)，部署包发布与性能数据更新见 [modelzoo-maintenance](../../.agents/skills/modelzoo-maintenance/SKILL.md)，用例准备和数值校验见 [epc_test_runner](../../.agents/skills/epc_model_checker/SKILL.md)。
 新测量结果及对应产物标识一起记录在模型目录中，本目录不收录按日期编写的报告。

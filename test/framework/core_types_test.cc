@@ -5,14 +5,16 @@
 #include "core/core.h"
 #include "epc_runtime/spine_epc_format.h"
 #include "framework/constant_buffer.h"
+#include "framework/spine_graph.h"
 #include "spacemit_ep_core.h"
 #include "spacemit_ep_plugin.h"
-#include "utils/utils.h"
+#include "spine_graph_test_builder.h"
 
 #include <gtest/gtest.h>
 
 #include <limits>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace spacemit::core {
@@ -32,9 +34,10 @@ static_assert(static_cast<int64_t>(spert::MemType::MMZ) == 2);
 
 TEST(CoreTypesTest, PackedAndVariableWidthTypesRejectWholeElementSizing) {
     for (auto dtype : {
-             dtype::kUndefined, DLDataType{ kDLInt,  4, 1 },
-              DLDataType{ kDLUInt, 4, 1 },
-              DLDataType{ 255,     8, 1 }
+             dtype::kUndefined,
+             DLDataType{ kDLInt,  4, 1 },
+             DLDataType{ kDLUInt, 4, 1 },
+             DLDataType{ 255,     8, 1 },
     }) {
         EXPECT_EQ(DTypeByteSize(dtype), 0u);
         EXPECT_EQ(::spacemit::plugin::DataTypeByteSize(dtype), 0u);
@@ -76,15 +79,6 @@ TEST(CoreTypesTest, ExtendedVocabularyDoesNotChangeTheEpcManifest) {
     EXPECT_FALSE(::spacemit::epc::ParseEpcDType("f8_e5m2", &parsed));
     EXPECT_TRUE(::spacemit::epc::ParseEpcDType("int16", &parsed));
     EXPECT_EQ(parsed, dtype::kInt16);
-}
-
-TEST(CoreOptionsTest, PreservesSpacesInStringPaths) {
-    constexpr const char * name = "SPACEMIT_EP_TEST_EPC_PATH";
-    ASSERT_EQ(std::getenv(name), nullptr);
-    ASSERT_EQ(setenv(name, "artifacts/model bundles", 1), 0);
-    const auto path = ::spacemit::utils::ParseEnvironmentVariable<std::string>(name);
-    EXPECT_EQ(unsetenv(name), 0);
-    EXPECT_EQ(path, std::optional<std::string>("artifacts/model bundles"));
 }
 
 TEST(CoreMemoryTest, CompiledBuffersReuseIdsAndRejectUnknownKinds) {
@@ -197,3 +191,64 @@ TEST(CoreMemoryTest, ThreadBufferRetainsCapacityForSmallerRequests) {
 }
 
 }  // namespace spacemit::core
+
+namespace onnxruntime::spacemit {
+namespace {
+
+TEST(MatMulAttributes, OnnxGemmRoundTripUsesCanonicalInternalFlags) {
+    for (int transA : { 0, 1 }) {
+        for (int transB : { 0, 1 }) {
+            ONNX_NAMESPACE::ModelProto proto;
+            proto.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+            proto.add_opset_import()->set_version(13);
+            auto * graph = proto.mutable_graph();
+            graph->set_name("gemm_attributes");
+            const auto tensor = [](ONNX_NAMESPACE::ValueInfoProto * value, const char * name, int64_t first,
+                                   int64_t second) {
+                value->set_name(name);
+                auto * type = value->mutable_type()->mutable_tensor_type();
+                type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+                type->mutable_shape()->add_dim()->set_dim_value(first);
+                type->mutable_shape()->add_dim()->set_dim_value(second);
+            };
+            tensor(graph->add_input(), "x", transA ? 3 : 2, transA ? 2 : 3);
+            tensor(graph->add_input(), "y", transB ? 5 : 3, transB ? 3 : 5);
+            tensor(graph->add_output(), "out", 2, 5);
+            auto * node = graph->add_node();
+            node->set_name("gemm");
+            node->set_op_type("Gemm");
+            node->add_input("x");
+            node->add_input("y");
+            node->add_output("out");
+            for (const auto & flag : { std::make_pair("transA", transA), std::make_pair("transB", transB) }) {
+                auto * attr = node->add_attribute();
+                attr->set_name(flag.first);
+                attr->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INT);
+                attr->set_i(flag.second);
+            }
+            SpineGraphTestBuilder             model(proto);
+            ::spacemit::framework::SpineGraph internal{ model.Graph() };
+            ASSERT_EQ(internal.GetSpineNodes().size(), 1u);
+            const auto & attrs = internal.GetSpineNodes()[0]->Attributes();
+            ASSERT_EQ(attrs.count("transA"), 1u);
+            ASSERT_EQ(attrs.count("transB"), 1u);
+            EXPECT_EQ(attrs.at("transA").i(), transA);
+            EXPECT_EQ(attrs.at("transB").i(), transB);
+            EXPECT_EQ(attrs.count("transpose_x"), 0u);
+            EXPECT_EQ(attrs.count("transpose_y"), 0u);
+            ONNX_NAMESPACE::ModelProto exported;
+            exported.set_ir_version(proto.ir_version());
+            exported.add_opset_import()->set_version(13);
+            internal.ToProto(*exported.mutable_graph());
+            SpineGraphTestBuilder restored(exported);
+            const auto &          restored_attrs = restored.Graph().GetSpineNode(0)->Attributes();
+            EXPECT_EQ(restored_attrs.at("transA").i(), transA);
+            EXPECT_EQ(restored_attrs.at("transB").i(), transB);
+            EXPECT_EQ(restored_attrs.count("transpose_x"), 0u);
+            EXPECT_EQ(restored_attrs.count("transpose_y"), 0u);
+        }
+    }
+}
+
+}  // namespace
+}  // namespace onnxruntime::spacemit

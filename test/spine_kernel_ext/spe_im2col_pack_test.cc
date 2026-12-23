@@ -11,7 +11,7 @@
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_cxx_helper.h"
 #include "spert_arch_info.h"
-#if defined(SPINE_KERNEL_PUBLIC_IM2COL_PACK_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include <riscv_vector.h>
 #endif
 
@@ -104,7 +104,7 @@ TEST(SpeIm2colPackTest, ArtifactSelectionUsesRvvAcrossVectorLengthsAndPreservesI
     }
 }
 
-#if defined(SPINE_KERNEL_PUBLIC_IM2COL_PACK_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(SpeIm2colPackTest, PublicGetterSelectsRvvAndMatchesScalarWindows) {
     SpineArchInfoDef info{};
     info.fields.vector_info              = __riscv_vlenb();

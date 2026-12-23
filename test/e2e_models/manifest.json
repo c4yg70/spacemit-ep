@@ -1,0 +1,171 @@
+{
+  "schema_version": 1,
+  "description": "Curated ONNX E2E test models for SpacemiT-EP (TileCompiler AOT EPC and Default EP).",
+  "assets": {
+    "ep_e2e_v1": {
+      "version": "ep-e2e-v1",
+      "archive": "ep-e2e-models-v1.tar.gz",
+      "urls": [
+        "https://nexus.bianbu.xyz/repository/ai/spacemit-ep-test-assets/ep-e2e-models-v1.tar.gz",
+        "https://github.com/spacemit-com/spacemit-ep-test-assets/releases/download/ep-e2e-v1/ep-e2e-models-v1.tar.gz"
+      ],
+      "sha256": "2deb44fce03e0ed65d19e10e15d4371ae29719b9aad0b71192d5db41a62f758c",
+      "status": "published",
+      "notes": "Published on spacemit-com/spacemit-ep-test-assets (tag ep-e2e-v1) with optional Nexus mirror. Pass --assets-dir or SPACEMIT_EP_TEST_ASSETS_DIR to use a local modelzoo directly."
+    }
+  },
+  "cases": [
+    {
+      "id": "epc_quantized_bias",
+      "tier": "fast",
+      "source": "generated",
+      "asset": "generated",
+      "generator": "epc_quantized_bias_model.py",
+      "backends": [
+        "tile_compiler",
+        "default"
+      ],
+      "threads": [
+        1
+      ],
+      "context": 1,
+      "atol": 0.0,
+      "rtol": 0.0,
+      "cosine": null,
+      "check_standalone_runner": true,
+      "description": "Analytic QDQ Conv regression verifying FP32 bias outside INT32 range is preserved without saturation."
+    },
+    {
+      "id": "mobilenet_v2_fp16",
+      "tier": "fast",
+      "source": "asset",
+      "asset": "ep_e2e_v1",
+      "model_path": "classification/mobilenet_v2/fp16/mobilenet_v2.fp16.onnx",
+      "data_path": "classification/mobilenet_v2/fp16",
+      "backends": [
+        "tile_compiler",
+        "default"
+      ],
+      "threads": [
+        1,
+        4
+      ],
+      "context": 2,
+      "atol": null,
+      "rtol": null,
+      "cosine": 0.999,
+      "check_standalone_runner": true,
+      "description": "FP16 inverted-residual depthwise-separable classification CNN."
+    },
+    {
+      "id": "resnet50_int8",
+      "tier": "fast",
+      "source": "asset",
+      "asset": "ep_e2e_v1",
+      "model_path": "classification/resnet50/int8/resnet50.q.onnx",
+      "data_path": "classification/resnet50/int8",
+      "backends": [
+        "tile_compiler",
+        "default"
+      ],
+      "threads": [
+        1,
+        4
+      ],
+      "context": 2,
+      "atol": null,
+      "rtol": null,
+      "cosine": 0.99,
+      "check_standalone_runner": true,
+      "description": "INT8 QDQ ResNet-50 residual classification CNN (INT8 policy: cosine >= 0.99)."
+    },
+    {
+      "id": "yolov8n_int8",
+      "tier": "fast",
+      "source": "asset",
+      "asset": "ep_e2e_v1",
+      "model_path": "detection/yolov8n/int8/yolov8n.q.onnx",
+      "data_path": "detection/yolov8n/int8",
+      "backends": [
+        "tile_compiler",
+        "default"
+      ],
+      "threads": [
+        1,
+        4
+      ],
+      "context": 2,
+      "atol": null,
+      "rtol": null,
+      "cosine": 0.99,
+      "check_standalone_runner": true,
+      "description": "INT8 QDQ YOLOv8n detection model covering C2f, Concat, Upsample, and multi-scale heads (INT8 policy: cosine >= 0.99)."
+    },
+    {
+      "id": "resnet50_fp16",
+      "tier": "full",
+      "source": "asset",
+      "asset": "ep_e2e_v1",
+      "model_path": "classification/resnet50/fp16/resnet50.fp16.onnx",
+      "data_path": "classification/resnet50/fp16",
+      "backends": [
+        "tile_compiler",
+        "default"
+      ],
+      "threads": [
+        1,
+        4
+      ],
+      "context": 2,
+      "atol": null,
+      "rtol": null,
+      "cosine": 0.999,
+      "check_standalone_runner": true,
+      "description": "FP16 ResNet-50 residual classification CNN."
+    },
+    {
+      "id": "efficientnet_v1_b0_fp16",
+      "tier": "full",
+      "source": "asset",
+      "asset": "ep_e2e_v1",
+      "model_path": "classification/efficientnet_v1_b0/fp16/efficientnet_v1_b0.fp16.onnx",
+      "data_path": "classification/efficientnet_v1_b0/fp16",
+      "backends": [
+        "tile_compiler",
+        "default"
+      ],
+      "threads": [
+        1,
+        4
+      ],
+      "context": 2,
+      "atol": null,
+      "rtol": null,
+      "cosine": 0.999,
+      "check_standalone_runner": true,
+      "description": "FP16 EfficientNet-B0 classification CNN exercising MBConv, Swish, and Squeeze-and-Excitation blocks."
+    },
+    {
+      "id": "vit_b_16_int8",
+      "tier": "full",
+      "source": "asset",
+      "asset": "ep_e2e_v1",
+      "model_path": "classification/vit_b_16/int8/vit_b_16.q.onnx",
+      "data_path": "classification/vit_b_16/int8",
+      "backends": [
+        "tile_compiler",
+        "default"
+      ],
+      "threads": [
+        1,
+        4
+      ],
+      "context": 2,
+      "atol": null,
+      "rtol": null,
+      "cosine": 0.99,
+      "check_standalone_runner": true,
+      "description": "INT8 QDQ ViT-B/16 Vision Transformer exercising multi-head Attention, LayerNorm, and GELU (INT8 policy: cosine >= 0.99)."
+    }
+  ]
+}

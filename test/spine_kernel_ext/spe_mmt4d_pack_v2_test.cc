@@ -673,16 +673,16 @@ void CheckUnpaddedIm2colPanels(SpineArchInfoDef arch) {
     EXPECT_EQ(actual, expected);
 }
 
-TEST(Mmt4dPackV2Test, UnpaddedFloatPatchKeepsGapsBetweenKPanels) {
+TEST(Mmt4dPackV2Test, UnpaddedFloatPatchKeepsGapsBetweenKPanels_Full) {
     OnComputeCore([](SpineArchInfoDef arch) { CheckUnpaddedIm2colPanels<float, 8, 8, 8, 2>(arch); });
 }
 
-TEST(Mmt4dPackV2Test, UnpaddedHalfIc4HandlesSameRowAndCrossRowVectorGroups) {
+TEST(Mmt4dPackV2Test, UnpaddedHalfIc4HandlesSameRowAndCrossRowVectorGroups_Full) {
     OnComputeCore([](SpineArchInfoDef arch) { CheckUnpaddedIm2colPanels<_spe_fp16_, 3, 4, 2, 4>(arch); });
 }
 
 // When two large integer terms almost cancel, rounding either term to FP32 first loses the residual.
-TEST(Mmt4dPackV2Test, DequantizationAppliesZeroPointCorrectionBeforeConvertingToFloat) {
+TEST(Mmt4dPackV2Test, DequantizationAppliesZeroPointCorrectionBeforeConvertingToFloat_Full) {
     constexpr int64_t   k = 1043, kc = (k + 7) / 8;
     std::vector<int8_t> lhs(kc * 64), rhs(kc * 128);
     int32_t             column_sum = 0;
@@ -848,7 +848,7 @@ template <int mb, int kb> void CheckOneIm2colPosition(uint64_t arch) {
     EXPECT_EQ(expected, out);
 }
 
-TEST(Mmt4dPackV2Test, Im2colSubrangeWritesOneMBlock) {
+TEST(Mmt4dPackV2Test, Im2colSubrangeWritesOneMBlock_Full) {
     OnComputeCore([](SpineArchInfoDef arch) {
         CheckOneIm2colPosition<8, 8>(arch.value);
         CheckOneIm2colPosition<16, 16>(arch.value);

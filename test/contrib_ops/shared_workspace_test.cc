@@ -446,17 +446,45 @@ template <typename T> void CheckAttention(uint32_t capacity, bool reverse_mask_r
             }
         }
     }
-    if (capacity) {
-        GTEST_FLAG_SET(death_test_style, "threadsafe");
-        EXPECT_DEATH(
-            {
-                spert::Stream stream(spert::default_backend(), 1);
-                LaunchWorkers(stream, capacity + 1, [&](spert::Context * worker) {
-                    whole::SwinAttentionForward(worker, owner.slot, inputs.data(), 5, &result, 1);
-                });
-            },
-            "prepared capacity");
+}
+
+template <typename T> void CheckAttentionCapacityDeath(uint32_t capacity, bool reverse_mask_rows = false) {
+    constexpr int64_t             B = 2, H = 2, S = 17, D = 5;
+    int64_t                       shape[]{ B, H, S, D }, strides[]{ H * S * D, S * D, D, 1 };
+    int64_t                       mask_shape[]{ S, S }, mask_strides[]{ reverse_mask_rows ? -S : S, 1 };
+    std::array<std::vector<T>, 3> data;
+    for (int operand = 0; operand < 3; ++operand) {
+        data[operand].resize(B * H * S * D, T(0));
     }
+    std::vector<T>          output(B * H * S * D, T(0)), masks(S * S, T(0));
+    T                       scalar = T(0);
+    std::array<DLTensor, 5> inputs;
+    for (int i = 0; i < 3; ++i) {
+        inputs[i] = ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 4, shape, strides);
+    }
+    inputs[3]       = ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 0, nullptr, nullptr);
+    inputs[4]       = ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 2, mask_shape, mask_strides);
+    DLTensor result = ::spacemit::core::MakeTensor(nullptr, Dtype<T>(), 4, shape, strides);
+    Owner    owner(capacity);
+    ASSERT_EQ(whole::SwinAttentionPrepare(&owner.runtime, 0, inputs.data(), 5, &result, 1,
+                                          "q_num_heads=2;q_scale=0.75;k_scale=1.25;v_scale=-0.5;qk_scale=0.25"),
+              0);
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+    for (int i = 0; i < 3; ++i) {
+        inputs[i].data = data[i].data();
+    }
+    inputs[3].data = &scalar;
+    inputs[4].data = masks.data() + (reverse_mask_rows ? (S - 1) * S : 0);
+    result.data    = output.data();
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            spert::Stream stream(spert::default_backend(), 1);
+            LaunchWorkers(stream, capacity + 1, [&](spert::Context * worker) {
+                whole::SwinAttentionForward(worker, owner.slot, inputs.data(), 5, &result, 1);
+            });
+        },
+        "prepared capacity");
 }
 
 TEST(SharedAttentionWorkspace, NoTcmPackedWorkersRetainOrderedMaskAndScaleBoundaries) {
@@ -464,9 +492,19 @@ TEST(SharedAttentionWorkspace, NoTcmPackedWorkersRetainOrderedMaskAndScaleBounda
     CheckAttention<_Float16>(3);
 }
 
+TEST(SharedAttentionWorkspace, ExceedingPreparedCapacityAborts_Full) {
+    CheckAttentionCapacityDeath<float>(3);
+    CheckAttentionCapacityDeath<_Float16>(3);
+}
+
 TEST(SharedAttentionWorkspace, ConsecutiveQueriesReadMaskRowsInReverseStorageOrder) {
     CheckAttention<float>(3, true);
     CheckAttention<_Float16>(3, true);
+}
+
+TEST(SharedAttentionWorkspace, ReverseMaskExceedingPreparedCapacityAborts_Full) {
+    CheckAttentionCapacityDeath<float>(3, true);
+    CheckAttentionCapacityDeath<_Float16>(3, true);
 }
 
 TEST(SharedAttentionWorkspace, UnspecifiedWorkerCapacityRetainsLegacyReference) {
@@ -869,7 +907,7 @@ TEST(SharedContribWorkspace, ZeroWorkspaceSitesSkipSharedAllocation) {
     EXPECT_TRUE(owner.managed_blocks.empty());
 }
 
-TEST(SharedContribWorkspace, UnboundSharedSiteFailsLoudAndBindValidatesErrors) {
+TEST(SharedContribWorkspace, BindValidatesIncompleteAllocationAndThreadErrors) {
     int64_t  shape[]{ 1, 1, 17, 8 }, strides[]{ 17 * 8, 17 * 8, 8, 1 };
     DLTensor view = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, shape, strides);
     DLTensor inputs[]{ view, view, view };
@@ -886,6 +924,22 @@ TEST(SharedContribWorkspace, UnboundSharedSiteFailsLoudAndBindValidatesErrors) {
     EXPECT_EQ(site0.header.workspace_base, nullptr);
     EXPECT_FALSE(workspace::IsWorkspaceReady(site0));
 
+    // Mismatched runtime.num_threads vs prepared site workers is rejected.
+    owner.fail_managed        = false;
+    owner.runtime.num_threads = 4;
+    EXPECT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), -1);
+    owner.runtime.num_threads = 2;
+    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
+    EXPECT_TRUE(workspace::IsWorkspaceReady(site0));
+}
+
+TEST(SharedContribWorkspace, UnboundSharedSiteFailsLoud_Full) {
+    int64_t  shape[]{ 1, 1, 17, 8 }, strides[]{ 17 * 8, 17 * 8, 8, 1 };
+    DLTensor view = ::spacemit::core::MakeTensor(nullptr, Dtype<float>(), 4, shape, strides);
+    DLTensor inputs[]{ view, view, view };
+    Owner    owner(2, 1);
+    ASSERT_EQ(whole::AttentionPrepare(&owner.runtime, 0, inputs, 3, &view, 1, "q_num_heads=1"), 0);
+
     // Calling Forward before BindContribOperatorWorkspace must abort loudly.
     std::vector<float> data(17 * 8, 0.f), out(17 * 8, 0.f);
     inputs[0].data = inputs[1].data = inputs[2].data = data.data();
@@ -899,14 +953,6 @@ TEST(SharedContribWorkspace, UnboundSharedSiteFailsLoudAndBindValidatesErrors) {
             });
         },
         "shared workspace is not bound");
-
-    // Mismatched runtime.num_threads vs prepared site workers is rejected.
-    owner.fail_managed        = false;
-    owner.runtime.num_threads = 4;
-    EXPECT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), -1);
-    owner.runtime.num_threads = 2;
-    ASSERT_EQ(whole::BindContribOperatorWorkspace(&owner.runtime, 6000), 0);
-    EXPECT_TRUE(workspace::IsWorkspaceReady(site0));
 }
 
 TEST(SharedContribWorkspace, UnifiedPreparePlansReturnConsistentContextAndWorkspace) {

@@ -500,7 +500,7 @@ scalar 参考语义、RVV 特化范围、填充行为和调度键已完成交叉
 - 状态（Status）：`stable`
 - 作用域（Scope）为 `spekernel_ext`。
 - 已交叉核对 17 参数 ABI 注册、标量导出与选择器。
-  rvv 实例与标量参考在 K3 上逐位一致（`spacemit_spekernel_ext_rvv_copy_unit_test`，含膨胀、分组视图、填充和尾块），并在 QEMU 上对 419 万组几何配置做过逐位比对。
+  rvv 实例与标量参考在 K3 上逐位一致（`spacemit_ep_test_spine_kernel_ext`，含膨胀、分组视图、填充和尾块），并在 QEMU 上对 419 万组几何配置做过逐位比对。
 
 通用 ABI 是膨胀卷积和固定模板集之外的几何配置所用的 lowering 回退路径。FP32、FP16 和 int8 均导出 scalar 和 rvv 实例。
 artifact 选择器以 dtype 为键，几何配置由运行时参数指定。目标包含 rvv 实例时优先选用，回退路径为 scalar 参考实现。
@@ -705,7 +705,7 @@ TileCompiler 的端到端测试（DDR 整帧、行缓冲和 TCM 直连三种暂�
 
 ### `spe_conv2d_gdw_nc` / `spe_conv2d_gdw_pack_weight`
 
-- 状态（Status）：已列出组合的 scalar 参考实现和 RVV 特化为 `stable`（K3 实测 `spacemit_spekernel_ext_gdw_unit_test` 5/5、TileCompiler AOT EPC 4/4 及 FastVLM 512 FP16 端到端验证通过）。
+- 状态（Status）：已列出组合的 scalar 参考实现和 RVV 特化为 `stable`（K3 实测 `spacemit_ep_test_spine_kernel_ext` GDW 用例、TileCompiler AOT EPC 4/4 及 FastVLM 512 FP16 端到端验证通过）。
 - 作用域（Scope）：`spekernel_ext`。
 - 适用于 `group == C_in` 且 `C_out == C_in * mult`（`mult ∈ {2, 4}`，逻辑权重 `[C_in * mult, 1, KH, KW]`）的二维及升维一维分组 depthwise 卷积。
 
@@ -1684,7 +1684,7 @@ RVV 在可能丢弃 NaN 的数学运算后显式恢复 NaN。这并未给编译�
 
 工作区路径读取输入求最大值和指数和，在求指数和时暂存中心化的 FP32 logits。输出阶段直接读取临时缓冲区，无需再读输入或重新减去最大值。
 工作区为空时遍历输入三次，分别求最大值、求指数和、计算输出。RVV 使用运行时向量长度，无需填充便可处理尾部。没有基准测试时不给出吞吐量或加速比。
-直接测试 `spacemit_spekernel_ext_log_softmax_unit_test` 覆盖内存和数值约定、带保护标记的精确工作区容量、空指针兼容性和 artifact 选择。
+直接测试 `spacemit_ep_test_spine_kernel_ext`（`--gtest_filter='SoftmaxExtensionTest.*:LogSoftmaxTest.*:SoftmaxWorkspaceTest.*'`）覆盖内存和数值约定、带保护标记的精确工作区容量、空指针兼容性和 artifact 选择。
 TileCompiler 归一化端到端测试覆盖正交轴和差距较大的有限 FP16 值。
 
 ### `spe_layernorm_quantize_nc`

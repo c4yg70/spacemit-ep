@@ -22,7 +22,7 @@ QDQ 使用有符号 i8 边界和 f32 量化参数。
 - 已有 DW/MV 内核支持 f32 REQUANT 尾处理。打包、im2col 和分块复制模板都有有符号 i8 实例。
   公开的 Direct 和 MMT4D i8 计算通过量化产物选择器使用 m16n32k16。
 
-单测目标 `spacemit_spekernel_ext_quantization_unit_test` 覆盖上述约定，包括奇数输出零点、非零输入填充、物理步长及打包尾部。
+单测目标 `spacemit_ep_test_spine_kernel_ext`（`--gtest_filter='*Quant*'`）覆盖上述约定，包括奇数输出零点、非零输入填充、物理步长及打包尾部。
 可调用的 ABI 和支持组合见 `doc/okf-helper/references/nn.md` 和 `unary.md`。
 
 - `spe_conv2d_dw_nc` 提供 NB16/32/64/128 参考实现，支持 fp32/fp16 ADD_BIAS_MINMAXCLIP 与 i8 ADD_BIAS_MINMAXCLIP_REQUANT。
@@ -31,7 +31,7 @@ QDQ 使用有符号 i8 边界和 f32 量化参数。
   两者共用行表、打包权重和通道尾部约定。
 - `spe_conv2d_gdw_pack_weight` 与 `spe_conv2d_gdw_nc` 面向通道倍增 `mult ∈ {2, 4}` 的分组 depthwise 卷积。
   打包将 `[IC*M,1,KH,KW]` 转为 `[NC,KH,KW,M,NB]` 并补零尾块；计算内核复用 20 参运行时几何行表 ABI，导出 FP32 `NB ∈ {16, 32}` 与 FP16/INT8 `NB ∈ {16, 32, 64}`（共 16 个实例）。
-  输出、偏置和量化缩放按逻辑通道 `cc*M+m` 寻址，INT8 `cols_sum` 按块内解交错 `[M, NB]` 寻址。单测目标 `spacemit_spekernel_ext_gdw_unit_test` 覆盖标量参考与产物选择约定。
+  输出、偏置和量化缩放按逻辑通道 `cc*M+m` 寻址，INT8 `cols_sum` 按块内解交错 `[M, NB]` 寻址。单测目标 `spacemit_ep_test_spine_kernel_ext`（`--gtest_filter='*Gdw*'`）覆盖标量参考与产物选择约定。
 
 ## 二维逐元素算子族
 
@@ -109,7 +109,7 @@ data[C] 跨行复用，gamma[C] 和 beta[C] 存放每次调用只转换一次的
 按带符号元素步长复制一条输出，在范围检查后归一化负索引，允许存储未对齐。调用方保证访问区间有效且可表示，并保证输出写入互不重叠。计数为零时不访问指针。
 内部不划分线程，也不使用临时空间。目标不支持 RVV 时选用标量实现。RVV 实现按相同语义复制字节。
 两者都将单位步长、索引不变的条带合并为一次带检查的复制，其余情况保留逐元素循环。公开的计数单位仍为元素。
-`spacemit_spekernel_ext_gather_unit_test` 覆盖内核语义和精确的产物选择。
+`spacemit_ep_test_spine_kernel_ext`（`--gtest_filter='*Gather*'`）覆盖内核语义和精确的产物选择。
 参见 [Gather ABI](../okf-helper/references/gather.md)。
 
 ## Where 数据块

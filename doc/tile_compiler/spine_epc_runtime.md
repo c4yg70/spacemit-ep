@@ -324,7 +324,7 @@ epc_model_runner --model bundle-dir [--input name=file.bin]
 
 例如，先用 `epc_cli --model model.onnx --output bundle-dir --options "SPACEMIT_EP_DEBUG_PROFILE|$PWD/bundle-dir.profile"` 编译，再运行 `epc_model_runner --model bundle-dir --profile-prefix model_profile`。
 
-此路径用于整模型编译。`test/backend/tile_compiler` 的端到端用例只运行到进程内会话，无法验证编译结果离开原进程后能否继续使用。整模型编译测试通过部署包验证这一点。
+此路径用于整模型编译与端到端验收（见 `test/e2e_models/`），验证编译出的部署包离开原进程后仍可独立加载并产生正确数值。
 
 未指定的输入按固定字节序列填充。运行前，程序打印目标、网格和输入输出签名。
 

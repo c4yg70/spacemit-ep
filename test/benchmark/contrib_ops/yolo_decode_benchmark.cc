@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -564,13 +565,40 @@ bool MatchesBaseline(spert::Stream & stream, const Case & spec, int64_t cores, s
 // Benchmarks
 // ------------------------------------------------------------------------- //
 
+struct GateState {
+    bool        checked = false;
+    bool        ok      = false;
+    std::string message;
+};
+
 // `cores` is the launch grid, not the stream size: the stream holds the whole
 // core grant for the run (creating one per iteration would measure core
 // check-out), and the grid selects how many workers the op is partitioned over.
-void RunCase(benchmark::State & state, spert::Stream & stream, const Case & spec, int64_t cores, bool reference) {
+void RunCase(benchmark::State &                 state,
+             spert::Stream &                    stream,
+             const Case &                       spec,
+             int64_t                            cores,
+             bool                               reference,
+             const std::shared_ptr<GateState> & gate,
+             bool &                             failed) {
+    if (!gate->checked) {
+        gate->ok      = MatchesBaseline(stream, spec, cores, &gate->message);
+        gate->checked = true;
+        if (!gate->ok) {
+            std::fprintf(stderr, "[%s cores=%lld] correctness gate failed: %s\n", spec.name, (long long) cores,
+                         gate->message.c_str());
+        }
+    }
+    if (!gate->ok) {
+        failed = true;
+        state.SkipWithError(gate->message.c_str());
+        return;
+    }
+
     Fixture      fixture(spec);
     PreparedSite site(fixture);
     if (!site.Prepared()) {
+        failed = true;
         state.SkipWithError("the operator's Prepare rejected the case");
         return;
     }
@@ -589,6 +617,7 @@ void RunCase(benchmark::State & state, spert::Stream & stream, const Case & spec
             }
         });
         if (!timing.ok || timing.kernel_ns <= 0) {
+            failed = true;
             state.SkipWithError("launch failed");
             return;
         }
@@ -610,38 +639,35 @@ void RunCase(benchmark::State & state, spert::Stream & stream, const Case & spec
     state.counters["cores"]     = static_cast<double>(cores);
 }
 
-// Registers both rows of one case and, first, the gate that refuses to time a
-// configuration whose answer is wrong.
-bool RegisterCase(spert::Stream & stream, const Case & spec, const std::vector<int64_t> & core_counts) {
+// Registers both rows of one case. The correctness gate runs lazily on first
+// execution so --benchmark_list_tests and --benchmark_filter skip unrelated cases.
+void RegisterCase(spert::Stream & stream, const Case & spec, const std::vector<int64_t> & core_counts, bool & failed) {
     for (int64_t cores : core_counts) {
-        std::string message;
-        if (!MatchesBaseline(stream, spec, cores, &message)) {
-            std::fprintf(stderr, "[%s cores=%lld] correctness gate failed: %s\n", spec.name, (long long) cores,
-                         message.c_str());
-            return false;
-        }
-    }
-    for (int64_t cores : core_counts) {
+        auto              gate   = std::make_shared<GateState>();
         const std::string suffix = "/cores" + std::to_string(cores);
         benchmark::RegisterBenchmark(("yolo_decode/" + std::string(spec.name) + suffix).c_str(),
-                                     [&stream, &spec, cores](benchmark::State & state) {
-                                         RunCase(state, stream, spec, cores, /*reference=*/false);
+                                     [&stream, &spec, cores, gate, &failed](benchmark::State & state) {
+                                         RunCase(state, stream, spec, cores, /*reference=*/false, gate, failed);
                                      })
             ->UseManualTime()
             ->Unit(benchmark::kMicrosecond);
         benchmark::RegisterBenchmark(("yolo_decode_baseline/" + std::string(spec.name) + suffix).c_str(),
-                                     [&stream, &spec, cores](benchmark::State & state) {
-                                         RunCase(state, stream, spec, cores, /*reference=*/true);
+                                     [&stream, &spec, cores, gate, &failed](benchmark::State & state) {
+                                         RunCase(state, stream, spec, cores, /*reference=*/true, gate, failed);
                                      })
             ->UseManualTime()
             ->Unit(benchmark::kMicrosecond);
     }
-    return true;
 }
 
 }  // namespace
 
 int main(int argc, char ** argv) {
+    benchmark::Initialize(&argc, argv);
+    if (benchmark::ReportUnrecognizedArguments(argc, argv)) {
+        return 1;
+    }
+
     const spert::BackendInfo info = spert::backend_info();
     std::printf("spert backend: cores=%zu tcm=%zu vlen=%zu\n", info.num_cores, info.shared_mem_size, info.vlen);
     if (info.num_cores == 0) {
@@ -663,16 +689,12 @@ int main(int argc, char ** argv) {
         core_counts.push_back(std::min<int64_t>(static_cast<int64_t>(info.num_cores), 8));
     }
 
-    bool ok = true;
+    bool failed = false;
     for (const Case & spec : kCases) {
-        ok = RegisterCase(stream, spec, core_counts) && ok;
-    }
-    if (!ok) {
-        std::fprintf(stderr, "a case failed its correctness gate and was not timed\n");
+        RegisterCase(stream, spec, core_counts, failed);
     }
 
-    benchmark::Initialize(&argc, argv);
     benchmark::RunSpecifiedBenchmarks();
     benchmark::Shutdown();
-    return ok ? 0 : 1;
+    return failed ? 1 : 0;
 }

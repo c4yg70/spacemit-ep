@@ -351,7 +351,7 @@ sigmoid 函数和 NCW/NWC 解释方式只选择一次。
 
 该适配器新增了一个融合结果的消费者。
 它不启用可选的布局改写，不改变 TileCompiler lowering，不增加量化解码，也不开放旧的五输入自定义 ONNX 入口。
-`test/backend/default/operator/attention/yolo_decode_test.cc` 使用独立的 DFL 参考实现验证从 SpineGraph 到 Default 的常规流程，覆盖 FP32/FP16、广播操作数和多次调用之间的实时输入输出绑定。
+`test/backend/default/operator/attention/attention_test.cc`（`OperatorYoloDecode*`）使用独立的 DFL 参考实现验证从 SpineGraph 到 Default 的常规流程，覆盖 FP32/FP16、广播操作数和多次调用之间的实时输入输出绑定。
 
 ### 输入轴序的前端改写（**已实现，默认关闭**）
 

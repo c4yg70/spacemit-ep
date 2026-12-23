@@ -11,7 +11,7 @@
 #include <type_traits>
 #include <vector>
 
-#if defined(SPINE_KERNEL_EXT_REDUCE_TEST_RVV) && defined(__linux__)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV) && defined(__linux__)
 #include <riscv_vector.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -118,12 +118,12 @@ template <typename T> void CheckReductions(const std::vector<T> & samples, int64
 
         if (nc) {
             CHECK_KERNELS(scalar, nc);
-#if defined(SPINE_KERNEL_EXT_REDUCE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
             CHECK_KERNELS(rvv, nc);
 #endif
         } else {
             CHECK_KERNELS(scalar, cn);
-#if defined(SPINE_KERNEL_EXT_REDUCE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
             CHECK_KERNELS(rvv, cn);
 #endif
         }
@@ -183,7 +183,7 @@ TEST(SpeReduceAllTest, ContiguousSingleColumnUsesTheSameMeanAsOneRow) {
     };
     check(ext::scalar::spe_reduce_nc<float, float, spe_reduce_op::ReduceMean>,
           ext::scalar::spe_reduce_cn<float, float, spe_reduce_op::ReduceMean>);
-#ifdef SPINE_KERNEL_EXT_REDUCE_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     check(ext::rvv::spe_reduce_nc<float, float, spe_reduce_op::ReduceMean>,
           ext::rvv::spe_reduce_cn<float, float, spe_reduce_op::ReduceMean>);
 #endif
@@ -195,7 +195,7 @@ TEST(SpeReduceAllTest, NcAndCnCoverFloatingDtypesAndVectorTails) {
     CheckFiniteValues<double>();
 }
 
-#if defined(SPINE_KERNEL_EXT_REDUCE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 template <typename T> void CheckNcPartialSums() {
     // The even chain cancels exactly. A serial accumulator discards the
     // first small term next to 65504, even if the accumulator is FP32.
@@ -236,7 +236,7 @@ TEST(SpeReduceAllTest, FloatNcRetainsBothFp32PartialSumsAcrossChannelTails) {
 }
 #endif
 
-#if defined(SPINE_KERNEL_EXT_REDUCE_TEST_RVV) && defined(__linux__)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV) && defined(__linux__)
 template <typename T> void CheckPreloadBounds() {
     const int64_t vl   = __riscv_vsetvlmax_e32m4();
     const int64_t page = sysconf(_SC_PAGESIZE);
@@ -360,13 +360,13 @@ TEST(SpeReduceAllTest, L2PreservesInputOrderAcrossHalfRoundingBoundary) {
     };
     check(ext::scalar::spe_reduce_nc<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, true);
     check(ext::scalar::spe_reduce_cn<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, false);
-#ifdef SPINE_KERNEL_EXT_REDUCE_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     check(ext::rvv::spe_reduce_nc<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, true);
     check(ext::rvv::spe_reduce_cn<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, false);
 #endif
 }
 
-TEST(SpeReduceAllTest, L2RetainsSmallBlockSumsAfterOneLargeSquare) {
+TEST(SpeReduceAllTest, L2RetainsSmallBlockSumsAfterOneLargeSquare_Full) {
     // A float accumulator at 4096^2 would round away every following block of 256*(1/16)^2.
     constexpr int64_t n        = 1 << 20;
     const auto        expected = static_cast<float>(std::sqrt(4096.0 * 4096.0 + (n - 256) / 256.0));
@@ -387,7 +387,7 @@ TEST(SpeReduceAllTest, L2RetainsSmallBlockSumsAfterOneLargeSquare) {
     };
     check(ext::scalar::spe_reduce_nc<float, float, spe_reduce_op::ReduceL2>,
           ext::scalar::spe_reduce_cn<float, float, spe_reduce_op::ReduceL2>);
-#ifdef SPINE_KERNEL_EXT_REDUCE_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     check(ext::rvv::spe_reduce_nc<float, float, spe_reduce_op::ReduceL2>,
           ext::rvv::spe_reduce_cn<float, float, spe_reduce_op::ReduceL2>);
 #endif
@@ -409,7 +409,7 @@ template <typename T> void CheckWideAverage() {
     }
 }
 
-TEST(SpeReduceAllTest, IntegerMeanUsesExactSumAcrossAccumulatorLimit) {
+TEST(SpeReduceAllTest, IntegerMeanUsesExactSumAcrossAccumulatorLimit_Full) {
     CheckWideAverage<int16_t>();
     CheckWideAverage<uint16_t>();
 }

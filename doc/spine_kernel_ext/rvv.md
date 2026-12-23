@@ -36,13 +36,13 @@
 `SoftmaxWorkspaceElements(nc,c,n)` 返回所需 float 元素数，工作区按 float 对齐且与输入输出不重叠。
 NC 预留开头 `c` 个槽，随后放置 `[n,c]` 分块。CN 使用含 `n` 个元素的一行，另用八个槽存放 FP16 Softmax 行最大值。
 当 `c == 1` 且两个行距均为 `sizeof(T)` 时，NC 按单行 CN 处理，仍保留含首个预留槽在内的 `n+1` 个 float。
-`spacemit_spekernel_ext_log_softmax_unit_test` 直接验证这些边界。
+`spacemit_ep_test_spine_kernel_ext`（`--gtest_filter='SoftmaxExtensionTest.*:LogSoftmaxTest.*:SoftmaxWorkspaceTest.*'`）直接验证这些边界。
 
 - `spe_layernorm_nc<T>` 支持 f32/f16 跨步 NC 视图，所有偏移和步长都以字节计。
   成对的行共享 gamma/beta，按输入与输出各自的连续性选择单位步长或跨步向量访存。
   FP32 和及平方和沿用 spine-kernel NC 的矩法方差，C>1 时用 double 做减法和平方根倒数。
   FP16 在运算前扩宽，C=1 时遵循上游标量行为。无需临时空间，支持完全原地的视图。均值很大时可能发生消减误差。
-  `spacemit_spekernel_ext_layernorm_nc_unit_test` 直接验证此约定。
+  `spacemit_ep_test_spine_kernel_ext`（`--gtest_filter='SpeLayerNorm*'`）直接验证此约定。
 
 - `spe_reduce.cc` 对全部 11 种数值类型实现 Sum、Avg、Max 和 Min。两种布局均接收 `c,n`，沿 N 归约。
   FP16 和 FP32 的 NC Sum、Avg 以两行分别初始化偶数和奇数 FP32 累加链。再有四行即可进入汇编循环。

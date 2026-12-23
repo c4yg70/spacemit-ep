@@ -483,7 +483,7 @@ std::vector<ConvTransposeCase> Cases() {
     return result;
 }
 
-INSTANTIATE_TEST_SUITE_P(All,
+INSTANTIATE_TEST_SUITE_P(Fast,
                          OperatorConvTranspose,
                          ::testing::ValuesIn(Cases()),
                          [](const ::testing::TestParamInfo<ConvTransposeCase> & info) {

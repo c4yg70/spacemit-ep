@@ -7,38 +7,3 @@ if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
 else()
   message(STATUS "Skipping spine_kernel_ext RVV benchmarks: RVV is unavailable")
 endif()
-# tile_compiler/ retains old executor latency sources only.
-
-set(TARGET_MICRO_BENCH_NAME spacemit_ep_micro_bench_test)
-
-file(GLOB __SPACEMIT_EP_MICRO_BENCH_SRCS__ CONFIGURE_DEPENDS "micro_bench*.cc"
-     "bench_main.cc")
-
-spine_add_executable(${TARGET_MICRO_BENCH_NAME}
-                     ${__SPACEMIT_EP_MICRO_BENCH_SRCS__})
-
-target_compile_definitions(${TARGET_MICRO_BENCH_NAME}
-                           PRIVATE SPINE_BENCHMARK_TEST)
-
-target_include_directories(${TARGET_MICRO_BENCH_NAME}
-                           PRIVATE ${CMAKE_CURRENT_LIST_DIR})
-
-target_link_libraries(
-  ${TARGET_MICRO_BENCH_NAME}
-  PRIVATE -Wl,--start-group
-          spine_framework
-          ${SPINE_RUNTIME_TARGET}
-          spine_utils
-          -Wl,--end-group
-          ${SPINE_KERNEL_TARGET}
-          benchmark
-          ${ONNX_LIB}
-          ${ONNXRUNTIME_LIB}
-          ${ABSEIL_LIBS})
-
-install(
-  TARGETS ${TARGET_MICRO_BENCH_NAME}
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-  FRAMEWORK DESTINATION ${CMAKE_INSTALL_BINDIR})

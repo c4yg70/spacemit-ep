@@ -10,7 +10,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <vector>
-#ifdef POOLND_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
 #include "core/core.h"
 #include "rvv/quantized_average.h"
 #endif
@@ -21,7 +21,7 @@ namespace artifacts = cinn::backends;
 
 template <typename T, typename Check> void FloatingKernels(Check check) {
     check(ext::scalar::spe_poolnd_avg_nc<T>, ext::scalar::spe_poolnd_max_nc<T>);
-#ifdef POOLND_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
@@ -34,7 +34,7 @@ template <typename T, typename Check> void FloatingKernels(Check check) {
 
 template <typename Check> void QuantizedKernel(Check check) {
     check(ext::scalar::spe_poolnd_avg_quantize_nc<int8_t>, ext::scalar::spe_poolnd_max_nc<int8_t>);
-#ifdef POOLND_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) {
@@ -199,7 +199,7 @@ TEST(PoolNdKernel, F16AverageAccumulatesBeforeNarrowing) {
         EXPECT_EQ(float(out), float(_spe_fp16_(1.0f / 3)));
     });
 }
-#ifdef POOLND_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
 TEST(PoolNdKernel, RvvFinalConversionIgnoresWorkerRoundingMode) {
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());

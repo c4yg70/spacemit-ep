@@ -1,0 +1,497 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
+// SPDX-License-Identifier: MIT
+
+#include <string>
+#include <vector>
+
+#include "optimizer_test_utils.h"
+#include "paddle/cinn/hlir/dialect/operator/transforms/spine_conv_add_fusion_pass.h"
+#include "paddle/cinn/hlir/dialect/operator/transforms/spine_op_specialization_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/buffer_alias_analysis.h"
+#include "paddle/fluid_meta/pir/transforms/general/qdq_fusion_pass.h"
+#include "paddle/frontend/passes_infer_shape.h"
+
+namespace spacemit::optimizer_test {
+namespace {
+
+struct ResidualGraph {
+    std::unique_ptr<framework::SpineGraph> graph;
+    InitializerData                        data;
+};
+
+enum class ResidualUse { Normal, View };
+
+ResidualGraph MakeResidualGraph(bool        reverse    = false,
+                                bool        export_res = false,
+                                ResidualUse use        = ResidualUse::Normal,
+                                int64_t     kernel     = 1,
+                                bool        dyn_batch  = false) {
+    SpineGraphTestBuilder b("optimizer_conv_add");
+    InitializerData       data;
+    const SpineDims       x{ dyn_batch ? core::kSpineDynamicDim : 1, 3, 5, 3 },
+        y{ dyn_batch ? core::kSpineDynamicDim : 1, 3, 5, 5 };
+    b.AddInput("x", x, core::dtype::kInt8);
+    b.AddInput("res_r", y, core::dtype::kFloat32);
+    b.AddInitializer("w", { 5, 3, kernel, kernel }, core::dtype::kInt8);
+    b.AddInitializer("bias", { 5 }, core::dtype::kFloat32);
+    data["w"]    = Bytes(std::vector<int8_t>(15 * kernel * kernel, 1));
+    data["bias"] = Bytes(std::vector<float>(5, .0625f));
+    AddEncoding(b, data, "x", .125f, 3, {});
+    AddEncoding(b, data, "w", .5f, 0, {});
+    AddEncoding(b, data, "c", .5f, -3, {});
+    AddEncoding(b, data, "r", .125f, 7, {});
+    AddEncoding(b, data, "y", .125f, -8, {});
+    b.AddTensor("xdq", x, core::dtype::kFloat32);
+    b.AddTensor("wdq", { 5, 3, kernel, kernel }, core::dtype::kFloat32);
+    for (const auto * n : { "cr", "cd", "rd", "sum" }) {
+        b.AddTensor(n, y, core::dtype::kFloat32);
+    }
+    b.AddTensor("cq", y, core::dtype::kInt8);
+    b.AddTensor("rq", y, core::dtype::kInt8);
+    b.AddOutput("y", y, core::dtype::kInt8);
+    b.AddNode("dx", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xdq" });
+    b.AddNode("dw", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wdq" });
+    auto & conv     = b.AddNode("conv", "Conv", { "xdq", "wdq", "bias" }, { "cr" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    conv.AddAttribute("kernel_shape", SpineDims{ kernel, kernel });
+    conv.AddAttribute("pads", SpineDims(4, kernel / 2));
+    b.AddNode("qc", "QuantizeLinear", { "cr", "c_scale", "c_zero" }, { "cq" });
+    b.AddNode("dc", "DequantizeLinear", { "cq", "c_scale", "c_zero" }, { "cd" });
+    b.AddNode("qr", "QuantizeLinear", { "res_r", "r_scale", "r_zero" }, { "rq" });
+    b.AddNode("dr", "DequantizeLinear", { "rq", "r_scale", "r_zero" }, { "rd" });
+    b.AddNode("add", "Add", reverse ? std::vector<std::string>{ "rd", "cd" } : std::vector<std::string>{ "cd", "rd" },
+              { "sum" });
+    b.AddNode("qy", "QuantizeLinear", { "sum", "y_scale", "y_zero" }, { "y" });
+    if (use == ResidualUse::View) {
+        AddI64Init(b, data, "vs", { 1, 15, 5 });
+        b.AddTensor("rv", { 1, 15, 5 }, core::dtype::kInt8);
+        b.AddOutput("obs", { 1, 15, 5 }, core::dtype::kFloat32);
+        b.AddNode("view", "Reshape", { "rq", "vs" }, { "rv" });
+        b.AddNode("obs", "Cast", { "rv" }, { "obs" }).AddAttribute("to", 1);
+    }
+    if (export_res) {
+        b.MarkOutput("rq");
+    }
+    return { b.Build(), std::move(data) };
+}
+
+pir::Value OutputByName(const cinn::tile_compiler::SpineGraphImportResult & g, const std::string & name) {
+    return g.outputs.at(std::find(g.output_names.begin(), g.output_names.end(), name) - g.output_names.begin());
+}
+
+}  // namespace
+
+TEST(OptimizerConvMatmul, DirectVsMmt4dSelectionFor2dAnd1dConv) {
+    // 1. Direct conv capability policy: K5S1 stays on mmt4d on IME2; K3S1/K7S2 and 1D K5S1 on IME1 stay eligible.
+    {
+        cinn::hlir::framework::TargetCapabilities caps;
+        caps.arch_info.fields.core_ext_info.fields.ime = 2;
+        caps.arch_info.fields.vector_info              = 128;
+        caps.kernel_capabilities                       = cinn::backends::kSpeKernelIme2;
+        const auto i8                                  = pir::Int8Type::get(pir::IrContext::Instance());
+        EXPECT_FALSE(
+            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 5, 5 }, { 1, 1 }, { 1, 1 }, 1, 48));
+        EXPECT_TRUE(
+            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 3, 3 }, { 1, 1 }, { 1, 1 }, 1, 48));
+        EXPECT_TRUE(
+            cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 7, 7 }, { 2, 2 }, { 1, 1 }, 1, 48));
+        caps.arch_info.fields.core_ext_info.fields.ime = 1;
+        caps.arch_info.fields.vector_info              = 32;
+        caps.kernel_capabilities                       = cinn::backends::kSpeKernelIme1;
+        EXPECT_TRUE(cinn::hlir::framework::QueryDirectConvCapability(caps, i8, i8, { 5 }, { 1 }, { 1 }, 1, 48));
+    }
+
+    // 2. INT8 2D K5S1 uses im2col_mmt4d + prepacked weight; dynamic grouped INT8 Conv1D uses target-adaptive direct/mmt4d.
+    {
+        SpineGraphTestBuilder b("k5s1_mmt4d");
+        InitializerData       data;
+        b.AddInput("x", { 1, 7, 7, 48 }, core::dtype::kInt8);
+        b.AddInitializer("w", { 64, 48, 5, 5 }, core::dtype::kInt8);
+        data["w"] = Bytes(std::vector<int8_t>(64 * 48 * 25, 1));
+        for (const auto * p : { "x", "w", "y" }) {
+            AddEncoding(b, data, p, .25f, 0);
+        }
+        b.AddTensor("xf", { 1, 7, 7, 48 }, core::dtype::kFloat32);
+        b.AddTensor("wf", { 64, 48, 5, 5 }, core::dtype::kFloat32);
+        b.AddTensor("yf", { 1, 7, 7, 64 }, core::dtype::kFloat32);
+        b.AddOutput("y", { 1, 7, 7, 64 }, core::dtype::kInt8);
+        b.AddNode("xdq", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xf" });
+        b.AddNode("wdq", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wf" });
+        b.AddNode("conv", "Conv", { "xf", "wf" }, { "yf" }).AddAttribute("pads", SpineDims{ 2, 2, 2, 2 });
+        b.AddNode("q", "QuantizeLinear", { "yf", "y_scale", "y_zero" }, { "y" });
+        OptimizedGraph opt(b.Build(), data);
+        EXPECT_EQ(opt.Forward("pd_op.conv2d_im2col_mmt4d").size(), 1u);
+        EXPECT_TRUE(opt.Forward("pd_op.conv2d_direct").empty());
+        EXPECT_EQ(opt.Prepared("pd_op.conv2d_mmt4d_pack_weight").size(), 1u);
+    }
+    {
+        constexpr auto        dyn = core::kSpineDynamicDim;
+        SpineGraphTestBuilder b("conv1d_direct");
+        InitializerData       data;
+        b.AddInput("x", { dyn, dyn, 6 }, core::dtype::kInt8);
+        b.AddInitializer("w", { 10, 3, 3 }, core::dtype::kInt8);
+        b.AddInitializer("b", { 10 }, core::dtype::kFloat32);
+        data["w"] = Bytes(std::vector<int8_t>(90, 1));
+        data["b"] = Bytes(std::vector<float>(10, .5f));
+        AddEncoding(b, data, "x", .5f, 3);
+        AddEncoding(b, data, "w", .25f, 0);
+        b.AddTensor("xf", { dyn, dyn, 6 }, core::dtype::kFloat32);
+        b.AddTensor("wf", { 10, 3, 3 }, core::dtype::kFloat32);
+        b.AddOutput("y", { dyn, dyn, 10 }, core::dtype::kFloat32);
+        b.AddNode("xdq", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xf" });
+        b.AddNode("wdq", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wf" });
+        auto & c = b.AddNode("conv", "Conv", { "xf", "wf", "b" }, { "y" });
+        c.AddAttribute("group", 2);
+        c.AddAttribute("pads", SpineDims{ 1, 1 });
+        OptimizedGraph opt(b.Build(), data);
+        const auto     caps = DefaultTestCapabilities();
+        const bool     dir  = caps.HasIme2() && caps.VlenBits() == 1024;
+        const auto     ops  = opt.Forward(dir ? "pd_op.conv1d_direct" : "pd_op.conv1d_im2col_mmt4d");
+        ASSERT_EQ(ops.size(), 1u);
+        EXPECT_EQ(ops.front()->attribute<pir::StrAttribute>("data_format").AsString(), "NWC");
+        EXPECT_TRUE(OptimizedGraph::OwnedByInit(ops.front()->operand_source(1)));
+        EXPECT_EQ(opt.Prepared(dir ? "pd_op.conv1d_direct_pack_weight" : "pd_op.conv1d_mmt4d_pack_weight").size(), 1u);
+    }
+}
+
+TEST(OptimizerConvMatmul, DepthwiseGroupedDepthwiseAndExpandedConvPrepack) {
+    const auto caps = DefaultTestCapabilities();
+    const auto vlen = caps.VlenBits();
+
+    // 1. Conv2D depthwise selects target-adaptive nb and prepacks in module_init.
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        const bool            fp32 = dtype == core::dtype::kFloat32;
+        const int             ch   = 49;
+        SpineGraphTestBuilder b("dw_conv2d");
+        b.AddInput("x", { 1, 7, 7, ch }, dtype);
+        b.AddInitializer("w", { ch, 1, 3, 3 }, dtype);
+        b.AddOutput("y", { 1, 5, 5, ch }, dtype);
+        b.AddNode("conv", "Conv", { "x", "w" }, { "y" }).AddAttribute("group", ch);
+        OptimizedGraph opt(b.Build(), {
+                                          { "w", std::vector<uint8_t>(ch * 9 * (fp32 ? 4 : 2), 0) }
+        });
+        const auto     ops = opt.Forward("pd_op.conv2d_dw");
+        ASSERT_EQ(ops.size(), 1u);
+        const int nb = !caps.HasRvv() ? 64 : (vlen == 256 ? (fp32 ? 16 : 32) : 64);
+        EXPECT_EQ(pir::IntAttr(ops.front(), "nb"), nb);
+        EXPECT_EQ(opt.Prepared("pd_op.conv2d_dw_pack_weight").size(), 1u);
+        EXPECT_TRUE(OptimizedGraph::OwnedByInit(ops.front()->operand_source(1)));
+    }
+
+    // 2. Dynamic Conv1D depthwise uses unsqueeze/squeeze views and survives dynamic width shape refresh.
+    {
+        constexpr auto        dyn = core::kSpineDynamicDim;
+        SpineGraphTestBuilder b("dw_conv1d");
+        b.AddInput("x", { dyn, dyn, 64 }, core::dtype::kFloat32);
+        b.AddInitializer("w", { 64, 1, 5 }, core::dtype::kFloat32);
+        b.AddOutput("y", { dyn, dyn, 64 }, core::dtype::kFloat32);
+        auto & c = b.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+        c.AddAttribute("group", 64);
+        c.AddAttribute("pads", SpineDims{ 2, 2 });
+        OptimizedGraph opt(b.Build(),
+                           {
+                               { "w", Bytes(std::vector<float>(64 * 5, .25f)) }
+        },
+                           /*default_consumer=*/true);
+        const auto     dws = opt.Forward("pd_op.conv2d_dw");
+        ASSERT_EQ(dws.size(), 1u);
+        auto *     dw   = dws.front();
+        const auto pack = dw->operand_source(1);
+        auto       in   = opt.imported.inputs.front();
+        const auto ty   = in.type().cast<pir::DenseTensorType>();
+        in.set_type(pir::DenseTensorType::get(dw->ir_context(), ty.dtype(), ::common::make_ddim(SpineDims{ 1, 37, 64 }),
+                                              ty.data_layout(), ty.lod(), ty.offset()));
+        cinn::tile_compiler::RunPassesInferShape(opt.imported.program.get());
+        EXPECT_EQ(pir::ValueDims(opt.imported.outputs[0]), (SpineDims{ 1, 37, 64 }));
+        EXPECT_EQ(dw->operand_source(1), pack);
+    }
+
+    // 3. INT8 grouped depthwise (multiplier=2) uses conv2d_gdw + col_sum; ICg=2 stays off GDW.
+    {
+        SpineGraphTestBuilder b("gdw_i8");
+        InitializerData       data;
+        b.AddInput("x", { 1, core::kSpineDynamicDim, core::kSpineDynamicDim, 32 }, core::dtype::kInt8);
+        b.AddInitializer("w", { 64, 1, 3, 3 }, core::dtype::kInt8);
+        data["w"] = Bytes(std::vector<int8_t>(64 * 9, 1));
+        AddEncoding(b, data, "x", .25f, 3);
+        AddEncoding(b, data, "w", .25f, 0);
+        AddEncoding(b, data, "y", .25f, 0);
+        b.AddTensor("xf", { 1, core::kSpineDynamicDim, core::kSpineDynamicDim, 32 }, core::dtype::kFloat32);
+        b.AddTensor("wf", { 64, 1, 3, 3 }, core::dtype::kFloat32);
+        b.AddTensor("yf", { 1, core::kSpineDynamicDim, core::kSpineDynamicDim, 64 }, core::dtype::kFloat32);
+        b.AddOutput("y", { 1, core::kSpineDynamicDim, core::kSpineDynamicDim, 64 }, core::dtype::kInt8);
+        b.AddNode("xdq", "DequantizeLinear", { "x", "x_scale", "x_zero" }, { "xf" });
+        b.AddNode("wdq", "DequantizeLinear", { "w", "w_scale", "w_zero" }, { "wf" });
+        auto & c     = b.AddNode("conv", "Conv", { "xf", "wf" }, { "yf" });
+        c.OpDomain() = framework::kMSInternalNHWCDomain;
+        c.AddAttribute("group", 32);
+        c.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+        b.AddNode("yq", "QuantizeLinear", { "yf", "y_scale", "y_zero" }, { "y" });
+        OptimizedGraph opt(b.Build(), data);
+        ASSERT_EQ(opt.Forward("pd_op.conv2d_gdw").size(), 1u);
+        EXPECT_EQ(pir::IntAttr(opt.Forward("pd_op.conv2d_gdw").front(), "multiplier"), 2);
+        EXPECT_EQ(opt.Prepared("pd_op.col_sum").size(), 1u);
+        opt.ExpectInitIndependentOfInputs();
+    }
+    {
+        SpineGraphTestBuilder b("non_gdw_icg2");
+        InitializerData       data;
+        b.AddInput("x", { 1, 14, 14, 32 }, core::dtype::kFloat32);
+        b.AddInitializer("w", { 64, 2, 3, 3 }, core::dtype::kFloat32);
+        data["w"] = Bytes(std::vector<float>(64 * 2 * 9, 0.25f));
+        b.AddOutput("y", { 1, 14, 14, 64 }, core::dtype::kFloat32);
+        auto & c     = b.AddNode("conv", "Conv", { "x", "w" }, { "y" });
+        c.OpDomain() = framework::kMSInternalNHWCDomain;
+        c.AddAttribute("group", 16);
+        c.AddAttribute("pads", SpineDims{ 1, 1, 1, 1 });
+        OptimizedGraph opt(b.Build(), data);
+        EXPECT_TRUE(opt.Forward("pd_op.conv2d_gdw").empty());
+        EXPECT_EQ(opt.Forward("pd_op.conv2d_im2col_mmt4d").size(), 1u);
+    }
+
+    // 4. Single-output FP32 pointwise Conv uses (mb=nb=kb=1) only on Default consumer.
+    for (const bool default_consumer : { false, true }) {
+        SpineGraphTestBuilder b("single_oc_pw");
+        b.AddInput("x", { 1, core::kSpineDynamicDim, core::kSpineDynamicDim, 5 }, core::dtype::kFloat32);
+        b.AddInitializer("w", { 1, 5, 1, 1 }, core::dtype::kFloat32);
+        b.AddOutput("y", { 1, core::kSpineDynamicDim, core::kSpineDynamicDim, 1 }, core::dtype::kFloat32);
+        b.AddNode("conv", "Conv", { "x", "w" }, { "y" }).OpDomain() = framework::kMSInternalNHWCDomain;
+        OptimizedGraph opt(b.Build(),
+                           {
+                               { "w", Bytes(std::vector<float>(5, .25f)) }
+        },
+                           default_consumer);
+        const auto     convs = opt.Forward("pd_op.conv2d_im2col_mmt4d");
+        ASSERT_EQ(convs.size(), 1u);
+        EXPECT_EQ(pir::IntAttr(convs.front(), "nb") == 1, default_consumer);
+    }
+}
+
+TEST(OptimizerConvMatmul, ConvAddResidualFusionPolicyAndAliasSafety) {
+    // 1. Default fuses 1x1 Conv+Add (both operand orders) with HP epilogue; TileCompiler stays unfused.
+    for (bool reverse : { false, true }) {
+        auto           src = MakeResidualGraph(reverse);
+        OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/true);
+        const auto     fused = opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary");
+        ASSERT_EQ(fused.size(), 1u);
+        const bool narrow = DefaultTestCapabilities().VlenBits() == 256;
+        EXPECT_EQ(pir::IntAttr(fused.front(), "nb"), narrow ? 16 : 32);
+        EXPECT_EQ(pir::IntAttr(fused.front(), "kb"), narrow ? 8 : 16);
+        EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), 224);
+    }
+    {
+        auto           src = MakeResidualGraph();
+        OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/false);
+        EXPECT_TRUE(opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary").empty());
+        EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u);
+    }
+
+    // 2. Unsafe final Add scale falls back to ordinary epilogue (140); DecideConvAddTile enforces IC<=256 HP limit.
+    {
+        auto src            = MakeResidualGraph();
+        src.data["y_scale"] = Bytes<float>({ 32.f });
+        OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/true);
+        EXPECT_EQ(pir::IntAttr(OutputByName(opt.imported, "y").defining_op(), "epilogue"), 140);
+        const auto caps = DefaultTestCapabilities();
+        EXPECT_TRUE(cinn::hlir::framework::DecideConvAddTile(caps, 256, true, false)->hp_epilogue);
+        EXPECT_FALSE(cinn::hlir::framework::DecideConvAddTile(caps, 257, true, false)->hp_epilogue);
+    }
+
+    // 3. Exported residual and late view reader fuse safely without mutating residual; 3x3 or dynamic batch stays unfused.
+    {
+        auto           src = MakeResidualGraph(false, /*export_res=*/true);
+        OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/true);
+        ASSERT_EQ(opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary").size(), 1u);
+        EXPECT_EQ(OutputByName(opt.imported, "rq"),
+                  opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary").front()->operand_source(9));
+    }
+    {
+        auto src      = MakeResidualGraph(false, false, ResidualUse::View);
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*src.graph, src.data);
+        cinn::tile_compiler::RunPassesFrontendCommon(imported);
+        RunPirPass(imported, pir::CreateExtendedQdqFusionPass({ pir::QdqBinding::ExtendedPointwise }));
+        RunPirPass(imported,
+                   cinn::dialect::ir::CreateOpSpecializationPass(
+                       DefaultTestTarget(), false, cinn::hlir::framework::DefaultSpecializationOptions().algorithms));
+        auto *     add = OutputByName(imported, "y").defining_op(), *obs = OutputByName(imported, "obs").defining_op();
+        const auto res = add->operand_source(1);
+        obs->MoveTo(imported.program->block(), imported.program->block()->end());
+        RunPirPass(imported, cinn::dialect::ir::CreateConvAddFusionPass(DefaultTestTarget()));
+        const auto fused = FindOps(*imported.program, "pd_op.conv2d_im2col_mmt4d_with_binary");
+        ASSERT_EQ(fused.size(), 1u);
+        EXPECT_EQ(fused.front()->operand_source(9), res);
+        EXPECT_EQ(pir::ExactViewRoot(obs->operand_source(0)), res);
+    }
+    for (bool dyn : { false, true }) {
+        auto           src = MakeResidualGraph(false, false, ResidualUse::Normal, dyn ? 1 : 3, dyn);
+        OptimizedGraph opt(std::move(src.graph), src.data, /*default_consumer=*/true);
+        EXPECT_TRUE(opt.Forward("pd_op.conv2d_im2col_mmt4d_with_binary").empty());
+    }
+}
+
+TEST(OptimizerConvMatmul, ConstantDynamicAndRuntimeMatmulSpecialization) {
+    using namespace core::dtype;
+
+    // 1. DynamicQuantizeMatMul folds private trailing Cast(fp16) unless FP32 is exported; asymmetric weight falls back.
+    for (const bool expose_fp32 : { false, true }) {
+        SpineGraphTestBuilder b("dq_mm_cast");
+        b.AddInput("a", { 2, 3 }, kFloat32);
+        b.AddInitializer("b", { 3, 2 }, kInt8);
+        b.AddInitializer("s", { 1 }, kFloat32);
+        expose_fp32 ? b.AddOutput("real", { 2, 2 }, kFloat32) : b.AddTensor("real", { 2, 2 }, kFloat32);
+        b.AddOutput("half", { 2, 2 }, kFloat16);
+        auto & node     = b.AddNode("dq_mm", "DynamicQuantizeMatMul", { "a", "b", "s" }, { "real" });
+        node.OpDomain() = "com.microsoft";
+        node.SetSinceVersion(1);
+        b.AddNode("cast", "Cast", { "real" }, { "half" }).AddAttribute("to", 10);
+        OptimizedGraph opt(b.Build(),
+                           {
+                               { "b", Bytes<int8_t>({ 2, -1, 3, 4, 5, -6 }) },
+                               { "s", Bytes<float>({ .125f })               }
+        },
+                           true);
+        auto *         prod = opt.imported.outputs.back().defining_op();
+        if (expose_fp32) {
+            ASSERT_EQ(prod->name(), "pd_op.cast");
+            prod = prod->operand_source(0).defining_op();
+        }
+        ASSERT_EQ(prod->name(), "pd_op.matmul_mmt4d_constant");
+        EXPECT_EQ(pir::ValueDtype(prod->result(0)).isa<pir::Float16Type>(), !expose_fp32);
+        EXPECT_EQ(opt.Prepared("pd_op.col_sum").size(), 1u);
+    }
+    {
+        SpineGraphTestBuilder b("asymmetric_dq_mm");
+        b.AddInput("a", { 2, 3 }, kFloat32);
+        b.AddInitializer("b", { 3, 2 }, kInt8);
+        b.AddInitializer("scale", { 2 }, kFloat32);
+        b.AddInitializer("zero", { 2 }, kInt8);
+        b.AddOutput("y", { 2, 2 }, kFloat32);
+        auto & node     = b.AddNode("dq_matmul", "DynamicQuantizeMatMul", { "a", "b", "scale", "zero" }, { "y" });
+        node.OpDomain() = "com.microsoft";
+        node.SetSinceVersion(1);
+        const InitializerData data{
+            { "b",     Bytes<int8_t>({ -128, 2, 3, 4, 5, 6 }) },
+            { "scale", Bytes<float>({ .25f, .125f })          },
+            { "zero",  Bytes<int8_t>({ 1, 0 })                }
+        };
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        auto *         mm = opt.imported.outputs.at(0).defining_op();
+        ASSERT_EQ(mm->name(), "pd_op.matmul_mmt4d_constant");
+        EXPECT_TRUE(pir::ValueDtype(mm->operand_source(0)).isa<pir::Float32Type>());
+        ASSERT_EQ(opt.Prepared("pd_op.dequantize_linear").size(), 1u);
+        EXPECT_EQ(opt.Forward("pd_op.dequantize_linear").size(), 1u);
+    }
+
+    // 2. Dequantized [1, N] constant bias fuses and hoists into module_init; runtime residual/RHS/multi-use stay unfused.
+    {
+        SpineGraphTestBuilder b("mm_dq_bias");
+        b.AddInput("x", { core::kSpineDynamicDim, 8 }, kFloat32);
+        b.AddInitializer("w", { 8, 4 }, kFloat32);
+        b.AddInitializer("bq", { 1, 4 }, kInt8);
+        InitializerData data{
+            { "w", Bytes(std::vector<float>(32, 0.5f)) },
+            { "bq", Bytes<int8_t>({ 2, -4, 6, -8 }) }
+        };
+        AddEncoding(b, data, "b", 0.25f, 0, {});
+        b.AddTensor("mm_out", { core::kSpineDynamicDim, 4 }, kFloat32);
+        b.AddTensor("bias_dq", { 1, 4 }, kFloat32);
+        b.AddOutput("y", { core::kSpineDynamicDim, 4 }, kFloat32);
+        b.AddNode("mm", "MatMul", { "x", "w" }, { "mm_out" }).SetSinceVersion(13);
+        b.AddNode("dq_b", "DequantizeLinear", { "bq", "b_scale", "b_zero" }, { "bias_dq" }).SetSinceVersion(13);
+        b.AddNode("add_b", "Add", { "bias_dq", "mm_out" }, { "y" }).SetSinceVersion(13);
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        auto *         fused = opt.imported.outputs[0].defining_op();
+        ASSERT_EQ(fused->name(), "pd_op.matmul_mmt4d_constant");
+        EXPECT_TRUE(OptimizedGraph::OwnedByInit(fused->operand_source(2)));
+        EXPECT_TRUE(opt.Forward("pd_op.add").empty());
+        EXPECT_EQ(opt.Prepared("pd_op.squeeze").size(), 1u);
+    }
+    // Reject runtime residual, non-constant RHS, and multi-use MatMul output from bias fusion.
+    {
+        SpineGraphTestBuilder b("runtime_residual_reject");
+        b.AddInput("x", { 4, 8 }, kFloat32);
+        b.AddInput("res", { 4, 4 }, kFloat32);
+        b.AddInitializer("w", { 8, 4 }, kFloat32);
+        b.AddTensor("mm_out", { 4, 4 }, kFloat32);
+        b.AddOutput("y", { 4, 4 }, kFloat32);
+        b.AddNode("mm", "MatMul", { "x", "w" }, { "mm_out" }).SetSinceVersion(13);
+        b.AddNode("add_r", "Add", { "mm_out", "res" }, { "y" }).SetSinceVersion(13);
+        OptimizedGraph opt(b.Build(),
+                           {
+                               { "w", Bytes(std::vector<float>(32, 0.5f)) }
+        },
+                           /*default_consumer=*/true);
+        EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u);
+    }
+    {
+        SpineGraphTestBuilder b("runtime_rhs_reject");
+        b.AddInput("x", { 4, 8 }, kFloat32);
+        b.AddInput("w", { 8, 4 }, kFloat32);
+        b.AddInitializer("b", { 4 }, kFloat32);
+        b.AddTensor("mm_out", { 4, 4 }, kFloat32);
+        b.AddOutput("y", { 4, 4 }, kFloat32);
+        b.AddNode("mm", "MatMul", { "x", "w" }, { "mm_out" }).SetSinceVersion(13);
+        b.AddNode("add_b", "Add", { "mm_out", "b" }, { "y" }).SetSinceVersion(13);
+        OptimizedGraph opt(b.Build(),
+                           {
+                               { "b", Bytes(std::vector<float>(4, 0.25f)) }
+        },
+                           /*default_consumer=*/true);
+        EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u);
+    }
+    {
+        SpineGraphTestBuilder b("multi_use_mm_reject");
+        b.AddInput("x", { 4, 8 }, kFloat32);
+        b.AddInitializer("w", { 8, 4 }, kFloat32);
+        b.AddInitializer("b", { 4 }, kFloat32);
+        b.AddOutput("mm_out", { 4, 4 }, kFloat32);
+        b.AddOutput("y", { 4, 4 }, kFloat32);
+        b.AddNode("mm", "MatMul", { "x", "w" }, { "mm_out" }).SetSinceVersion(13);
+        b.AddNode("add_b", "Add", { "mm_out", "b" }, { "y" }).SetSinceVersion(13);
+        OptimizedGraph opt(
+            b.Build(),
+            {
+                { "w", Bytes(std::vector<float>(32, 0.5f))  },
+                { "b", Bytes(std::vector<float>(4,  0.25f)) }
+        },
+            /*default_consumer=*/true);
+        EXPECT_EQ(opt.Forward("pd_op.add").size(), 1u);
+    }
+
+    // 3. Quantized runtime RHS binds on Default; runtime MatMul preserves symbolic and zero broadcast extents.
+    {
+        SpineGraphTestBuilder b("rt_mm_qdq");
+        InitializerData       data;
+        b.AddInput("a", { 2, 1, 32, 67 }, kInt8);
+        b.AddInput("b", { 1, 3, 67, 32 }, kInt8);
+        b.AddTensor("ar", { 2, 1, 32, 67 }, kFloat32);
+        b.AddTensor("br", { 1, 3, 67, 32 }, kFloat32);
+        b.AddTensor("yr", { 2, 3, 32, 32 }, kFloat32);
+        b.AddOutput("y", { 2, 3, 32, 32 }, kInt8);
+        AddEncoding(b, data, "a", .125f, 7);
+        AddEncoding(b, data, "b", .125f, -5);
+        AddEncoding(b, data, "y", .125f, 7);
+        b.AddNode("adq", "DequantizeLinear", { "a", "a_scale", "a_zero" }, { "ar" });
+        b.AddNode("bdq", "DequantizeLinear", { "b", "b_scale", "b_zero" }, { "br" });
+        b.AddNode("mm", "MatMul", { "ar", "br" }, { "yr" });
+        b.AddNode("yq", "QuantizeLinear", { "yr", "y_scale", "y_zero" }, { "y" });
+        OptimizedGraph opt(b.Build(), data, /*default_consumer=*/true);
+        ASSERT_EQ(opt.Forward("pd_op.matmul_mmt4d").size(), 1u);
+        EXPECT_EQ(opt.PreparedData(opt.Forward("pd_op.matmul_mmt4d").front()->operand_source(6)),
+                  (std::vector<double>{ -5 }));
+    }
+    for (bool symbolic : { false, true }) {
+        const int64_t         ext = symbolic ? core::kSpineDynamicDim : 0;
+        SpineGraphTestBuilder b("rt_mm_bcast");
+        b.AddInput("a", { ext, 32, 67 }, kFloat32);
+        b.AddInput("b", { 1, 67, 32 }, kFloat32);
+        b.AddOutput("y", { ext, 32, 32 }, kFloat32);
+        b.AddNode("mm", "MatMul", { "a", "b" }, { "y" });
+        OptimizedGraph opt(b.Build());
+        ASSERT_EQ(opt.Forward("pd_op.matmul_mmt4d").size(), 1u);
+        EXPECT_EQ(pir::ValueDims(opt.Forward("pd_op.matmul_mmt4d").front()->result(0)),
+                  (SpineDims{ symbolic ? ::pir::ShapedTypeInterface::kDynamic : 0, 32, 32 }));
+    }
+}
+
+}  // namespace spacemit::optimizer_test

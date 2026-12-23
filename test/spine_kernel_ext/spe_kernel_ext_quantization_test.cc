@@ -17,7 +17,7 @@
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
 #include "spert_arch_info.h"
-#if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include "core/core.h"
 #endif
 
@@ -281,7 +281,7 @@ template <spe_unary_op op> void CheckPublicUnaryCodes() {
             // The public API applies nearbyintf, so conversion to f32 precedes rounding.
             EXPECT_EQ(reference[i + 1], ReferenceQuantize(static_cast<float>(y / 0.0625 + 3), 0));
         }
-#if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         auto          actual = input;
         spert::Stream stream{ 1 };
         ASSERT_TRUE(stream.valid());
@@ -680,11 +680,11 @@ TEST(QuantizedKernelTest, DirectFeaturePackAllowsNullBuffersForEmptyOutput) {
     }
 }
 
-TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipSeparate) {
+TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipSeparate_Full) {
     namespace sk = mlir::speir::spekernel;
     cinn::backends::InitSpeKernelContext();
     uint64_t arch = 0;
-#if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     const auto       backend = spert::backend_info(spert::default_backend());
     SpineArchInfoDef info{};
     SpineCoreInfo::GetSpineCoreArchInfo(info, SpineCoreArchID(backend.core_arch_id));
@@ -723,7 +723,7 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
     }) {
         const int  mb = block.mb, nb = block.nb, kb = block.kb;
         const bool hp = block.hp;
-#if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if ((mb == 8) != (backend.vlen == 32)) {
             continue;
         }
@@ -803,7 +803,7 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
                         kernel(a.data(), 0, { kc * mb * kb, mb * kb }, b.data(), 0, { kc * nb * kb, nb * kb }, out, 0,
                                                            { mb * pitch, pitch }, m, n, k, 0, 0, &ep);
                     };
-#if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { execute(); });
                     ASSERT_EQ(future.sync(), spert::Status::Ok);
 #else
@@ -830,7 +830,7 @@ TEST(QuantizedKernelTest, InplaceMatrixReadsOnlyLogicalResidualAndKeepsRealClipS
     }
 }
 
-#if defined(SPINE_KERNEL_PUBLIC_UNARY_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(QuantizedKernelTest, OrdinaryImeInplaceAddRoundsTheCombinedScaleAtHalfway) {
     namespace sk = mlir::speir::spekernel;
     cinn::backends::InitSpeKernelContext();

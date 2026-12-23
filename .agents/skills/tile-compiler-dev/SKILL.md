@@ -30,5 +30,5 @@ description: 追踪和实现 TileCompiler 的导入、专化、lowering、调度
 ## 定向验证
 
 - 按 `doc/testing/tile_compiler_optimizer.md` 从源图驱动真实流程。先证明目标节点存在，再验改写、属性、结果消费者与输出。新分支和原路径都要能直接观察。
-- 用 `build-verify` 构建，先列出 `spacemit_ep_test_backend_tile_compiler` 当前用例。Conv1d 专化可选 `--gtest_filter='OptimizerConvSpecialization.Conv1dDepthwise*'`，另外用 `spacemit_ep_test_backend_default` 的 `--gtest_filter='OperatorConvDepthwise1d.*'` 核对执行结果。例子仅适用于对应改动。检查实际命中数。
-- 影响整模型执行时核对 AOT EPC。JIT 只用于单测。当前 `doc/testing/README.md` 记录的旧混合执行器测试不可作实测依据。涉及性能时参照 [performance-analysis](../performance-analysis/SKILL.md) 复验，K3 双后端差距另查 [tile-compiler-perf](../tile-compiler-perf/SKILL.md)。
+- 用 `build-verify` 构建，先列出 `spacemit_ep_test_optimizer` 当前用例。Conv1d 专化可选 `--gtest_filter='OptimizerConvMatmul.*'`，另外用 `spacemit_ep_test_backend_default` 的 `--gtest_filter='*OperatorConv*'` 核对执行结果。例子仅适用于对应改动。检查实际命中数。
+- 影响整模型执行时核对 AOT EPC（如 `test/e2e_models/run_e2e_tests.py` 或目标端 `epc_test_runner`）。涉及性能时参照 [performance-analysis](../performance-analysis/SKILL.md) 复验，K3 双后端差距另查 [tile-compiler-perf](../tile-compiler-perf/SKILL.md)。

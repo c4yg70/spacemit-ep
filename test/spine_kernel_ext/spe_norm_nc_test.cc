@@ -11,7 +11,7 @@
 namespace {
 namespace ext = mlir::speir::spekernel_ext;
 
-#ifdef NORMALIZATION_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
 #define KERNELS(name, ...)                                            \
     std::array {                                                      \
         &ext::scalar::name<__VA_ARGS__>, &ext::rvv::name<__VA_ARGS__> \

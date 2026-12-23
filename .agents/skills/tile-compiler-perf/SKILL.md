@@ -17,7 +17,7 @@ description: K3 原生 Default 与 AOT EPC Tile 的同负载差距、分区归�
 
 先区分区域内部慢和分区、准入或 fallback 造成的成本。前者检查预期单个 CINN 区域，后者保留混合执行及实际节点结构。不可强行删除回退获得好看的结果。
 
-复用 `test/common/spine_model_test_builder.h` 等现有能力前核对当前目标和接口。`test/benchmark/tile_compiler/tile_compiler_e2e_bench_test.cc` 的历史 mixed-executor 目标在基线未构建。旧环境变量、用例列表和基准参数只能作为迁移参考。重新启用需先迁移并证实数值、分区和测试枚举。
+整模型端到端验收统一通过 `epc_cli`、`epc_model_runner`、`epc_test_runner` 与 `test/e2e_models/` 完成；旧 mixed-executor 基准已清退。
 
 可独立截取真实 ONNX 子图时保留原输入分布、布局、拓扑和边界，用 CPU 核对截取输出，再分别运行 Default 和 AOT EPC。额外通过当前 IR、分区和实际调用记录确认等价。无法保留目标分区或失去关键消费者时，只能作为辅助实验，标明缺口，不作验收替代。
 

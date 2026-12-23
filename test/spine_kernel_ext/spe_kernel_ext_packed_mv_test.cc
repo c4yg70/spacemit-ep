@@ -36,7 +36,7 @@ template <typename T, size_t epilogue> void CheckPackedMV(bool rvv) {
                 params.parameters.MinMaxClip.f_min_value = -.25f;
                 params.parameters.MinMaxClip.f_max_value = .5f;
                 auto kernel                              = ext::scalar::spe_mv<T, nb, kb, epilogue, true>;
-#ifdef PACKED_MV_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
                 if (rvv) {
                     kernel = ext::rvv::spe_mv<T, nb, kb, epilogue, true>;
                 }
@@ -77,7 +77,7 @@ TEST(PackedMVScalar, F32InnerNLayout) {
 TEST(PackedMVScalar, F16InnerNLayout) {
     CheckAll<_spe_fp16_>(false);
 }
-#ifdef PACKED_MV_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
 TEST(PackedMVRvv, F32InnerNLayout) {
     CheckAll<float>(true);
 }

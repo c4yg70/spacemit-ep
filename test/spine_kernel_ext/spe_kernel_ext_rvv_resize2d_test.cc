@@ -302,6 +302,21 @@ void CheckKernel(const char * tag,
     }
 }
 
+// The four-frame contract in one place: every registered combo, tiled
+// decomposition (full view AND staged view) == global call, bit-exact.
+template <typename T> void CheckTiledEqual(const char * tag, ResizeFn<T> fn, bool half_pixel) {
+    (void) tag;
+    for (const Shape & s : kShapes) {
+        const auto     in = MakeInput<T>(s);
+        std::vector<T> global, tiled, staged;
+        ASSERT_NO_FATAL_FAILURE(RunGlobal(fn, s, in, global));
+        ASSERT_NO_FATAL_FAILURE(RunTiledFullView(fn, s, in, tiled));
+        ASSERT_NO_FATAL_FAILURE(RunTiledStagedView(fn, s, in, staged, half_pixel));
+        ASSERT_NO_FATAL_FAILURE(ExpectBuffersEqual(global, tiled)) << tag;
+        ASSERT_NO_FATAL_FAILURE(ExpectBuffersEqual(global, staged)) << tag;
+    }
+}
+
 }  // namespace
 
 // ---- nearest: rvv matches scalar (bit-exact) + both match golden ------------
@@ -431,22 +446,7 @@ TEST(SpeResize2dRvvTest, LinearI8ScalarGolden) {
     }
 }
 
-// The four-frame contract in one place: every registered combo, tiled
-// decomposition (full view AND staged view) == global call, bit-exact.
-template <typename T> void CheckTiledEqual(const char * tag, ResizeFn<T> fn, bool half_pixel) {
-    (void) tag;
-    for (const Shape & s : kShapes) {
-        const auto     in = MakeInput<T>(s);
-        std::vector<T> global, tiled, staged;
-        ASSERT_NO_FATAL_FAILURE(RunGlobal(fn, s, in, global));
-        ASSERT_NO_FATAL_FAILURE(RunTiledFullView(fn, s, in, tiled));
-        ASSERT_NO_FATAL_FAILURE(RunTiledStagedView(fn, s, in, staged, half_pixel));
-        ASSERT_NO_FATAL_FAILURE(ExpectBuffersEqual(global, tiled)) << tag;
-        ASSERT_NO_FATAL_FAILURE(ExpectBuffersEqual(global, staged)) << tag;
-    }
-}
-
-TEST(SpeResize2dRvvTest, TiledViewEqualsGlobalAllModes) {
+TEST(SpeResize2dRvvTest, TiledViewEqualsGlobalAllModes_Full) {
     // scalar: all 18; rvv: all 16 registered shapes.
     CheckTiledEqual<float>("s lin f32 asym", &ext_scalar::spe_resize2d_linear_nc<float, 32, kAsym>, false);
     CheckTiledEqual<float>("s lin f32 half", &ext_scalar::spe_resize2d_linear_nc<float, 32, kHalf>, true);

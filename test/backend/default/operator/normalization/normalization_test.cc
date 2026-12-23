@@ -3,10 +3,24 @@
 #include "backend/default/spine_default_capability.h"
 #include "operator_test_utils.h"
 #include "spe_kernel_data_types.h"
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <map>
+#include <string>
+#include <vector>
+
 #include <gtest/gtest.h>
 
 namespace spacemit::test {
 namespace {
+
+// =============================================================================
+// RMSNorm / SimplifiedLayerNorm / SkipSimplifiedLayerNorm / InstanceNorm / GroupNorm
+// =============================================================================
+
 struct NormalizationCase {
     std::string op;
     DType       dtype;
@@ -15,7 +29,7 @@ struct NormalizationCase {
     bool        channels_last{ true };
 };
 
-std::vector<NormalizationCase> Cases() {
+std::vector<NormalizationCase> NormalizationCases() {
     std::vector<NormalizationCase> result;
     for (const auto * op : { "RMSNormalization", "SimplifiedLayerNormalization", "SkipSimplifiedLayerNormalization",
                              "InstanceNormalization", "GroupNormalization" }) {
@@ -218,7 +232,7 @@ TEST_P(OperatorNormalization, PreservesNormalizationRegionsAndAffineSemantics) {
     ExpectTensorNear(actual.at("y"), storage, shape, expected, test.quantized ? 1. : half ? .005 : 2e-5, 1e-5);
 }
 
-INSTANTIATE_TEST_SUITE_P(SourceGraphs, OperatorNormalization, ::testing::ValuesIn(Cases()));
+INSTANTIATE_TEST_SUITE_P(Fast, OperatorNormalization, ::testing::ValuesIn(NormalizationCases()));
 
 TEST(OperatorNormalizationQuantization, HonorsDeclaredDivisionPrecisionAtRoundingBoundary) {
     // RMS(1) is one. FP16 division rounds to 2.5 (RNE -> 2),
@@ -339,6 +353,10 @@ TEST(OperatorNormalizationOutputs, SimplifiedMixedScaleTypeAndSuffixStatistics) 
     ExpectTensorNear(actual.at("y"), core::dtype::kFloat32, shape, expected, 2e-6);
     ExpectTensorNear(actual.at("inverse"), core::dtype::kFloat32, stats, inverse, 2e-6);
 }
+
+// =============================================================================
+// BatchNormalization
+// =============================================================================
 
 TEST(OperatorBatchNorm, PreservesInferenceSemanticsAcrossDtypesAndLayouts) {
     struct Case {
@@ -524,6 +542,533 @@ TEST(OperatorBatchNorm, CapabilityAdmitsValidAndRejectsInvalidSchemas) {
                              15, false, [](auto & n) { n.AddAttribute("epsilon", -1e-5f); })));
     EXPECT_FALSE(supported(make_graph(core::dtype::kFloat32, core::dtype::kFloat32, { 1, 4, 4, 8 }, 6,
                                       "com.ms.internal.nhwc", 15, false, nullptr)));
+}
+
+// =============================================================================
+// LayerNormalization
+// =============================================================================
+
+struct LayerNormCase {
+    Precision precision;
+    int64_t   axis;
+    bool      bias;
+    Dims      shape{ 2, 5, 37 };
+};
+
+class OperatorLayerNorm : public ::testing::TestWithParam<LayerNormCase> {};
+
+TEST_P(OperatorLayerNorm, NormalizesTheSuffixWithOptionalAffineBias) {
+    const auto          test       = GetParam();
+    const bool          quantized  = test.precision == Precision::StaticInt8;
+    const auto          dtype      = StorageType(test.precision);
+    const auto          real_dtype = quantized ? core::dtype::kFloat32 : dtype;
+    const auto &        shape      = test.shape;
+    const int64_t       axis       = test.axis < 0 ? test.axis + shape.size() : test.axis;
+    const Dims          affine(shape.begin() + axis, shape.end());
+    const auto          channels = core::ShapeSize(affine);
+    std::vector<double> values(core::ShapeSize(shape)), gamma(channels), beta(channels);
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = quantized ? static_cast<int>((i * 17) % 101) - 50 : (static_cast<int>((i * 17) % 101) - 50) / 16.;
+    }
+    for (int64_t i = 0; i < channels; ++i) {
+        gamma[i] = .75 + (i % 5) / 16.;
+        beta[i]  = (static_cast<int>(i % 7) - 3) / 32.;
+    }
+    GraphBuilder builder("layernorm");
+    TensorMap    initializers;
+    builder.AddInput("x", shape, dtype);
+    builder.AddOutput("y", shape, dtype);
+    AddInitializer(builder, initializers, "gamma", real_dtype, affine, gamma);
+    if (test.bias) {
+        AddInitializer(builder, initializers, "beta", real_dtype, affine, beta);
+    }
+    std::string in = "x", out = "y";
+    if (quantized) {
+        AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, {}, { .0625 });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { 3 });
+        AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, {}, { .03125 });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { -7 });
+        builder.AddTensor("real_x", shape, real_dtype);
+        builder.AddTensor("real_y", shape, real_dtype);
+        builder.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "real_x" });
+        in  = "real_x";
+        out = "real_y";
+    }
+    auto & op = builder.AddNode("layernorm", "LayerNormalization", { in, "gamma", test.bias ? "beta" : "" }, { out });
+    op.AddAttribute("axis", static_cast<int>(test.axis));
+    op.AddAttribute("epsilon", 1e-5f);
+    op.AddAttribute("stash_type", 0);
+    if (quantized) {
+        builder.AddNode("q", "QuantizeLinear", { out, "ys", "yz" }, { "y" });
+    }
+    const auto input   = MakeTensor(dtype, shape, values);
+    auto       decoded = Values(input);
+    const auto g       = Values(initializers.at("gamma"));
+    const auto b       = test.bias ? Values(initializers.at("beta")) : std::vector<double>(channels, 0);
+    if (quantized) {
+        for (auto & value : decoded) {
+            value = (value - 3) * .0625;
+        }
+    }
+    std::vector<double> expected(decoded.size());
+    for (size_t row = 0; row < decoded.size() / channels; ++row) {
+        double mean = 0, variance = 0;
+        for (int64_t c = 0; c < channels; ++c) {
+            mean += decoded[row * channels + c];
+        }
+        mean /= channels;
+        for (int64_t c = 0; c < channels; ++c) {
+            const double centered = decoded[row * channels + c] - mean;
+            variance += centered * centered;
+        }
+        variance /= channels;
+        for (int64_t c = 0; c < channels; ++c) {
+            const double value = (decoded[row * channels + c] - mean) / std::sqrt(variance + 1e-5) * g[c] + b[c];
+            expected[row * channels + c] = quantized ? std::clamp(std::nearbyint(value * 32) - 7, -128., 127.) : value;
+        }
+    }
+    const auto actual = RunGraph(builder.Build(),
+                                 {
+                                     { "x", input }
+    },
+                                 initializers, 3, quantized ? "layernorm_int8" : "layernorm");
+    ExpectTensorNear(actual.at("y"), dtype, shape, expected,
+                     quantized                        ? 1 :
+                     test.precision == Precision::F16 ? .002 :
+                                                        2e-6,
+                     quantized ? 0 : 1e-5);
+}
+
+INSTANTIATE_TEST_SUITE_P(Fast,
+                         OperatorLayerNorm,
+                         ::testing::Values(
+                             LayerNormCase{
+                                 Precision::F32,
+                                 -1,
+                                 true,
+                                 { 2, 5, 37 }
+},
+                             LayerNormCase{ Precision::F16, 1, true, { 2, 5, 37 } },
+                             LayerNormCase{ Precision::F32, 1, false, { 2, 5, 37 } },
+                             LayerNormCase{ Precision::StaticInt8, -1, true, { 2, 5, 37 } },
+                             LayerNormCase{ Precision::StaticInt8, 1, true, { 2, 5, 37 } },
+                             LayerNormCase{ Precision::F32, 0, true, { 2, 5, 37 } },
+                             LayerNormCase{ Precision::F16, 0, false, { 67 } }));
+
+INSTANTIATE_TEST_SUITE_P(Full,
+                         OperatorLayerNorm,
+                         ::testing::Values(
+                             LayerNormCase{
+                                 Precision::F32,
+                                 -1,
+                                 true,
+                                 { 2, 32, 67 }
+},
+                             LayerNormCase{ Precision::F16, 1, true, { 2, 32, 67 } }));
+
+TEST(OperatorLayerNormFusion, ExecutesSharedFrontendFusedNormalization) {
+    const Dims shape{ 2, 5, 37 };
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        for (const int axis : { 1, 2 }) {
+            const auto    channels = shape[axis];
+            const int64_t inner    = axis == 1 ? shape[2] : 1;
+            Dims          reduced  = shape;
+            reduced[axis]          = 1;
+            const Dims   affine    = axis == 1 ? Dims{ 1, shape[1], 1 } : Dims{ shape[2] };
+            GraphBuilder builder("layernorm_fusion");
+            TensorMap    initializers;
+            builder.AddInput("x", shape, dtype);
+            builder.AddOutput("y", shape, dtype);
+            for (const auto & name : { "centered", "square", "normalized", "scaled" }) {
+                builder.AddTensor(name, shape, dtype);
+            }
+            for (const auto & name : { "mean", "variance", "stabilized", "root" }) {
+                builder.AddTensor(name, reduced, dtype);
+            }
+            AddInitializer(builder, initializers, "exponent", dtype, {}, { 2 });
+            AddInitializer(builder, initializers, "epsilon", dtype, {}, { 1e-5 });
+            AddInitializer(builder, initializers, "gamma", dtype, affine, std::vector<double>(channels, 1));
+            AddInitializer(builder, initializers, "beta", dtype, affine, std::vector<double>(channels, .125));
+            const auto reduce = [&](const std::string & name, const std::string & input, const std::string & output) {
+                auto & node = builder.AddNode(name, "ReduceMean", { input }, { output });
+                node.AddAttribute("axes", std::vector<int64_t>{ axis });
+                node.AddAttribute("keepdims", 1);
+            };
+            reduce("mean", "x", "mean");
+            builder.AddNode("center", "Sub", { "x", "mean" }, { "centered" });
+            builder.AddNode("square", "Pow", { "centered", "exponent" }, { "square" });
+            reduce("variance", "square", "variance");
+            builder.AddNode("stabilize", "Add", { "variance", "epsilon" }, { "stabilized" });
+            builder.AddNode("root", "Sqrt", { "stabilized" }, { "root" });
+            builder.AddNode("normalize", "Div", { "centered", "root" }, { "normalized" });
+            builder.AddNode("scale", "Mul", { "normalized", "gamma" }, { "scaled" });
+            builder.AddNode("shift", "Add", { "scaled", "beta" }, { "y" });
+            std::vector<double> values(core::ShapeSize(shape)), expected(values.size());
+            const double        variance = (channels * channels - 1.) / 12. / 64.;
+            for (size_t i = 0; i < values.size(); ++i) {
+                values[i]   = (static_cast<int>((i / inner) % channels) - (channels - 1) / 2.) / 8.;
+                expected[i] = values[i] / std::sqrt(variance + 1e-5) + .125;
+            }
+            const auto actual = RunGraph(builder.Build(),
+                                         {
+                                             { "x", MakeTensor(dtype, shape, values) }
+            },
+                                         initializers, 3, "layernorm");
+            ExpectTensorNear(actual.at("y"), dtype, shape, expected, dtype == core::dtype::kFloat16 ? .002 : 2e-6);
+        }
+    }
+}
+
+TEST(OperatorLayerNormGeometry, ReusesDispatchAcrossOuterShapeChanges) {
+    GraphBuilder builder("layernorm_geometry");
+    TensorMap    initializers;
+    builder.AddInput("x", { -1, -1, 16, 37 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, -1, 16, 37 }, core::dtype::kFloat32);
+    AddInitializer(builder, initializers, "gamma", core::dtype::kFloat32, { 16, 37 }, std::vector<double>(16 * 37, 1));
+    auto & op = builder.AddNode("layernorm", "LayerNormalization", { "x", "gamma" }, { "y" });
+    op.AddAttribute("axis", 2);
+    op.AddAttribute("epsilon", 1e-5f);
+    std::vector<TensorMap>           inputs;
+    std::vector<std::vector<double>> expected;
+    const double                     variance = (16. * 16. - 1.) / 12. / 64.;
+    for (const auto batch : { 2, 4 }) {
+        const Dims          shape{ batch, batch == 2 ? 3 : 1, 16, 37 };
+        std::vector<double> values(core::ShapeSize(shape));
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = (static_cast<int>(i % 16) - 7.5) / 8.;
+        }
+        inputs.push_back({
+            { "x", MakeTensor(core::dtype::kFloat32, shape, values) }
+        });
+        for (auto & value : values) {
+            value /= std::sqrt(variance + 1e-5);
+        }
+        expected.push_back(std::move(values));
+    }
+    const auto actual = RunGraphSequence(builder.Build(), inputs, initializers, 3, "layernorm");
+    for (size_t i = 0; i < actual.size(); ++i) {
+        ExpectTensorNear(actual[i].at("y"), core::dtype::kFloat32, inputs[i].at("x").shape, expected[i], 2e-6);
+    }
+}
+
+TEST(OperatorLayerNormGeometry, AdmitsAndExecutesSymbolicSuffixMatchingStaticAffine) {
+    GraphBuilder builder("layernorm_symbolic_suffix");
+    TensorMap    initializers;
+    builder.AddInput("x", { -1, -1, -1 }, core::dtype::kFloat16);
+    builder.AddOutput("y", { -1, -1, -1 }, core::dtype::kFloat16);
+    constexpr int64_t   channels = 16;
+    std::vector<double> gamma(channels), beta(channels);
+    for (int64_t i = 0; i < channels; ++i) {
+        gamma[i] = 0.75 + (i % 5) / 16.0;
+        beta[i]  = (static_cast<int>(i % 7) - 3) / 32.0;
+    }
+    AddInitializer(builder, initializers, "gamma", core::dtype::kFloat16, { channels }, gamma);
+    AddInitializer(builder, initializers, "beta", core::dtype::kFloat16, { channels }, beta);
+    auto & op = builder.AddNode("layernorm", "LayerNormalization", { "x", "gamma", "beta" }, { "y" });
+    op.AddAttribute("axis", -1);
+    op.AddAttribute("epsilon", 1e-5f);
+    auto graph = builder.Build();
+    ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+
+    const auto                       g = Values(initializers.at("gamma"));
+    const auto                       b = Values(initializers.at("beta"));
+    std::vector<TensorMap>           inputs;
+    std::vector<std::vector<double>> expected;
+    for (const Dims shape : {
+             Dims{ 2, 3, channels },
+             Dims{ 1, 5, channels },
+             Dims{ 2, 3, channels }
+    }) {
+        std::vector<double> raw(core::ShapeSize(shape));
+        for (size_t i = 0; i < raw.size(); ++i) {
+            raw[i] = (static_cast<int>((i * 11) % 37) - 18) / 8.0;
+        }
+        const auto          in      = MakeTensor(core::dtype::kFloat16, shape, raw);
+        const auto          decoded = Values(in);
+        std::vector<double> ref(decoded.size());
+        for (size_t row = 0; row < decoded.size() / channels; ++row) {
+            double mean = 0.0, var = 0.0;
+            for (int64_t c = 0; c < channels; ++c) {
+                mean += decoded[row * channels + c];
+            }
+            mean /= channels;
+            for (int64_t c = 0; c < channels; ++c) {
+                const double diff = decoded[row * channels + c] - mean;
+                var += diff * diff;
+            }
+            var /= channels;
+            for (int64_t c = 0; c < channels; ++c) {
+                ref[row * channels + c] = (decoded[row * channels + c] - mean) / std::sqrt(var + 1e-5) * g[c] + b[c];
+            }
+        }
+        inputs.push_back({
+            { "x", in }
+        });
+        expected.push_back(std::move(ref));
+    }
+    const auto actual = RunGraphSequence(std::move(graph), inputs, initializers, 2, "layernorm");
+    for (size_t i = 0; i < actual.size(); ++i) {
+        ExpectTensorNear(actual[i].at("y"), core::dtype::kFloat16, inputs[i].at("x").shape, expected[i], 0.002, 1e-5);
+    }
+}
+
+// =============================================================================
+// Softmax & LogSoftmax
+// =============================================================================
+
+struct SoftmaxCase {
+    Dims      shape;
+    int       axis;
+    Precision precision;
+};
+
+class OperatorSoftmax : public ::testing::TestWithParam<SoftmaxCase> {};
+
+TEST_P(OperatorSoftmax, NormalizesOnlyTheRequestedAxisThroughExecutor) {
+    const auto   test       = GetParam();
+    const bool   quantized  = test.precision == Precision::StaticInt8;
+    const auto   dtype      = StorageType(test.precision);
+    const auto   real_dtype = quantized ? core::dtype::kFloat32 : dtype;
+    GraphBuilder builder("softmax");
+    TensorMap    initializers;
+    builder.AddInput("x", test.shape, dtype);
+    builder.AddOutput("y", test.shape, dtype);
+    std::vector<double> values(core::ShapeSize(test.shape));
+    for (size_t i = 0; i < values.size(); ++i) {
+        // Large positive logits require stable max subtraction; quantized
+        // storage exercises explicit DQ/Softmax/Q boundaries instead.
+        values[i] =
+            quantized ? static_cast<int>((i * 17) % 127) - 63 : 100 + (static_cast<int>((i * 17) % 61) - 30) * .25;
+    }
+    const auto  input   = MakeTensor(dtype, test.shape, values);
+    auto        decoded = Values(input);
+    std::string in = "x", out = "y";
+    if (quantized) {
+        AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, {}, { .125 });
+        AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { -3 });
+        AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, {}, { 1. / 128 });
+        AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { -128 });
+        builder.AddTensor("real_x", test.shape, real_dtype);
+        builder.AddTensor("real_y", test.shape, real_dtype);
+        builder.AddNode("dq", "DequantizeLinear", { "x", "xs", "xz" }, { "real_x" });
+        in  = "real_x";
+        out = "real_y";
+        for (auto & value : decoded) {
+            value = (value + 3) * .125;
+        }
+    }
+    auto & op = builder.AddNode("softmax", "Softmax", { in }, { out });
+    op.AddAttribute("axis", test.axis);
+    op.SetSinceVersion(13);
+    if (quantized) {
+        builder.AddNode("q", "QuantizeLinear", { out, "ys", "yz" }, { "y" });
+    }
+    const auto          axis     = test.axis < 0 ? test.axis + test.shape.size() : test.axis;
+    const int64_t       outer    = core::ShapeSize(test.shape.begin(), test.shape.begin() + axis);
+    const int64_t       channels = test.shape[axis];
+    const int64_t       inner    = core::ShapeSize(test.shape.begin() + axis + 1, test.shape.end());
+    std::vector<double> expected(decoded.size());
+    for (int64_t o = 0; o < outer; ++o) {
+        for (int64_t i = 0; i < inner; ++i) {
+            double maximum = -std::numeric_limits<double>::infinity(), sum = 0;
+            for (int64_t c = 0; c < channels; ++c) {
+                maximum = std::max(maximum, decoded[(o * channels + c) * inner + i]);
+            }
+            for (int64_t c = 0; c < channels; ++c) {
+                sum += std::exp(decoded[(o * channels + c) * inner + i] - maximum);
+            }
+            for (int64_t c = 0; c < channels; ++c) {
+                const auto   index = (o * channels + c) * inner + i;
+                const double value = std::exp(decoded[index] - maximum) / sum;
+                expected[index]    = quantized ? std::clamp(std::nearbyint(value * 128) - 128, -128., 127.) : value;
+            }
+        }
+    }
+    const auto actual = RunGraph(builder.Build(),
+                                 {
+                                     { "x", input }
+    },
+                                 initializers, 3, "softmax");
+    ExpectTensorNear(actual.at("y"), dtype, test.shape, expected,
+                     quantized                        ? 1 :
+                     test.precision == Precision::F16 ? 4e-4 :
+                                                        2e-6,
+                     quantized ? 0 : 3e-3);
+}
+
+std::vector<SoftmaxCase> SoftmaxFastCases() {
+    std::vector<SoftmaxCase> cases;
+    for (const auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        cases.push_back({
+            { 2, 5, 37 },
+            -1, precision
+        });
+        cases.push_back({
+            { 2, 7, 19 },
+            1, precision
+        });
+        cases.push_back({
+            { 2, 5, 19 },
+            0, precision
+        });
+        cases.push_back({
+            { 1, 131 },
+            -1, precision
+        });
+    }
+    return cases;
+}
+
+std::vector<SoftmaxCase> SoftmaxFullCases() {
+    std::vector<SoftmaxCase> cases;
+    for (const auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        cases.push_back({
+            { 1, 1001 },
+            -1, precision
+        });
+        // Long CN rows cross worker partitions and resource-sized scratch tiles.
+        cases.push_back({
+            { 2, 65, 1027 },
+            1, precision
+        });
+    }
+    return cases;
+}
+
+INSTANTIATE_TEST_SUITE_P(Fast, OperatorSoftmax, ::testing::ValuesIn(SoftmaxFastCases()));
+INSTANTIATE_TEST_SUITE_P(Full, OperatorSoftmax, ::testing::ValuesIn(SoftmaxFullCases()));
+
+TEST(OperatorSoftmaxRegression, LegacyVersionUsesDefaultAxisAndFlattensTheDynamicSuffix) {
+    GraphBuilder builder("legacy_softmax");
+    builder.AddInput("x", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddNode("softmax", "Softmax", { "x" }, { "y" }).SetSinceVersion(11);
+    const Dims first{ 2, 2, 3 }, second{ 1, 3, 4 };
+    const auto input = [](const Dims & shape) {
+        return TensorMap{
+            { "x", MakeTensor(core::dtype::kFloat32, shape, std::vector<double>(12, 0)) }
+        };
+    };
+    const auto actual =
+        RunGraphSequence(builder.Build(), { input(first), input(second), input(first) }, {}, 3, "softmax");
+    ASSERT_EQ(actual.size(), 3u);
+    ExpectTensorNear(actual[0].at("y"), core::dtype::kFloat32, first, std::vector<double>(12, 1. / 6), 1e-6);
+    ExpectTensorNear(actual[1].at("y"), core::dtype::kFloat32, second, std::vector<double>(12, 1. / 12), 1e-6);
+    ExpectTensorNear(actual[2].at("y"), core::dtype::kFloat32, first, std::vector<double>(12, 1. / 6), 1e-6);
+}
+
+TEST(OperatorLogSoftmax, PreservesSingleAxisAndLegacyFlattenedSuffixSemantics) {
+    const Dims shape{ 2, 5, 37 };
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        for (const int version : { 11, 13 }) {
+            for (const int requested : { 1, -1, -99 }) {
+                GraphBuilder builder("log_softmax");
+                builder.AddInput("x", shape, dtype);
+                builder.AddOutput("y", shape, dtype);
+                auto & node = builder.AddNode("log_softmax", "LogSoftmax", { "x" }, { "y" });
+                node.SetSinceVersion(version);
+                if (requested != -99) {
+                    node.AddAttribute("axis", requested);
+                }
+                int axis = requested == -99 ? (version < 13 ? 1 : 2) : requested;
+                if (axis < 0) {
+                    axis += 3;
+                }
+                std::vector<double> values(core::ShapeSize(shape));
+                for (size_t i = 0; i < values.size(); ++i) {
+                    values[i] = 80 + (int(i * 17 % 71) - 35) * .25;
+                }
+                auto input          = MakeTensor(dtype, shape, values);
+                values              = Values(input);
+                const auto outer    = core::ShapeSize(shape.begin(), shape.begin() + axis);
+                const auto inner    = version < 13 ? 1 : core::ShapeSize(shape.begin() + axis + 1, shape.end());
+                const auto channels = version < 13 ? core::ShapeSize(shape.begin() + axis, shape.end()) : shape[axis];
+                std::vector<double> expected(values.size());
+                for (int64_t o = 0; o < outer; ++o) {
+                    for (int64_t i = 0; i < inner; ++i) {
+                        double maximum = -INFINITY, sum = 0;
+                        for (int64_t c = 0; c < channels; ++c) {
+                            maximum = std::max(maximum, values[(o * channels + c) * inner + i]);
+                        }
+                        for (int64_t c = 0; c < channels; ++c) {
+                            sum += std::exp(values[(o * channels + c) * inner + i] - maximum);
+                        }
+                        for (int64_t c = 0; c < channels; ++c) {
+                            const auto index = (o * channels + c) * inner + i;
+                            expected[index]  = values[index] - maximum - std::log(sum);
+                        }
+                    }
+                }
+                const auto actual = RunGraph(builder.Build(),
+                                             {
+                                                 { "x", input }
+                },
+                                             {}, 3, "log_softmax");
+                ExpectTensorNear(actual.at("y"), dtype, shape, expected, dtype == core::dtype::kFloat16 ? .015 : 1e-5);
+            }
+        }
+    }
+}
+
+TEST(OperatorLogSoftmax, LegacyReshapesTrackAllLiveDimensionsOnOneExecutor) {
+    GraphBuilder builder("dynamic_legacy_log_softmax");
+    builder.AddInput("x", { -1, -1, -1 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, -1, -1 }, core::dtype::kFloat32);
+    auto & node = builder.AddNode("log_softmax", "LogSoftmax", { "x" }, { "y" });
+    node.SetSinceVersion(11);
+    node.AddAttribute("axis", -2);
+    std::vector<TensorMap>           batches;
+    std::vector<std::vector<double>> references;
+    for (const Dims shape : {
+             Dims{ 2, 3, 7 },
+             Dims{ 3, 2, 5 },
+             Dims{ 2, 3, 7 }
+    }) {
+        std::vector<double> values(core::ShapeSize(shape)), expected(values.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = (int(i * 17 % 31) - 15) * .25;
+        }
+        const int64_t channels = shape[1] * shape[2];
+        for (int64_t row = 0; row < shape[0]; ++row) {
+            const auto first   = values.begin() + row * channels;
+            const auto maximum = *std::max_element(first, first + channels);
+            double     sum     = 0;
+            for (int64_t c = 0; c < channels; ++c) {
+                sum += std::exp(first[c] - maximum);
+            }
+            for (int64_t c = 0; c < channels; ++c) {
+                expected[row * channels + c] = first[c] - maximum - std::log(sum);
+            }
+        }
+        batches.push_back({
+            { "x", MakeTensor(core::dtype::kFloat32, shape, values) }
+        });
+        references.push_back(std::move(expected));
+    }
+    const auto actual = RunGraphSequence(builder.Build(), batches, {}, 3, "shape64");
+    ASSERT_EQ(actual.size(), batches.size());
+    for (size_t frame = 0; frame < actual.size(); ++frame) {
+        ExpectTensorNear(actual[frame].at("y"), core::dtype::kFloat32, batches[frame].at("x").shape, references[frame],
+                         1e-5);
+    }
+}
+
+TEST(OperatorLogSoftmax, LegacyReshapesPreserveEmptyPrefixAndSuffixShapes) {
+    for (const Dims shape : {
+             Dims{ 0, 3, 7 },
+             Dims{ 2, 0, 7 }
+    }) {
+        GraphBuilder builder("empty_legacy_log_softmax");
+        builder.AddInput("x", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kFloat32);
+        builder.AddNode("log_softmax", "LogSoftmax", { "x" }, { "y" }).SetSinceVersion(11);
+        const auto actual = RunGraph(builder.Build(),
+                                     {
+                                         { "x", MakeTensor(core::dtype::kFloat32, shape, {}) }
+        },
+                                     {});
+        ExpectTensorNear(actual.at("y"), core::dtype::kFloat32, shape, {}, 0);
+    }
 }
 }  // namespace
 }  // namespace spacemit::test

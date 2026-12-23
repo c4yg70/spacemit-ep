@@ -20,7 +20,7 @@ std::vector<std::pair<const char *, sk::spe_permute_function_def>> ActiveKernels
     std::vector<std::pair<const char *, sk::spe_permute_function_def>> kernels{
         { "scalar", &sk::scalar::spe_permute<8> },
     };
-#ifdef SPINE_PERMUTE_TEST_HAS_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     kernels.emplace_back("rvv", &sk::rvv::spe_permute<8>);
 #endif
     return kernels;
@@ -81,7 +81,7 @@ TEST(SpePermute8Test, PublicFactoryAndArtifactSelectorResolveEightBytePermute) {
 
     const auto rvv_ns = cinn::backends::SelectSpePermuteNs(rvv.value, 8);
     EXPECT_EQ(rvv_ns.scope, cinn::backends::SpeKernelScope::kSpeKernel);
-#ifdef SPINE_PERMUTE_TEST_HAS_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     EXPECT_EQ(rvv_ns.arch, cinn::backends::SpeKernelArch::kRvv);
 #else
     EXPECT_EQ(rvv_ns.arch, cinn::backends::SpeKernelArch::kScalar);

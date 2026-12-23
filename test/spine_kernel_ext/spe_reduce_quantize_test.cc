@@ -23,7 +23,7 @@ template <typename Check> void ForEachKernelPair(Check check) {
           ext::scalar::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceMean>);
     check(false, ext::scalar::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceSum>,
           ext::scalar::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceMean>);
-#ifdef REDUCE_QUANT_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     check(true, ext::rvv::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceSum>,
           ext::rvv::spe_reduce_quantize_nc<int8_t, int8_t, spe_reduce_op::ReduceMean>);
     check(false, ext::rvv::spe_reduce_quantize_cn<int8_t, int8_t, spe_reduce_op::ReduceSum>,
@@ -60,7 +60,7 @@ TEST(SpeReduceQuantized, SingleColumnRealMeanIgnoresOutputEncoding) {
     };
     check(ext::scalar::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>, float{});
     check(ext::scalar::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>, _spe_fp16_{});
-#ifdef REDUCE_QUANT_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     check(ext::rvv::spe_reduce_quantize_nc<int8_t, float, spe_reduce_op::ReduceMean>, float{});
     check(ext::rvv::spe_reduce_quantize_nc<int8_t, _spe_fp16_, spe_reduce_op::ReduceMean>, _spe_fp16_{});
 #endif
@@ -211,7 +211,7 @@ TEST(SpeReduceQuantized, OverflowingScaleKeepsZeroAndSaturatesBothSigns) {
     });
 }
 
-TEST(SpeReduceQuantized, FallsBackBeforeCenteredInt32Overflow) {
+TEST(SpeReduceQuantized, FallsBackBeforeCenteredInt32Overflow_Full) {
     constexpr int64_t   limit = std::numeric_limits<int32_t>::max() / 255;
     std::vector<int8_t> input(limit + 1, 127);
     ForEachKernelPair([&](bool nc, Kernel sum, Kernel mean) {

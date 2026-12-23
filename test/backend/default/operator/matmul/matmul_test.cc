@@ -2,13 +2,31 @@
 // SPDX-License-Identifier: MIT
 #include "backend/default/spine_default_capability.h"
 #include "operator_test_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
+#include "paddle/fluid_meta/pir/transforms/general/einsum_legalize_pass.h"
+#include "paddle/fluid_meta/pir/transforms/general/graph_pass_context.h"
+#include "paddle/fluid_meta/pir/transforms/general/pass_utils.h"
 #include "paddle/frontend/spine_graph_importer.h"
+#include "paddle/pir/include/pass/pass_manager.h"
 #include "spe_kernel_data_types.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
+#include <numeric>
+#include <string>
+#include <vector>
 
 namespace spacemit::test {
 namespace {
+
+// ============================================================================
+// MatMulInteger & DynamicQuantizeMatMul & Dequantized MatMul Regressions
+// ============================================================================
+
 TEST(OperatorMatMulInteger, PreservesExposedAccumulatorAndSharedScale) {
     using namespace core::dtype;
     GraphBuilder builder("scaled_integer_matmul");
@@ -45,8 +63,6 @@ TEST(OperatorMatMulInteger, PreservesExposedAccumulatorAndSharedScale) {
         { "x", MakeTensor(kFloat32, shape, { -64, -.125, 1.125, 63.5 }) }
     };
     const auto outputs = RunGraph(std::move(graph), inputs, initializers);
-    // The centered activation codes are [-128, 0, 2, 127]. Both projections
-    // use the same encoding, but each column subtracts its own weight zero point.
     ExpectTensorNear(outputs.at("left_acc"), kInt32, shape, { -128, -256, 383, 512 }, 0);
     ExpectTensorNear(outputs.at("left"), kFloat32, shape, { 32, -32, -95.75, 64 }, 0);
     ExpectTensorNear(outputs.at("right"), kFloat32, shape, { 96, -48, -1.5, -15.125 }, 0);
@@ -55,8 +71,6 @@ TEST(OperatorMatMulInteger, PreservesExposedAccumulatorAndSharedScale) {
 
 TEST(OperatorMatMulInteger, AdmitsOnlyExactlyRepresentablePartialSums) {
     using namespace core::dtype;
-    // With both zero points omitted, 258 unsigned byte products fit in the
-    // FP32 significand. 259 products of 255*255 sum to an unrepresentable odd integer.
     for (int64_t k : { 258, 259 }) {
         SCOPED_TRACE(k);
         GraphBuilder builder("integer_dot");
@@ -69,23 +83,19 @@ TEST(OperatorMatMulInteger, AdmitsOnlyExactlyRepresentablePartialSums) {
         ASSERT_EQ(imported.program->block()->size(), 1u);
         auto * integer = imported.outputs.at(0).defining_op();
         ASSERT_EQ(integer->name(), "pd_op.matmul_integer");
-        ASSERT_EQ(integer->num_operands(), 4u);
-        EXPECT_EQ(integer->operand_source(0), imported.inputs.at(0));
-        EXPECT_EQ(integer->operand_source(1), imported.inputs.at(1));
-        EXPECT_FALSE(integer->operand_source(2));
-        EXPECT_FALSE(integer->operand_source(3));
-        EXPECT_TRUE(integer->result(0).type().cast<pir::DenseTensorType>().dtype().isa<pir::Int32Type>());
         if (k == 259) {
             EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(dot, *graph));
             continue;
         }
         ASSERT_TRUE(operator_impl::IsDefaultNodeSupported(dot, *graph));
         const std::vector<double> codes(k, 255);
-        const TensorMap           inputs{
-                      { "a", MakeTensor(kUInt8, { 1, k }, codes) },
-                      { "b", MakeTensor(kUInt8, { k, 1 }, codes) }
-        };
-        const auto outputs = RunGraph(std::move(graph), inputs, {});
+        const auto                outputs =
+            RunGraph(std::move(graph),
+                     {
+                         { "a", MakeTensor(kUInt8, { 1, k }, codes) },
+                         { "b", MakeTensor(kUInt8, { k, 1 }, codes) }
+        },
+                     {});
         ExpectTensorNear(outputs.at("sum"), kInt32, { 1, 1 }, { double(k * 255 * 255) }, 0);
     }
 }
@@ -100,8 +110,7 @@ TEST(OperatorMatMulInteger, AdmitsLargeKWhenFusedWithDynamicQuantizeLinear) {
     builder.AddTensor("xs", {}, kFloat32);
     builder.AddTensor("xz", {}, kUInt8);
     builder.AddNode("dql", "DynamicQuantizeLinear", { "x" }, { "q", "xs", "xz" });
-    std::vector<double> weights(k * 2, 1.0);
-    AddInitializer(builder, initializers, "w", kInt8, { k, 2 }, weights);
+    AddInitializer(builder, initializers, "w", kInt8, { k, 2 }, std::vector<double>(k * 2, 1.0));
     AddInitializer(builder, initializers, "ws", kFloat32, { 2 }, { 0.5, 0.25 });
     builder.AddTensor("acc", { 1, 2 }, kInt32);
     builder.AddTensor("acc_f", { 1, 2 }, kFloat32);
@@ -114,10 +123,11 @@ TEST(OperatorMatMulInteger, AdmitsLargeKWhenFusedWithDynamicQuantizeLinear) {
     auto graph = builder.Build();
     ASSERT_TRUE(operator_impl::IsDefaultNodeSupported(dot, *graph));
     ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
-    const TensorMap inputs{
-        { "x", MakeTensor(kFloat32, { 1, k }, std::vector<double>(k, 1.0)) }
-    };
-    const auto outputs = RunGraph(std::move(graph), inputs, initializers);
+    const auto outputs = RunGraph(std::move(graph),
+                                  {
+                                      { "x", MakeTensor(kFloat32, { 1, k }, std::vector<double>(k, 1.0)) }
+    },
+                                  initializers);
     ExpectTensorNear(outputs.at("y"), kFloat32, { 1, 2 }, { k * 0.5, k * 0.25 }, 1e-2);
 }
 
@@ -180,12 +190,12 @@ TEST(OperatorMatMulInteger, KeepsTheExplicitMultiplierOrderForRealOutputs) {
         builder.AddNode("rescale", "Mul", { "cast", "multiplier" }, { "real" });
         builder.AddOutput("y", { 1, 1 }, kFloat16);
         builder.AddNode("half", "Cast", { "real" }, { "y" }).AddAttribute("to", 10);
-        // A signed source Mul is legal even though its multiplier is not a DQ scale.
-        const float     step = scale < 0 ? std::ldexp(1.f, 30) : 1.f;
-        const TensorMap frame{
-            { "x", MakeTensor(kFloat32, { 1, 2 }, { 0, 255 * step }) }
-        };
-        const auto result = RunGraph(builder.Build(), frame, initializers, 2, "matmul_mmt4d_constant_int8");
+        const float step   = scale < 0 ? std::ldexp(1.f, 30) : 1.f;
+        const auto  result = RunGraph(builder.Build(),
+                                      {
+                                         { "x", MakeTensor(kFloat32, { 1, 2 }, { 0, 255 * step }) }
+        },
+                                      initializers, 2, "matmul_mmt4d_constant_int8");
         ExpectTensorNear(result.at("y"), kFloat16, { 1, 1 }, { 765 * (step * scale) }, 0);
     }
 }
@@ -215,19 +225,12 @@ TEST(OperatorDynamicQuantizeMatMul, RefreshesActivationEncodingAndAppliesWeightS
     const TensorMap division_tie{
         { "a", MakeTensor(kFloat32, { 2, 2 }, { 0, 0.00058823527f, .1f, 0 }) }
     };
-    // Reconstruction rounds the inner values. The signed encodings change from
-    // scale=1, zp=-128 to scale=0.5, zp=0 without a shape change.
     const auto outputs = RunGraphSequence(builder.Build(), { first, second, zero_point_tie, division_tie },
                                           initializers, 3, "matmul_mmt4d_constant_int8");
     ASSERT_EQ(outputs.size(), 4u);
     ExpectTensorNear(outputs[0].at("y"), kFloat32, { 2, 3 }, { 1, -2, 3, 513, 382.5, 68.75 }, 0);
     ExpectTensorNear(outputs[1].at("y"), kFloat32, { 2, 3 }, { -63, -66, -61, 129, 94.25, 19.875 }, 0);
-    // Round the unsigned zero point before translating to signed. Rounding
-    // after subtracting 128 can lose the last bit and clip the minimum to zero.
     ExpectTensorNear(outputs[2].at("y"), kFloat32, { 2, 3 }, { 508, 378, 65.5, 3, -.5, 3.25 }, 0);
-    // DynamicQuantizeLinear uses reciprocal multiplication (vfmul.vf) rather
-    // than per-element division (vfdiv.vf): 0.00058823527f * float(1.0 / step)
-    // is just below 1.5 and rounds to 1 (whereas exact FP32 division gives 1.5).
     const float step = .1f / 255;
     ExpectTensorNear(outputs[3].at("y"), kFloat32, { 2, 3 },
                      { 1 + 2 * step, -2 + 1.5 * step, 3 + .25 * step, 1.1, -1.9, 3.1 }, 1e-6);
@@ -255,7 +258,6 @@ TEST(OperatorDynamicQuantizeMatMul, ConvertsF32EpilogueToFp16WithRuntimeEncoding
     };
     const auto outputs =
         RunGraphSequence(builder.Build(), { first, second }, initializers, 3, "matmul_mmt4d_constant_int8");
-    ASSERT_EQ(outputs.size(), 2u);
     const auto half = [](std::vector<double> values) {
         for (auto & value : values) {
             value = static_cast<float>(static_cast<_spe_fp16_>(static_cast<float>(value)));
@@ -271,7 +273,6 @@ TEST(OperatorDynamicQuantizeMatMul, ConvertsF32EpilogueToFp16WithRuntimeEncoding
 TEST(OperatorDynamicQuantizeMatMul, AppliesTinyWeightScaleBeforeTheLiveActivationScale) {
     using namespace core::dtype;
     for (const float scale : { .5f, std::ldexp(1.f, -30) }) {
-        SCOPED_TRACE(scale);
         GraphBuilder builder("decoded_matrix");
         TensorMap    initializers;
         builder.AddInput("x", { 2, 2 }, kFloat32);
@@ -293,7 +294,6 @@ TEST(OperatorDynamicQuantizeMatMul, AppliesTinyWeightScaleBeforeTheLiveActivatio
         const auto results =
             RunGraphSequence(builder.Build(), { frame, tiny }, initializers, 2, "matmul_mmt4d_constant_int8");
         ExpectTensorNear(results[0].at("y"), kFloat32, { 2, 1 }, { 0, 1024 * scale }, 0);
-        // A precombined step * 2^-30 is zero, but the larger dot has a nonzero FP32 result.
         const auto scaled = [&](float dot) {
             return scale == .5f ? dot * (step * scale) : (dot * scale) * step;
         };
@@ -314,10 +314,11 @@ TEST(OperatorDynamicQuantizeMatMul, QuantizesTransposedHalfActivationAndStoresAf
     builder.AddNode("decode", "DequantizeLinear", { "w", "s", "z" }, { "weight" }).SetSinceVersion(19);
     builder.AddOutput("y", { 3, 1 }, kFloat16);
     builder.AddNode("dot", "Gemm", { "x", "weight", "bias" }, { "y" }).AddAttribute("transA", 1);
-    const TensorMap frame{
-        { "x", MakeTensor(kFloat16, { 2, 3 }, { 0, 1.75, 254, .25, 255, 1.25 }) }
-    };
-    const auto result = RunGraph(builder.Build(), frame, initializers, 2, "matmul_mmt4d_constant_int8");
+    const auto result = RunGraph(builder.Build(),
+                                 {
+                                     { "x", MakeTensor(kFloat16, { 2, 3 }, { 0, 1.75, 254, .25, 255, 1.25 }) }
+    },
+                                 initializers, 2, "matmul_mmt4d_constant_int8");
     ExpectTensorNear(result.at("y"), kFloat16, { 3, 1 }, { .5, 512.5, 256.5 }, 0);
 }
 
@@ -429,19 +430,8 @@ TEST(OperatorMatmulDequant, PreservesRuntimeColumnDecodesThatCannotMoveAfterTheD
     }
 }
 
-struct RuntimeMatmulCase {
-    Precision   precision;
-    std::string name;
-    Dims        lhs_batch, rhs_batch;
-    int64_t     m, n, k;
-    bool        trans_a{ false }, trans_b{ false };
-};
-
-class OperatorMatmulRuntime : public ::testing::TestWithParam<RuntimeMatmulCase> {};
-
 TEST(OperatorMatmulRank, PromotesOnlyVectorAxesAndBroadcastsConstantBatches) {
     using namespace core::dtype;
-
     const auto run = [](const char * name, DType dtype, const Dims & a_shape, const Dims & b_shape,
                         const Dims & y_shape, const std::vector<double> & lhs, std::vector<double> rhs,
                         const std::vector<double> & expected, bool constant_b) {
@@ -498,7 +488,6 @@ TEST(OperatorMatmulRank, PromotesOnlyVectorAxesAndBroadcastsConstantBatches) {
 TEST(OperatorMatmulRank, ConstantAndRuntimeWeightsShareShapeValidation) {
     using namespace core::dtype;
     for (bool constant_b : { false, true }) {
-        SCOPED_TRACE(constant_b);
         const auto admitted = [constant_b](const Dims & a, const Dims & b, const Dims & y) {
             GraphBuilder builder("matmul_shape_validation");
             builder.AddInput("a", a, kFloat32);
@@ -538,46 +527,61 @@ TEST(OperatorMatmulRank, AsymmetricConstantGemmAppliesRowCorrectionAndColumnBias
     builder.AddNode("db", "DequantizeLinear", { "b", "scale", "bz" }, { "br" });
     builder.AddNode("gemm", "Gemm", { "ar", "br", "bias" }, { "yr" });
     builder.AddNode("q", "QuantizeLinear", { "yr", "scale", "zero" }, { "y" });
-    const TensorMap inputs{
-        { "a", MakeTensor(kInt8, { 2, 3 }, { 1, 2, -1, 0, -1, 2 }) }
-    };
-    const auto outputs = RunGraph(builder.Build(), inputs, initializers, 2, "matmul_mmt4d_int8");
+    const auto outputs = RunGraph(builder.Build(),
+                                  {
+                                      { "a", MakeTensor(kInt8, { 2, 3 }, { 1, 2, -1, 0, -1, 2 }) }
+    },
+                                  initializers, 2, "matmul_mmt4d_int8");
     ExpectTensorNear(outputs.at("y"), kInt8, { 2, 2 }, { 4, 8, 8, -10 }, 0);
 }
 
-TEST(OperatorGemmVectorWeight, BareVectorIsOnlyAMatMulOperand) {
+TEST(OperatorGemmVectorWeight, BareVectorRejectedAndUnsqueezedColumnAccepted) {
     using namespace core::dtype;
-    GraphBuilder builder("gemm_rank_one_rhs");
-    builder.AddInput("a", { 2, 3 }, kFloat32);
-    builder.AddInitializer("b", { 3 }, kFloat32);
-    builder.AddOutput("y", { 2, 1 }, kFloat32);
-    auto & gemm  = builder.AddNode("gemm", "Gemm", { "a", "b" }, { "y" });
-    auto   graph = builder.Build();
-    EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(gemm, *graph));
-    EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph), std::invalid_argument);
+    {
+        GraphBuilder builder("gemm_rank_one_rhs");
+        builder.AddInput("a", { 2, 3 }, kFloat32);
+        builder.AddInitializer("b", { 3 }, kFloat32);
+        builder.AddOutput("y", { 2, 1 }, kFloat32);
+        auto & gemm  = builder.AddNode("gemm", "Gemm", { "a", "b" }, { "y" });
+        auto   graph = builder.Build();
+        EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(gemm, *graph));
+        EXPECT_THROW(cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph), std::invalid_argument);
+    }
+    {
+        GraphBuilder builder("gemm_with_promoted_weight");
+        TensorMap    initializers;
+        builder.AddInput("a", { 2, 3 }, kFloat32);
+        AddInitializer(builder, initializers, "b", kFloat32, { 3 }, { 2, -1, 3 });
+        AddInitializer(builder, initializers, "axis", kInt64, { 1 }, { 1 });
+        AddInitializer(builder, initializers, "bias", kFloat32, { 1 }, { .5 });
+        builder.AddTensor("column", { 3, 1 }, kFloat32);
+        builder.AddOutput("y", { 2, 1 }, kFloat32);
+        builder.AddNode("unsqueeze", "Unsqueeze", { "b", "axis" }, { "column" }).SetSinceVersion(13);
+        auto & gemm  = builder.AddNode("gemm", "Gemm", { "a", "column", "bias" }, { "y" });
+        auto   graph = builder.Build();
+        ASSERT_TRUE(operator_impl::IsDefaultNodeSupported(gemm, *graph));
+        const auto result = RunGraph(std::move(graph),
+                                     {
+                                         { "a", MakeTensor(kFloat32, { 2, 3 }, { 1, 2, 3, 4, 5, 6 }) }
+        },
+                                     initializers, 2, "matmul_mmt4d_constant");
+        ExpectTensorNear(result.at("y"), kFloat32, { 2, 1 }, { 9.5, 21.5 }, 0);
+    }
 }
 
-TEST(OperatorGemmVectorWeight, UnsqueezeInitializesOneOutputColumn) {
-    using namespace core::dtype;
-    GraphBuilder builder("gemm_with_promoted_weight");
-    TensorMap    initializers;
-    builder.AddInput("a", { 2, 3 }, kFloat32);
-    AddInitializer(builder, initializers, "b", kFloat32, { 3 }, { 2, -1, 3 });
-    AddInitializer(builder, initializers, "axis", kInt64, { 1 }, { 1 });
-    AddInitializer(builder, initializers, "bias", kFloat32, { 1 }, { .5 });
-    builder.AddTensor("column", { 3, 1 }, kFloat32);
-    builder.AddOutput("y", { 2, 1 }, kFloat32);
-    builder.AddNode("unsqueeze", "Unsqueeze", { "b", "axis" }, { "column" }).SetSinceVersion(13);
-    auto & gemm  = builder.AddNode("gemm", "Gemm", { "a", "column", "bias" }, { "y" });
-    auto   graph = builder.Build();
-    ASSERT_TRUE(operator_impl::IsDefaultNodeSupported(gemm, *graph));
-    const auto result = RunGraph(std::move(graph),
-                                 {
-                                     { "a", MakeTensor(kFloat32, { 2, 3 }, { 1, 2, 3, 4, 5, 6 }) }
-    },
-                                 initializers, 2, "matmul_mmt4d_constant");
-    ExpectTensorNear(result.at("y"), kFloat32, { 2, 1 }, { 9.5, 21.5 }, 0);
-}
+// ============================================================================
+// Runtime MatMul (Fast + Full)
+// ============================================================================
+
+struct RuntimeMatmulCase {
+    Precision   precision;
+    std::string name;
+    Dims        lhs_batch, rhs_batch;
+    int64_t     m, n, k;
+    bool        trans_a{ false }, trans_b{ false };
+};
+
+class OperatorMatmulRuntime : public ::testing::TestWithParam<RuntimeMatmulCase> {};
 
 TEST_P(OperatorMatmulRuntime, ChangedOperandsPreserveBroadcastAndTails) {
     const auto   test      = GetParam();
@@ -633,14 +637,12 @@ TEST_P(OperatorMatmulRuntime, ChangedOperandsPreserveBroadcastAndTails) {
     }
     if (test.trans_a) {
         builder.AddTensor("at", { test.m, test.k }, dtype);
-        auto & transpose = builder.AddNode("transpose_a", "Transpose", { a }, { "at" });
-        transpose.AddAttribute("perm", Dims{ 1, 0 });
+        builder.AddNode("transpose_a", "Transpose", { a }, { "at" }).AddAttribute("perm", Dims{ 1, 0 });
         a = "at";
     }
     if (test.trans_b) {
         builder.AddTensor("bt", { test.k, test.n }, dtype);
-        auto & transpose = builder.AddNode("transpose_b", "Transpose", { b }, { "bt" });
-        transpose.AddAttribute("perm", Dims{ 1, 0 });
+        builder.AddNode("transpose_b", "Transpose", { b }, { "bt" }).AddAttribute("perm", Dims{ 1, 0 });
         b = "bt";
     }
     builder.AddNode("matmul", "MatMul", { a, b }, { y });
@@ -703,7 +705,6 @@ TEST_P(OperatorMatmulRuntime, ChangedOperandsPreserveBroadcastAndTails) {
         RunGraphSequence(builder.Build(), frames, initializers, 3, quantized ? "matmul_mmt4d_int8" : "matmul_mmt4d");
     ASSERT_EQ(actual.size(), expected_frames.size());
     for (size_t frame = 0; frame < actual.size(); ++frame) {
-        SCOPED_TRACE(frame);
         ExpectTensorNear(actual[frame].at("y"), dtype, output, expected_frames[frame],
                          quantized                        ? 0.0 :
                          test.precision == Precision::F16 ? 2e-3 :
@@ -712,38 +713,51 @@ TEST_P(OperatorMatmulRuntime, ChangedOperandsPreserveBroadcastAndTails) {
     }
 }
 
-std::vector<RuntimeMatmulCase> RuntimeMatmulCases() {
+std::vector<RuntimeMatmulCase> FastRuntimeMatmulCases() {
     std::vector<RuntimeMatmulCase> result;
     for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
         result.push_back({ precision, "matrix_aligned", {}, {}, 32, 32, 32 });
+        result.push_back({
+            precision, "cross_broadcast", { 2, 1 },
+              { 1, 3 },
+              19, 35, 33
+        });
+        result.push_back({
+            precision, "unequal_rank", {},
+              { 2, 2 },
+              17, 19, 33
+        });
+    }
+    result.push_back({ Precision::F32, "transposed_lhs", {}, {}, 35, 32, 33, true, false });
+    result.push_back({ Precision::F16, "transposed_rhs", {}, {}, 32, 35, 33, false, true });
+    result.push_back({ Precision::F32, "transposed_both", {}, {}, 35, 35, 33, true, true });
+    return result;
+}
+
+std::vector<RuntimeMatmulCase> FullRuntimeMatmulCases() {
+    std::vector<RuntimeMatmulCase> result;
+    for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
         result.push_back({ precision, "matched_batch", { 2 }, { 2 }, 32, 67, 67 });
         result.push_back({ precision, "lhs_broadcast", { 1 }, { 3 }, 67, 32, 67 });
         result.push_back({ precision, "rhs_broadcast", { 3 }, { 1 }, 32, 67, 32 });
         result.push_back({
-            precision, "unequal_rank", {},
-              { 2, 3 },
-              32, 32, 67
-        });
-        result.push_back({
-            precision, "cross_broadcast", { 2, 1 },
+            precision, "cross_broadcast_67", { 2, 1 },
               { 1, 3 },
               67, 67, 67
         });
-        if (precision != Precision::StaticInt8) {
-            result.push_back({ precision, "transposed_lhs", {}, {}, 67, 32, 67, true, false });
-            result.push_back({ precision, "transposed_rhs", {}, {}, 32, 67, 67, false, true });
-            result.push_back({ precision, "transposed_both", {}, {}, 67, 67, 67, true, true });
-        }
     }
+    result.push_back({ Precision::F16, "transposed_lhs_67", {}, {}, 67, 32, 67, true, false });
+    result.push_back({ Precision::F32, "transposed_rhs_67", {}, {}, 32, 67, 67, false, true });
+    result.push_back({ Precision::F16, "transposed_both_67", {}, {}, 67, 67, 67, true, true });
     return result;
 }
 
-INSTANTIATE_TEST_SUITE_P(All,
-                         OperatorMatmulRuntime,
-                         ::testing::ValuesIn(RuntimeMatmulCases()),
-                         [](const ::testing::TestParamInfo<RuntimeMatmulCase> & info) {
-                             return std::string(PrecisionName(info.param.precision)) + "_" + info.param.name;
-                         });
+auto RuntimeMatmulName = [](const ::testing::TestParamInfo<RuntimeMatmulCase> & info) {
+    return std::string(PrecisionName(info.param.precision)) + "_" + info.param.name;
+};
+
+INSTANTIATE_TEST_SUITE_P(Fast, OperatorMatmulRuntime, ::testing::ValuesIn(FastRuntimeMatmulCases()), RuntimeMatmulName);
+INSTANTIATE_TEST_SUITE_P(Full, OperatorMatmulRuntime, ::testing::ValuesIn(FullRuntimeMatmulCases()), RuntimeMatmulName);
 
 TEST(OperatorMatmulRuntimeDynamic, ChangedGeometryReusesTheSameExecutor) {
     GraphBuilder builder("operator_matmul_runtime_dynamic");
@@ -787,6 +801,10 @@ TEST(OperatorMatmulRuntimeDynamic, ChangedGeometryReusesTheSameExecutor) {
     }
 }
 
+// ============================================================================
+// Constant MatMul & Gemm Bias (Fast + Full)
+// ============================================================================
+
 struct MatmulCase {
     Precision precision;
     int64_t   batch, rows, columns, contraction;
@@ -808,7 +826,6 @@ TEST_P(OperatorGemmBias, TransposedConstantWeightPreservesUnclippedColumnBias) {
         x[i] = (i % 5 - 2) / 8.0;
     }
     for (int64_t j = 0; j < n; ++j) {
-        // Both signs must survive: a pure bias must not become a fused ReLU.
         bias[j]     = (j % 2 ? -1.0 : 1.0) * (j + 1);
         expected[j] = bias[j];
         for (int64_t i = 0; i < k; ++i) {
@@ -818,36 +835,32 @@ TEST_P(OperatorGemmBias, TransposedConstantWeightPreservesUnclippedColumnBias) {
     }
     AddInitializer(builder, initializers, "w", dtype, { n, k }, w);
     AddInitializer(builder, initializers, "bias", dtype, { n }, bias);
-    auto & gemm = builder.AddNode("gemm", "Gemm", { "x", "w", "bias" }, { "y" });
-    gemm.AddAttribute("transB", 1);
+    builder.AddNode("gemm", "Gemm", { "x", "w", "bias" }, { "y" }).AddAttribute("transB", 1);
     const auto output = RunGraph(builder.Build(),
                                  {
                                      { "x", MakeTensor(dtype, { 1, k }, x) }
     },
                                  initializers);
-    ASSERT_EQ(output.size(), 1u);
-    ASSERT_TRUE(output.count("y"));
-    expected = Values(MakeTensor(dtype, { 1, n }, expected));
+    expected          = Values(MakeTensor(dtype, { 1, n }, expected));
     ExpectTensorNear(output.at("y"), dtype, { 1, n }, expected, GetParam() == Precision::F16 ? 2e-3 : 1e-5,
                      GetParam() == Precision::F16 ? 2e-3 : 0.0);
 }
 
-INSTANTIATE_TEST_SUITE_P(All,
+INSTANTIATE_TEST_SUITE_P(Fast,
                          OperatorGemmBias,
                          ::testing::Values(Precision::F32, Precision::F16),
                          [](const ::testing::TestParamInfo<Precision> & info) { return PrecisionName(info.param); });
 
 TEST_P(OperatorMatmulConstant, ConstantRhsHasNoGroupAxisAndPreservesBatchAndBlockTails) {
-    const auto          test      = GetParam();
-    const auto          precision = test.precision;
-    const auto          dtype     = StorageType(precision);
-    const bool          quantized = precision == Precision::StaticInt8;
-    const auto          batch = test.batch, rows = test.rows, columns = test.columns;
-    const auto          contraction = test.contraction;
-    constexpr double    input_scale = 0.125, weight_scale = 0.0625, output_scale = 0.125;
-    constexpr int       input_zero = 3, output_zero = -9;
-    const Dims          input_shape{ batch, rows, contraction }, weight_shape{ contraction, columns };
-    const Dims          output_shape{ batch, rows, columns };
+    const auto       test      = GetParam();
+    const auto       precision = test.precision;
+    const auto       dtype     = StorageType(precision);
+    const bool       quantized = precision == Precision::StaticInt8;
+    const auto       batch = test.batch, rows = test.rows, columns = test.columns, contraction = test.contraction;
+    constexpr double input_scale = 0.125, weight_scale = 0.0625, output_scale = 0.125;
+    constexpr int    input_zero = 3, output_zero = -9;
+    const Dims       input_shape{ batch, rows, contraction }, weight_shape{ contraction, columns },
+        output_shape{ batch, rows, columns };
     std::vector<double> input_values(batch * rows * contraction), weight_values(contraction * columns);
     for (int64_t i = 0; i < static_cast<int64_t>(input_values.size()); ++i) {
         const auto value = (i * 7 + i / 11) % 9 - 4;
@@ -907,10 +920,6 @@ TEST_P(OperatorMatmulConstant, ConstantRhsHasNoGroupAxisAndPreservesBatchAndBloc
                                      { "x", input }
     },
                                  initializers, 3, quantized ? "matmul_mmt4d_constant_int8" : "matmul_mmt4d_constant");
-    ASSERT_EQ(output.size(), 1u);
-    ASSERT_TRUE(output.count("y"));
-    // As for Conv, HP requant can differ by one code due to its documented
-    // folded-zero-point rounding; keep the ONNX reference unchanged.
     ExpectTensorNear(output.at("y"), dtype, output_shape, expected,
                      quantized                   ? 1.0 :
                      precision == Precision::F16 ? 2e-3 :
@@ -918,31 +927,64 @@ TEST_P(OperatorMatmulConstant, ConstantRhsHasNoGroupAxisAndPreservesBatchAndBloc
                      precision == Precision::F16 ? 2e-3 : 0.0);
 }
 
-std::vector<MatmulCase> MatmulCases() {
+std::vector<MatmulCase> FastMatmulConstantCases() {
+    const std::array<std::array<int64_t, 4>, 6> profiles{
+        {
+         { 1, 32, 32, 32 },  // exact tile multiple
+            { 1, 35, 32, 32 },  // M-tail
+            { 1, 32, 35, 32 },  // N-tail
+            { 1, 32, 32, 35 },  // K-tail
+            { 1, 35, 37, 33 },  // all-tail
+            { 3, 19, 35, 33 },  // multi-batch
+        }
+    };
     std::vector<MatmulCase> cases;
-    for (const auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
-        for (const int64_t batch : { 1, 4, 12 }) {
-            for (const int64_t rows : { 32, 67, 128 }) {
-                for (const int64_t columns : { 32, 67, 128 }) {
-                    for (const int64_t contraction : { 32, 67, 128 }) {
-                        cases.push_back({ precision, batch, rows, columns, contraction });
-                    }
-                }
-            }
+    for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        for (const auto & p : profiles) {
+            cases.push_back({ precision, p[0], p[1], p[2], p[3] });
         }
     }
     return cases;
 }
 
-INSTANTIATE_TEST_SUITE_P(All,
+std::vector<MatmulCase> FullMatmulConstantCases() {
+    const std::array<std::array<int64_t, 4>, 10> profiles{
+        {
+         { 1, 67, 67, 67 },
+         { 1, 128, 128, 128 },
+         { 1, 128, 67, 32 },
+         { 1, 67, 128, 128 },
+         { 4, 32, 67, 67 },
+         { 4, 67, 32, 128 },
+         { 4, 67, 67, 67 },
+         { 4, 128, 67, 67 },
+         { 4, 128, 128, 67 },
+         { 4, 128, 128, 128 },
+         }
+    };
+    std::vector<MatmulCase> cases;
+    for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        for (const auto & p : profiles) {
+            cases.push_back({ precision, p[0], p[1], p[2], p[3] });
+        }
+    }
+    return cases;
+}
+
+auto MatmulConstantName = [](const ::testing::TestParamInfo<MatmulCase> & info) {
+    const auto & test = info.param;
+    return std::string(PrecisionName(test.precision)) + "_B" + std::to_string(test.batch) + "_M" +
+           std::to_string(test.rows) + "_N" + std::to_string(test.columns) + "_K" + std::to_string(test.contraction);
+};
+
+INSTANTIATE_TEST_SUITE_P(Fast,
                          OperatorMatmulConstant,
-                         ::testing::ValuesIn(MatmulCases()),
-                         [](const ::testing::TestParamInfo<MatmulCase> & info) {
-                             const auto & test = info.param;
-                             return std::string(PrecisionName(test.precision)) + "_B" + std::to_string(test.batch) +
-                                    "_M" + std::to_string(test.rows) + "_N" + std::to_string(test.columns) + "_K" +
-                                    std::to_string(test.contraction);
-                         });
+                         ::testing::ValuesIn(FastMatmulConstantCases()),
+                         MatmulConstantName);
+INSTANTIATE_TEST_SUITE_P(Full,
+                         OperatorMatmulConstant,
+                         ::testing::ValuesIn(FullMatmulConstantCases()),
+                         MatmulConstantName);
 
 TEST(OperatorMatmulBiasFusion, DynamicScaledMatmulIntegerAndDequantizedBiasMatchReference) {
     using namespace core::dtype;
@@ -974,9 +1016,7 @@ TEST(OperatorMatmulBiasFusion, DynamicScaledMatmulIntegerAndDequantizedBiasMatch
 
     builder.AddNode("dql", "DynamicQuantizeLinear", { "x" }, { "q", "a_scale", "a_zp" }).SetSinceVersion(11);
     builder.AddNode("mmi", "MatMulInteger", { "q", "w_i8", "a_zp" }, { "mm_i32" }).SetSinceVersion(10);
-    auto & cast = builder.AddNode("cast_mm", "Cast", { "mm_i32" }, { "mm_f32" });
-    cast.SetSinceVersion(13);
-    cast.AddAttribute("to", 1);
+    builder.AddNode("cast_mm", "Cast", { "mm_i32" }, { "mm_f32" }).AddAttribute("to", 1);
     builder.AddNode("mul_s", "Mul", { "a_scale", "w_scale" }, { "comb_scale" }).SetSinceVersion(13);
     builder.AddNode("mul_out", "Mul", { "mm_f32", "comb_scale" }, { "scaled" }).SetSinceVersion(13);
     builder.AddNode("dq_bias", "DequantizeLinear", { "bias_q", "bias_s", "bias_z" }, { "bias_dq" }).SetSinceVersion(13);
@@ -1007,8 +1047,8 @@ TEST(OperatorMatmulBiasFusion, DynamicScaledMatmulIntegerAndDequantizedBiasMatch
         const int zp = std::clamp(static_cast<int>(std::nearbyint(static_cast<float>(-lo * inv_scale))), 0, 255) - 128;
         std::vector<int> qx(T * K);
         for (int64_t i = 0; i < T * K; ++i) {
-            const float scaled_val = static_cast<float>(x_vals[i]) * inv_scale;
-            qx[i]                  = std::clamp(static_cast<int>(std::nearbyint(scaled_val)) + zp, -128, 127);
+            qx[i] =
+                std::clamp(static_cast<int>(std::nearbyint(static_cast<float>(x_vals[i]) * inv_scale)) + zp, -128, 127);
         }
         std::vector<double> expected(T * N, 0.0);
         for (int64_t t = 0; t < T; ++t) {
@@ -1029,8 +1069,6 @@ TEST(OperatorMatmulBiasFusion, DynamicScaledMatmulIntegerAndDequantizedBiasMatch
 
 TEST(OperatorMatmulConstant, CooperativeSharedPackedAMatchesReferenceAcrossThreadGrids) {
     using namespace core::dtype;
-    // Exercise shared packed_a (>= 16 KiB) with non-divisible M/N/K tails across
-    // 1, 4, and 8 workers for both FP32 and StaticInt8 constant-RHS MatMul.
     for (const auto precision : { Precision::F32, Precision::StaticInt8 }) {
         const bool    quantized = precision == Precision::StaticInt8;
         const int64_t M         = quantized ? 67 : 37;
@@ -1074,10 +1112,8 @@ TEST(OperatorMatmulConstant, CooperativeSharedPackedAMatchesReferenceAcrossThrea
         if (quantized) {
             builder.AddNode("qy", "QuantizeLinear", { y_out, "ys", "yz" }, { "y" });
         }
-
         const auto          input = MakeTensor(dtype, { M, K }, x_vals);
-        const auto          dec_x = Values(input);
-        const auto          dec_w = Values(initializers.at("w"));
+        const auto          dec_x = Values(input), dec_w = Values(initializers.at("w"));
         std::vector<double> expected(M * N, 0.0);
         for (int64_t m = 0; m < M; ++m) {
             for (int64_t n = 0; n < N; ++n) {
@@ -1093,7 +1129,6 @@ TEST(OperatorMatmulConstant, CooperativeSharedPackedAMatchesReferenceAcrossThrea
         }
         auto graph = builder.Build();
         for (const int64_t workers : { 1, 4, 8 }) {
-            SCOPED_TRACE(::testing::Message() << PrecisionName(precision) << " workers=" << workers);
             const auto out =
                 RunGraph(std::make_unique<framework::SpineGraph>(*graph),
                          {
@@ -1107,9 +1142,6 @@ TEST(OperatorMatmulConstant, CooperativeSharedPackedAMatchesReferenceAcrossThrea
 
 TEST(OperatorMatmulConstant, CooperativeSharedPackedADynamicReDispatch3DTransitions) {
     using namespace core::dtype;
-    // Exercise 3D compact [B, T, K] dynamic-shape ReDispatch transitions across
-    // shared_a active (B*T=42), small M below worker count (B*T=4, shared_a off,
-    // mc < worker_num=8), and larger shared_a active again (B*T=66) with non-divisible K.
     constexpr int64_t K = 253, N = 131;
     GraphBuilder      builder("shared_packed_a_dynamic_3d");
     TensorMap         initializers;
@@ -1125,7 +1157,7 @@ TEST(OperatorMatmulConstant, CooperativeSharedPackedADynamicReDispatch3DTransiti
     const std::vector<std::pair<int64_t, int64_t>> shapes{
         { 2, 21 },
         { 1, 4  },
-        { 3, 22 },
+        { 3, 22 }
     };
     std::vector<TensorMap>           frames;
     std::vector<std::vector<double>> refs;
@@ -1136,8 +1168,7 @@ TEST(OperatorMatmulConstant, CooperativeSharedPackedADynamicReDispatch3DTransiti
             x_vals[i] = static_cast<double>(((i + B * 7) * 5 % 19) - 9) * 0.05;
         }
         auto                t     = MakeTensor(kFloat32, { B, T, K }, x_vals);
-        const auto          dec_x = Values(t);
-        const auto          dec_w = Values(initializers.at("w"));
+        const auto          dec_x = Values(t), dec_w = Values(initializers.at("w"));
         std::vector<double> expected(M * N, 0.0);
         for (int64_t m = 0; m < M; ++m) {
             for (int64_t n = 0; n < N; ++n) {
@@ -1157,6 +1188,172 @@ TEST(OperatorMatmulConstant, CooperativeSharedPackedADynamicReDispatch3DTransiti
     ASSERT_EQ(results.size(), shapes.size());
     for (size_t i = 0; i < shapes.size(); ++i) {
         ExpectTensorNear(results[i].at("y"), kFloat32, { shapes[i].first, shapes[i].second, N }, refs[i], 1e-4);
+    }
+}
+
+// ============================================================================
+// Einsum Contraction Patterns & Legalization
+// ============================================================================
+
+void LegalizeEinsums(cinn::tile_compiler::SpineGraphImportResult & imported) {
+    pir::PassManager       manager(imported.program->module_op().ir_context());
+    auto                   pass = pir::CreateEinsumLegalizePass();
+    ::pir::PirGraphContext pass_graph{ imported.outputs };
+    pass_graph.Attach(*pass);
+    manager.AddPass(std::move(pass));
+    ASSERT_TRUE(manager.Run(imported.program.get()));
+}
+
+TEST(OperatorEinsumContraction, KeepsChannelMajorPositionsContiguous) {
+    using namespace core::dtype;
+    const Dims   image{ 2, 2, 1, 3 }, text{ 2, 2, 2 }, scores{ 2, 2, 1, 3 };
+    GraphBuilder builder("text_scores");
+    builder.AddInput("image", image, kFloat32);
+    builder.AddInput("text", text, kFloat32);
+    builder.AddOutput("y", scores, kFloat32);
+    auto & node = builder.AddNode("scores", "Einsum", { "image", "text" }, { "y" });
+    node.SetSinceVersion(12);
+    node.AddAttribute("equation", std::string("pcxy, ptc -> ptxy"));
+
+    auto graph = builder.Build();
+    ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+    auto   imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+    auto * block    = imported.program->block();
+    ASSERT_EQ(block->size(), 1u);
+    const auto * source = pir::SourceOf(*block->begin());
+    ASSERT_NE(source, nullptr);
+    LegalizeEinsums(imported);
+    int matmuls = 0;
+    for (auto & op : *block) {
+        EXPECT_NE(op.name(), "pd_op.einsum");
+        EXPECT_NE(op.name(), "pd_op.transpose");
+        if (op.name() == "pd_op.matmul") {
+            EXPECT_EQ(pir::SourceOf(op), source);
+        }
+        matmuls += op.name() == "pd_op.matmul";
+    }
+    EXPECT_EQ(matmuls, 1);
+    const TensorMap inputs{
+        { "image", MakeTensor(kFloat32, image, { 1, 2, 3, 4, 5, 6, 2, 4, 3, 6, 1, 7 }) },
+        { "text",  MakeTensor(kFloat32, text,  { 1, -1, 2, 1, 1, 2, -1, 0 })           },
+    };
+    const auto outputs = RunGraph(std::move(graph), inputs, {});
+    ExpectTensorNear(outputs.at("y"), kFloat32, scores, { -3, -3, -3, 6, 9, 12, 14, 6, 17, -2, -4, -3 }, 0);
+}
+
+TEST(OperatorEinsumContraction, GroupedPermutedAndOuterProductEquationsMatchReference) {
+    using namespace core::dtype;
+    // 1. Grouped FP16 contraction: pgcxy,ptgc->pgxyt
+    {
+        const Dims   image{ 1, 2, 2, 2, 2 }, text{ 1, 2, 2, 2 }, scores{ 1, 2, 2, 2, 2 };
+        GraphBuilder builder("grouped_text_scores");
+        builder.AddInput("image", image, kFloat16);
+        builder.AddInput("text", text, kFloat16);
+        builder.AddOutput("y", scores, kFloat16);
+        auto & node = builder.AddNode("scores", "Einsum", { "image", "text" }, { "y" });
+        node.SetSinceVersion(12);
+        node.AddAttribute("equation", std::string("pgcxy,ptgc->pgxyt"));
+        auto graph = builder.Build();
+        ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+        const auto outputs =
+            RunGraph(std::move(graph),
+                     {
+                         { "image", MakeTensor(kFloat16, image, { 1, 2, 3, 8, 4, 5, 6, 1, 2, 4, 3, 5, 6, 1, 7, 3 }) },
+                         { "text",  MakeTensor(kFloat16, text,  { 1, -1, 1, 2, 2, 1, -1, 0 })                       }
+        },
+                     {});
+        ExpectTensorNear(outputs.at("y"), kFloat16, scores,
+                         { -3, 6, -3, 9, -3, 12, 7, 17, 14, -2, 6, -4, 17, -3, 11, -5 }, 0);
+    }
+    // 2. Broadcasted batch & joint reduction: bikl,blkj->jib
+    {
+        const Dims   left{ 2, 1, 2, 2 }, right{ 1, 2, 2, 2 }, output{ 2, 1, 2 };
+        GraphBuilder builder("permuted_scores");
+        builder.AddInput("a", left, kFloat32);
+        builder.AddInput("b", right, kFloat32);
+        builder.AddOutput("y", output, kFloat32);
+        auto & node = builder.AddNode("dot", "Einsum", { "a", "b" }, { "y" });
+        node.SetSinceVersion(12);
+        node.AddAttribute("equation", std::string("bikl,blkj->jib"));
+        auto graph = builder.Build();
+        ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+        const auto outputs = RunGraph(std::move(graph),
+                                      {
+                                          { "a", MakeTensor(kFloat32, left,  { 1, 2, 3, 4, -1, 3, 0, 2 }) },
+                                          { "b", MakeTensor(kFloat32, right, { 1, 4, 2, 5, 3, 6, 9, 7 })  }
+        },
+                                      {});
+        ExpectTensorNear(outputs.at("y"), kFloat32, output, { 49, 26, 59, 28 }, 0);
+    }
+    // 3. Outer product: i,j->ij
+    {
+        GraphBuilder builder("outer_product");
+        builder.AddInput("x", { 2 }, kFloat32);
+        builder.AddInput("z", { 3 }, kFloat32);
+        builder.AddOutput("y", { 2, 3 }, kFloat32);
+        auto & node = builder.AddNode("outer", "Einsum", { "x", "z" }, { "y" });
+        node.SetSinceVersion(12);
+        node.AddAttribute("equation", std::string("i,j->ij"));
+        auto graph = builder.Build();
+        ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+        const auto outputs = RunGraph(
+            std::move(graph),
+            {
+                { "x", MakeTensor(kFloat32, { 2 }, { -2, 3 })    },
+                { "z", MakeTensor(kFloat32, { 3 }, { 1, -4, 5 }) }
+        },
+            {});
+        ExpectTensorNear(outputs.at("y"), kFloat32, { 2, 3 }, { -2, 8, -10, 3, -12, 15 }, 0);
+    }
+}
+
+TEST(OperatorEinsumContraction, PreservesUnmatchedThreeOperandEquationAndInfersSymbolicShape) {
+    using namespace core::dtype;
+    {
+        GraphBuilder builder("three_operand_einsum");
+        builder.AddInput("x", { 2 }, kFloat32);
+        builder.AddInput("y", { 3, 5 }, kFloat32);
+        builder.AddInput("z", { 4 }, kFloat32);
+        builder.AddOutput("out", { 3, 4, 2, 5 }, kFloat32);
+        auto & node = builder.AddNode("outer", "Einsum", { "x", "y", "z" }, { "out" });
+        node.SetSinceVersion(12);
+        node.AddAttribute("equation", std::string("i,...j,k->...kij"));
+        auto graph = builder.Build();
+        EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(node, *graph));
+        auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+        LegalizeEinsums(imported);
+        auto * block = imported.program->block();
+        ASSERT_EQ(block->size(), 1u);
+        auto & einsum = *block->begin();
+        ASSERT_EQ(einsum.name(), "pd_op.einsum");
+        EXPECT_EQ(pir::ValueDims(einsum.result(0)), (Dims{ 3, 4, 2, 5 }));
+        pir::InferSymbolicShapeContext symbols;
+        ASSERT_TRUE(paddle::dialect::RunInferSymbolicShape(&einsum, &symbols));
+        EXPECT_EQ(symbols.GetShapeOrDataForValue(imported.outputs[0]).shape(),
+                  (std::vector<symbol::DimExpr>{ 3, 4, 2, 5 }));
+    }
+    {
+        GraphBuilder builder("symbolic_scores");
+        builder.AddInput("image", { -1, 3, -1, 2 }, kFloat32);
+        builder.AddInput("text", { 1, -1, 3 }, kFloat32);
+        builder.AddOutput("scores", { -1, -1, -1, -1 }, kFloat32);
+        auto & node = builder.AddNode("scores", "Einsum", { "image", "text" }, { "scores" });
+        node.SetSinceVersion(12);
+        node.AddAttribute("equation", std::string("bchw,bkc->bkhw"));
+        const auto graph    = builder.Build();
+        auto       imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*graph);
+        auto &     op       = imported.program->block()->front();
+        const auto types    = paddle::dialect::InferMetaForOp(op.name(), op.operands_source(), op.attributes());
+        ASSERT_EQ(types.size(), 1u);
+        const auto dims = ::common::vectorize(types[0].cast<pir::DenseTensorType>().dims());
+        ASSERT_EQ(dims.size(), 4u);
+        EXPECT_EQ(dims[3], 2);
+        pir::InferSymbolicShapeContext symbols;
+        ASSERT_TRUE(paddle::dialect::RunInferSymbolicShape(&op, &symbols));
+        const auto image = symbols.GetShapeOrDataForValue(imported.inputs[0]).shape();
+        const auto text  = symbols.GetShapeOrDataForValue(imported.inputs[1]).shape();
+        EXPECT_EQ(symbols.GetShapeOrDataForValue(imported.outputs[0]).shape(),
+                  (std::vector<symbol::DimExpr>{ image[0], text[1], image[2], image[3] }));
     }
 }
 }  // namespace

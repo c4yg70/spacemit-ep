@@ -10,7 +10,7 @@
 
 #include "spe_kernel_artifacts.h"
 #include "spe_kernel_ext.h"
-#if defined(SPINE_KERNEL_EXT_GDW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include "core/core.h"
 #endif
 
@@ -19,7 +19,7 @@ namespace ext  = mlir::speir::spekernel_ext;
 using Epilogue = mlir::speir::spekernel::spe_epilogue_params_t<float>;
 
 template <typename F> void RunKernel(F fn) {
-#if defined(SPINE_KERNEL_EXT_GDW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { fn(); });
@@ -145,7 +145,7 @@ void CheckFloatGdw(int kh, int kw, int sh, int sw, int dh, int dw, int oh, int o
                 }
             };
             verify(ext::scalar::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
-#if defined(SPINE_KERNEL_EXT_GDW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
             const int64_t vlen_bits = spert::backend_info(spert::default_backend()).vlen * 8;
             if (static_cast<int64_t>(NB) <= cinn::backends::GdwChannelCapacity(vlen_bits, sizeof(T) * 8)) {
                 verify(ext::rvv::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
@@ -251,7 +251,7 @@ void CheckInt8Gdw(int kh, int kw, int sh, int sw, int dh, int dw, int oh, int ow
                 EXPECT_EQ(actual, expected);
             };
             verify(ext::scalar::spe_conv2d_gdw_nc<int8_t, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
-#if defined(SPINE_KERNEL_EXT_GDW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
             const int64_t vlen_bits = spert::backend_info(spert::default_backend()).vlen * 8;
             if (static_cast<int64_t>(NB) <= cinn::backends::GdwChannelCapacity(vlen_bits, 8)) {
                 verify(ext::rvv::spe_conv2d_gdw_nc<int8_t, NB, MULT, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
@@ -340,7 +340,7 @@ TEST(GdwKernelTest, Int8GeometriesMultipliersAndWideCorrectionFallback) {
     ext::scalar::spe_conv2d_gdw_nc<int8_t, nb, mult, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
         rows, weights.data(), expected.data() + 1, 1, 0, 0, cin, cin, 1, 1, cin * mult, cin * mult, 1, 1, 1, 1, 1, 1,
         &epi, nullptr);
-#if defined(SPINE_KERNEL_EXT_GDW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     RunKernel([&] {
         ext::rvv::spe_conv2d_gdw_nc<int8_t, nb, mult, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
             rows, weights.data(), actual.data() + 1, 1, 0, 0, cin, cin, 1, 1, cin * mult, cin * mult, 1, 1, 1, 1, 1, 1,

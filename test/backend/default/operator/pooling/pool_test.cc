@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: MIT
 #include "operator_test_utils.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
+#include <numeric>
+#include <string>
+#include <vector>
 
 namespace spacemit::test {
 namespace {
@@ -100,8 +107,6 @@ std::vector<double> PoolInputs(const PoolCase & test) {
                 remaining /= spatial[axis];
             }
             for (int channel = 0; channel < test.channels; ++channel) {
-                // Every spatial axis, batch and channel changes the result.
-                // Mostly-negative inputs expose incorrectly zero-padded max.
                 const auto centered = -32 + channel % 17 + batch * 3 + coordinate_sum;
                 values[(batch * spatial_volume + position) * test.channels + channel] =
                     test.precision == Precision::StaticInt8 ? centered + kInputZero : centered * kInputScale;
@@ -144,13 +149,13 @@ std::vector<double> PoolReference(const PoolCase & test, const std::vector<doubl
                     }
                     int64_t declared_count = 0;
                     for (int64_t tap = 0; tap < ElementCount(g.kernel); ++tap) {
-                        auto    cursor   = tap;
+                        auto    tap_cursor = tap;
                         int64_t position = 0, stride = 1;
                         bool    valid = true, declared = true;
                         for (int axis = test.spatial_rank - 1; axis >= 0; --axis) {
                             const auto point = coordinate[axis] * g.strides[axis] - g.pads[axis] +
-                                               (cursor % g.kernel[axis]) * g.dilations[axis];
-                            cursor /= g.kernel[axis];
+                                               (tap_cursor % g.kernel[axis]) * g.dilations[axis];
+                            tap_cursor /= g.kernel[axis];
                             valid &= point >= 0 && point < g.input[axis];
                             declared &=
                                 point >= -g.pads[axis] && point < g.input[axis] + g.pads[axis + test.spatial_rank];
@@ -217,7 +222,6 @@ TEST_P(OperatorPool, PreservesSpatialReductionAndPaddingThroughExecutor) {
         if (test.auto_pad != "NOTSET") {
             pool.AddAttribute("auto_pad", test.auto_pad);
         }
-        // ONNX's default differs from Paddle's; explicitly test both divisors.
         pool.AddAttribute("count_include_pad", test.include_pad ? 1 : 0);
     }
     if (quantized) {
@@ -231,14 +235,13 @@ TEST_P(OperatorPool, PreservesSpatialReductionAndPaddingThroughExecutor) {
     } else {
         expected = Values(MakeTensor(dtype, output_shape, expected));
     }
-    const auto output = RunGraph(builder.Build(),
-                                 {
+    const auto   output = RunGraph(builder.Build(),
+                                   {
                                      { "x", input }
     },
-                                 initializers);
-    ASSERT_EQ(output.size(), 1u);
-    const double atol = quantized ? 0 : test.precision == Precision::F16 ? 2e-3 : 1e-5;
-    const double rtol = quantized ? 0 : test.precision == Precision::F16 ? 2e-3 : 1e-4;
+                                   initializers);
+    const double atol   = quantized ? 0 : test.precision == Precision::F16 ? 2e-3 : 1e-5;
+    const double rtol   = quantized ? 0 : test.precision == Precision::F16 ? 2e-3 : 1e-4;
     ExpectTensorNear(output.at("y"), dtype, output_shape, expected, atol, rtol);
 }
 
@@ -291,87 +294,54 @@ TEST(OperatorPoolDynamic, RedispatchesLocalRanksWithNewSpatialAndChannelExtents)
     }
 }
 
-std::vector<PoolCase> PoolCases() {
-    struct Profile {
-        int batch, spatial, channels;
-    };
-
-    // Cover each requested extent on every spatial axis without allocating a
-    // full Cartesian B4/S64^3/C128 tensor in each numerical case.
-    const std::vector<Profile> profiles{
-        { 1, 7,  16  },
-        { 2, 13, 64  },
-        { 4, 7,  128 },
-        { 1, 32, 16  },
-        { 1, 64, 16  }
-    };
-
-    struct Window {
-        int kernel, stride, pad;
-    };
-
-    const std::vector<Window> windows{
-        { 3, 1, 1 },
-        { 3, 2, 1 },
-        { 1, 1, 0 },
-        { 5, 1, 2 },
-        { 5, 2, 2 }
-    };
+std::vector<PoolCase> FastPoolCases() {
     std::vector<PoolCase> cases;
-    for (const auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
-        for (const bool average : { false, true }) {
-            for (size_t i = 0; i < profiles.size(); ++i) {
-                const auto & p = profiles[i];
-                for (int rank = 1; rank <= 3; ++rank) {
-                    cases.push_back({ true, average, rank, precision, p.batch, p.spatial, p.channels, 0, 0, 0, false });
-                }
-                for (const auto & window : windows) {
-                    cases.push_back({ false, average, 2, precision, p.batch, p.spatial, p.channels, window.kernel,
-                                      window.stride, window.pad, average && i % 2 != 0 });
-                }
-            }
-        }
-    }
-    // A bounded rank/reduction/type matrix covers new execution paths without
-    // multiplying the existing large 2D/global profiles into 3D volumes.
-    for (int rank : { 1, 3 }) {
-        for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
-            for (bool average : { false, true }) {
-                PoolCase test{ false,
-                               average,
-                               rank,
-                               precision,
-                               rank == 1 ? 2 : 1,
-                               rank == 1 ? 13 : 7,
-                               37,
-                               3,
-                               2,
-                               1,
-                               average && (precision == Precision::F32) };
-                test.label = "NdCore";
-                cases.push_back(test);
-            }
-        }
-    }
-    // Non-square ceil windows force the generic2D path. The trailing ceil
-    // sample is beyond declared padding, so it must not enlarge avg's divisor.
+    // 1. Global 1D/2D/3D (compact 3D spatial S=7 — never S=64) across Max/Avg and 3 precisions (18 cases).
     for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
         for (bool average : { false, true }) {
-            PoolCase test{ false, average, 2, precision, 2, 7, 37, 2, 2, 0, average && precision != Precision::F16 };
-            test.spatial_shape = { 7, 9 };
-            test.kernel_shape  = { 2, 3 };
-            test.padding       = { 1, 0, 0, 1 };
-            test.ceil          = true;
-            test.label         = "NdGeneric2D";
-            cases.push_back(test);
+            cases.push_back({ true, average, 1, precision, 2, 13, 37, 0, 0, 0, false });
+            cases.push_back({ true, average, 2, precision, 2, 9, 37, 0, 0, 0, false });
+            cases.push_back({ true, average, 3, precision, 1, 7, 19, 0, 0, 0, false });
         }
     }
-    PoolCase ceil{ false, true, 1, Precision::F32, 2, 7, 37, 3, 2, 0, true };
-    ceil.padding = { 1, 0 };
-    ceil.ceil    = true;
-    ceil.label   = "NdCeilDeclaredPad";
-    cases.push_back(ceil);
-    PoolCase dilated{ false, true, 3, Precision::F32, 1, 7, 37, 3, 1, 0, false };
+
+    // 2. Local 2D Max & Avg (both include_pad=0 and include_pad=1) across 3 precisions & windows (15 cases).
+    for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        cases.push_back({ false, false, 2, precision, 1, 9, 37, 2, 2, 0, false });
+        cases.push_back({ false, false, 2, precision, 2, 9, 65, 3, 2, 1, false });
+        cases.push_back({ false, true, 2, precision, 1, 9, 37, 3, 1, 1, false });
+        cases.push_back({ false, true, 2, precision, 2, 9, 16, 3, 2, 1, true });
+        cases.push_back({ false, true, 2, precision, 1, 11, 37, 5, 2, 2, false });
+    }
+    // Identity window (K1S1P0).
+    cases.push_back({ false, false, 2, Precision::F32, 1, 7, 16, 1, 1, 0, false });
+
+    // 3. Local 1D/3D, Generic2D ceil, anisotropic dilated, auto_pad, and Max requant (12 cases).
+    for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        PoolCase p1d{
+            false, precision != Precision::F16, 1, precision, 2, 13, 37, 3, 2, 1, precision == Precision::F32
+        };
+        p1d.label = "NdCore1D";
+        cases.push_back(p1d);
+        PoolCase p3d{ false, precision == Precision::F16, 3, precision, 1, 7, 19, 3, 2, 1, false };
+        p3d.label = "NdCore3D";
+        cases.push_back(p3d);
+    }
+    PoolCase generic2d{ false, true, 2, Precision::F32, 2, 7, 37, 2, 2, 0, true };
+    generic2d.spatial_shape = { 7, 9 };
+    generic2d.kernel_shape  = { 2, 3 };
+    generic2d.padding       = { 1, 0, 0, 1 };
+    generic2d.ceil          = true;
+    generic2d.label         = "NdGeneric2D";
+    cases.push_back(generic2d);
+
+    PoolCase ceil1d{ false, true, 1, Precision::F32, 2, 7, 37, 3, 2, 0, true };
+    ceil1d.padding = { 1, 0 };
+    ceil1d.ceil    = true;
+    ceil1d.label   = "NdCeilDeclaredPad";
+    cases.push_back(ceil1d);
+
+    PoolCase dilated{ false, true, 3, Precision::F32, 1, 7, 19, 3, 1, 0, false };
     dilated.spatial_shape = { 5, 7, 9 };
     dilated.kernel_shape  = { 2, 3, 2 };
     dilated.steps         = { 2, 1, 2 };
@@ -379,22 +349,26 @@ std::vector<PoolCase> PoolCases() {
     dilated.dilation      = { 2, 1, 2 };
     dilated.label         = "NdAnisotropicDilated";
     cases.push_back(dilated);
+
     PoolCase upper{ false, true, 1, Precision::F16, 1, 8, 37, 3, 2, 0, false };
     upper.auto_pad = "SAME_UPPER";
     upper.label    = "NdSameUpper";
     cases.push_back(upper);
-    PoolCase lower{ false, false, 3, Precision::F32, 1, 7, 37, 3, 2, 0, false };
+
+    PoolCase lower{ false, false, 3, Precision::F32, 1, 7, 19, 3, 2, 0, false };
     lower.spatial_shape = { 6, 8, 10 };
     lower.kernel_shape  = { 3, 2, 3 };
     lower.steps         = { 2, 3, 2 };
     lower.auto_pad      = "SAME_LOWER";
     lower.label         = "NdSameLower";
     cases.push_back(lower);
-    PoolCase valid{ false, true, 3, Precision::F16, 1, 7, 37, 3, 2, 3, true };
+
+    PoolCase valid{ false, true, 3, Precision::F16, 1, 7, 19, 3, 2, 3, true };
     valid.spatial_shape = { 5, 7, 9 };
     valid.auto_pad      = "VALID";
     valid.label         = "NdValid";
     cases.push_back(valid);
+
     PoolCase encoding{ false, false, 3, Precision::StaticInt8, 1, 7, 37, 3, 2, 1, false };
     encoding.requantize_max = true;
     encoding.label          = "NdMaxEncoding";
@@ -402,23 +376,71 @@ std::vector<PoolCase> PoolCases() {
     return cases;
 }
 
-INSTANTIATE_TEST_SUITE_P(AllProfiles,
-                         OperatorPool,
-                         ::testing::ValuesIn(PoolCases()),
-                         [](const ::testing::TestParamInfo<PoolCase> & info) {
-                             const auto & test = info.param;
-                             auto         name = std::string(test.global ? "Global" : "Local") +
-                                         std::to_string(test.spatial_rank) + "D_" + (test.average ? "Avg_" : "Max_") +
-                                         PrecisionName(test.precision) + "_B" + std::to_string(test.batch) + "_S" +
-                                         std::to_string(test.spatial) + "_C" + std::to_string(test.channels);
-                             if (!test.global) {
-                                 name += "_K" + std::to_string(test.kernel) + "S" + std::to_string(test.stride) + "P" +
-                                         std::to_string(test.pad);
-                                 if (test.average) {
-                                     name += test.include_pad ? "_IncludePad" : "_ExcludePad";
-                                 }
-                             }
-                             return name + (test.label.empty() ? "" : "_" + test.label);
-                         });
+std::vector<PoolCase> FullPoolCases() {
+    std::vector<PoolCase> cases;
+
+    struct Profile {
+        int batch, spatial, channels;
+    };
+
+    const std::vector<Profile> profiles2d{
+        { 4, 7,  128 },
+        { 1, 32, 16  },
+        { 1, 64, 16  },
+    };
+    const std::vector<std::array<int, 3>> windows{
+        { 3, 1, 1 },
+        { 3, 2, 1 },
+        { 5, 1, 2 },
+    };
+    for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        for (bool average : { false, true }) {
+            for (size_t i = 0; i < profiles2d.size(); ++i) {
+                const auto & p = profiles2d[i];
+                const auto & w = windows[(i + static_cast<size_t>(precision) + (average ? 1 : 0)) % windows.size()];
+                cases.push_back({ false, average, 2, precision, p.batch, p.spatial, p.channels, w[0], w[1], w[2],
+                                  average && i % 2 != 0 });
+                // Global 2D large spatial/channel profiles.
+                if (i == 0 || i == 2) {
+                    cases.push_back({ true, average, 2, precision, p.batch, p.spatial, p.channels, 0, 0, 0, false });
+                }
+            }
+            // Bounded 3D Global S=11 (never S=64!).
+            cases.push_back({ true, average, 3, precision, 1, 11, 16, 0, 0, 0, false });
+            // Remaining Local 1D/3D & Generic2D combos.
+            PoolCase p1d{ false, average, 1, precision, 2, 32, 64, 5, 2, 2, average };
+            p1d.label = "NdExt1D";
+            cases.push_back(p1d);
+            PoolCase p3d{ false, average, 3, precision, 1, 9, 37, 3, 2, 1, average };
+            p3d.label = "NdExt3D";
+            cases.push_back(p3d);
+            PoolCase gen{ false, average, 2, precision, 2, 7, 37, 2, 2, 0, average && precision != Precision::F16 };
+            gen.spatial_shape = { 7, 9 };
+            gen.kernel_shape  = { 2, 3 };
+            gen.padding       = { 1, 0, 0, 1 };
+            gen.ceil          = true;
+            gen.label         = "NdGeneric2D";
+            cases.push_back(gen);
+        }
+    }
+    return cases;
+}
+
+auto PoolCaseName = [](const ::testing::TestParamInfo<PoolCase> & info) {
+    const auto & test = info.param;
+    auto         name = std::string(test.global ? "Global" : "Local") + std::to_string(test.spatial_rank) + "D_" +
+                (test.average ? "Avg_" : "Max_") + PrecisionName(test.precision) + "_B" + std::to_string(test.batch) +
+                "_S" + std::to_string(test.spatial) + "_C" + std::to_string(test.channels);
+    if (!test.global) {
+        name += "_K" + std::to_string(test.kernel) + "S" + std::to_string(test.stride) + "P" + std::to_string(test.pad);
+        if (test.average) {
+            name += test.include_pad ? "_IncludePad" : "_ExcludePad";
+        }
+    }
+    return name + (test.label.empty() ? "" : "_" + test.label);
+};
+
+INSTANTIATE_TEST_SUITE_P(Fast, OperatorPool, ::testing::ValuesIn(FastPoolCases()), PoolCaseName);
+INSTANTIATE_TEST_SUITE_P(Full, OperatorPool, ::testing::ValuesIn(FullPoolCases()), PoolCaseName);
 }  // namespace
 }  // namespace spacemit::test

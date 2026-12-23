@@ -34,7 +34,7 @@ std::vector<Function<Rank>> Implementations() {
         } else {
             result.push_back(ext::scalar::spe_resize1d_nearest_nc<T, 32, coordinate, nearest>);
         }
-#ifdef RESIZEND_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
         if constexpr (Linear) {
             if constexpr (!std::is_same_v<T, int8_t>) {
                 result.push_back(ext::rvv::spe_resize1d_linear_nc<T, 32, coordinate>);
@@ -50,7 +50,7 @@ std::vector<Function<Rank>> Implementations() {
         } else {
             result.push_back(ext::scalar::spe_resize3d_nearest_nc<T, 32, coordinate, nearest>);
         }
-#ifdef RESIZEND_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
         if constexpr (Linear) {
             if constexpr (!std::is_same_v<T, int8_t>) {
                 result.push_back(ext::rvv::spe_resize3d_linear_nc<T, 32, coordinate>);

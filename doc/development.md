@@ -214,24 +214,20 @@ pre-commit run && git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 
 ```bash
 BUILD_DIR="${SPACEMIT_EP_BUILD_ROOT:-build}/x86_64/Debug"
-cmake --build "$BUILD_DIR" --target spacemit_ep_test_framework spacemit_ep_test_backend_default
-framework_test="$BUILD_DIR/test/framework/spacemit_ep_test_framework"
+cmake --build "$BUILD_DIR" --target spacemit_ep_test_backend_default
 default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
-"$framework_test" --gtest_filter='DefaultShapeBucketOptions.*'
-cases='DefaultPartition.*:DefaultExecutionStages.*:DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperatorManager.*:OperatorReshapeShapeDerived.*'
+cases='DefaultPartition.*:DefaultExecutionStages.*:DefaultShapeCache.*:RuntimeMemoryPlan.*:OperatorReshapeShapeDerived.*'
 "$default_test" --gtest_filter="$cases" --gtest_list_tests
 "$default_test" --gtest_filter="$cases"
 ```
 
 | 用例组 | 要验证的行为 |
 | --- | --- |
-| [DefaultShapeBucketOptions](../test/framework/spine_executor_factory_test.cc) | 缺省容量为 5。检查显式选项覆盖环境变量，拒绝零、负数和格式错误。 |
-| [DefaultPartition](../test/backend/default/runtime/default_tensor_layout_test.cc) | 编译返回时所有副本共享常量。静态副本已有输出形状和存储，动态副本能在失败后恢复而不重复打包。 |
-| [DefaultShapeCache](../test/backend/default/runtime/default_tensor_layout_test.cc) | 第二个输入变化也要换计划。验证 LRU、扩容后旧签名的地址、相同输出宽度下的不同 padding 和独立的共享算子状态。 |
-| [DefaultExecutionStages](../test/backend/default/runtime/default_tensor_layout_test.cc) | 检查深度优先分支顺序、共享直接前驱的同层执行、多输入汇合、同层存储隔离、动态形状、重复输出重绑和协作算子异常退出。 |
+| [DefaultPartition](../test/backend/default/runtime/executor_lifecycle_test.cc) | 编译返回时所有副本共享常量。静态副本已有输出形状和存储，动态副本能在失败后恢复而不重复打包。 |
+| [DefaultShapeCache](../test/backend/default/runtime/executor_lifecycle_test.cc) | 第二个输入变化也要换计划。验证 LRU、扩容后旧签名的地址、相同输出宽度下的不同 padding 和独立的共享算子状态。 |
+| [DefaultExecutionStages](../test/backend/default/runtime/executor_lifecycle_test.cc) | 检查深度优先分支顺序、共享直接前驱的同层执行、多输入汇合、同层存储隔离、动态形状、重复输出重绑和协作算子异常退出。 |
 | [RuntimeMemoryPlan](../test/backend/default/runtime/runtime_memory_plan_test.cc) | 检查单 Arena 离线多策略排布、高水位几何扩容、拓扑身份校验、零字节与溢出边界。 |
-| [DefaultOperatorManager](../test/backend/default/runtime/operator_manager_test.cc) | 检查首次类型组合、后续目标和槽位不变性、调度资源变化及绑定失败后的不可执行状态。 |
-| [OperatorReshapeShapeDerived](../test/backend/default/operator/tensor/slice_test.cc) | 在地址和形状相同时只改形状向量的值，检查输出元数据。非法目标应使本次形状准备失败，后续合法请求应能重建。 |
+| [OperatorReshapeShapeDerived](../test/backend/default/operator/tensor/data_movement_test.cc) | 在地址和形状相同时只改形状向量的值，检查输出元数据。非法目标应使本次形状准备失败，后续合法请求应能重建。 |
 
 **每组请求复用同一个 Session。** 选一个接受动态维的模型，用下列 Provider Options 分别创建两个 Session。
 把每个分区的副本数固定为 1，避免连续请求分散到不同副本。
@@ -251,7 +247,7 @@ options = {
 - ORT 通过 [Provider Options](configuration_reference.md#常用-provider-options) 解析容量。
   直接构造 Default 执行器的 C++ 单测通过 `SpineDefaultExecutorOptions::shape_bucket_size` 设置容量，
   跳过 Provider 的环境解析。
-- 若需证明实际调用次数，运行 `DefaultShapeCache.RevisitPromotesTheWholeInputSignatureAndRebindsArenaStorage`，
+- 若需证明实际调用次数，运行 `DefaultShapeCache.EvictionRestoresAliasesWorkspacesAndSamePadding`，
   在 `CreateUnaryDispatch`、`SpineUnaryDispatch::ReDispatch`、`RuntimeMemoryPlan::Build` 和 `Apply` 处计数。
   按[容量 2 的七帧序列](architecture.md#动态形状缓存)，Neg 的创建和几何绑定应为 2 次与 4 次，
   整图的位置构建和应用应为 4 次与 6 次。连续复用当前计划时这四处都不会执行。
@@ -260,30 +256,26 @@ options = {
 
 ### 验证共享算子和扩展核
 
-从上一节的 `BUILD_DIR` 中选择受影响的目标。以下示例覆盖共享计划及工作区、扩展 Softmax 的两种布局、
-LogSoftmax 以及 Reduce 的连续单列和尾部。JIT 单测使用同一构建的 `ccpkg`。
+从上一节的 `BUILD_DIR` 中选择受影响的目标。以下示例覆盖共享计划及工作区、优化器前后端规约、扩展 Softmax 的两种布局、
+LogSoftmax 以及 Reduce 的连续单列和尾部。
 
 ```bash
-cmake --build "$BUILD_DIR" --target spacemit_ep_test_contrib_ops spacemit_ep_test_backend_tile_compiler \
-    spacemit_spekernel_ext_log_softmax_unit_test spacemit_spekernel_ext_reduce_unit_test \
-    spacemit_spekernel_ext_reduce_quantize_unit_test
+cmake --build "$BUILD_DIR" --target spacemit_ep_test_contrib_ops spacemit_ep_test_optimizer \
+    spacemit_ep_test_spine_kernel_ext
 "$BUILD_DIR/test/contrib_ops/spacemit_ep_test_contrib_ops" --gtest_filter='Shared*Workspace.*:SharedGridSample.*'
-"$BUILD_DIR/test/backend/tile_compiler/spacemit_ep_test_backend_tile_compiler" \
-    --gtest_filter='*Softmax*:*WholeOperatorForwardPrepare*'
-ext="$BUILD_DIR/test/spine_kernel_ext"
-"$ext/spacemit_spekernel_ext_log_softmax_unit_test" --gtest_filter='SoftmaxExtensionTest.*:LogSoftmaxTest.*:SoftmaxWorkspaceTest.*'
-"$ext/spacemit_spekernel_ext_reduce_unit_test" --gtest_filter='SpeReduceAllTest.*'
-"$ext/spacemit_spekernel_ext_reduce_quantize_unit_test" --gtest_filter='SpeReduceQuantized.*'
+"$BUILD_DIR/test/optimizer/spacemit_ep_test_optimizer" \
+    --gtest_filter='OptimizerCanonicalization.*:OptimizerPatternFusion.*'
+"$BUILD_DIR/test/spine_kernel_ext/spacemit_ep_test_spine_kernel_ext" \
+    --gtest_filter='SoftmaxExtensionTest.*:LogSoftmaxTest.*:SoftmaxWorkspaceTest.*:SpeReduceAllTest.*:SpeReduceQuantized.*'
 ```
 
 ### 目标设备与整模型
 
-交叉编译用 `bash scripts/build.sh riscv64 Release`。将本次构建的测试、依赖库和所需的
-`ccpkg` 部署到目标设备，确认无干扰负载后，在设备上运行选定的用例。
+交叉编译用 `bash scripts/build.sh riscv64 Release`。将本次构建的测试和依赖库部署到目标设备，确认无干扰负载后，在设备上运行选定的用例。
 例如核对 IME2 INT8 MatMul 的单面板行补偿时，将 `DEVICE_TEST_DIR` 设为目标端测试程序所在目录。
 
 ```bash
-matmul_cases='DefaultInternalLayout.RuntimeMatmulKeepsAsymmetricRequantizationAcrossKBlocks'
+matmul_cases='PitchedLayoutContract.MatMulBroadcastTransposesAndKBlockTails'
 matmul_cases+=':OperatorMatmulRank.AsymmetricConstantGemmAppliesRowCorrectionAndColumnBiasBeforeRounding'
 "$DEVICE_TEST_DIR/spacemit_ep_test_backend_default" --gtest_filter="$matmul_cases"
 ```

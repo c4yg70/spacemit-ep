@@ -44,7 +44,7 @@ template <typename T> void RunContractCase() {
     };
     using mlir::speir::spekernel::spe_reduce_op;
     check(mlir::speir::spekernel_ext::scalar::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>);
-#if defined(SPINE_KERNEL_EXT_REDUCE_AVG_NC_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     check(mlir::speir::spekernel_ext::rvv::spe_reduce_nc<T, T, spe_reduce_op::ReduceMean>);
 #endif
 }

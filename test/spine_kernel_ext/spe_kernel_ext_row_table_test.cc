@@ -17,28 +17,49 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <sys/mman.h>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
 #include "spe_kernel_ext.h"
 #include "spe_kernel_ext_utils.h"
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include "core/core.h"
 #endif
 
 namespace {
 
+namespace ext = mlir::speir::spekernel_ext;
 using mlir::speir::spekernel::spe_epilogue_params_t;
 
-// The kernel under test: the scalar semantic reference by default, the RVV
-// specialization when the RVV cross-check target builds this file (design
-// §10) — both must reproduce the naive reference through the SAME cases.
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-namespace kernel_ns = mlir::speir::spekernel_ext::rvv;
-#else
-namespace kernel_ns = mlir::speir::spekernel_ext::scalar;
+template <typename Fn> void ForEachBackend(Fn fn) {
+    {
+        SCOPED_TRACE("scalar");
+        fn(std::false_type{});
+    }
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    {
+        SCOPED_TRACE("rvv");
+        fn(std::true_type{});
+    }
 #endif
+}
+
+template <bool UseRvv, typename Fn> void RunOnWorker(Fn fn) {
+    if constexpr (UseRvv) {
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+        spert::Stream stream{ 1 };
+        ASSERT_TRUE(stream.valid());
+        auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { fn(); });
+        ASSERT_TRUE(future.valid());
+        ASSERT_EQ(future.sync(), spert::Status::Ok);
+#endif
+    } else {
+        fn();
+    }
+}
 
 // The image under test lives in float; every dtype variant converts through
 // float at the boundaries, so the expected values are computed once per case
@@ -282,7 +303,7 @@ template <typename T> void Compare(const std::vector<float> & expected, const st
     }
 }
 
-template <typename T, size_t epilogue = EPILOGUE_TYPE_MINMAXCLIP>
+template <typename T, bool UseRvv, size_t epilogue = EPILOGUE_TYPE_MINMAXCLIP>
 void RunAvg(const RowTable<T> &        table,
             const WindowCase &         c,
             int64_t                    oh,
@@ -291,13 +312,18 @@ void RunAvg(const RowTable<T> &        table,
             const std::vector<float> & expected,
             double                     tol) {
     std::vector<T> out(static_cast<std::size_t>(oh * ow * c.cin));
-    kernel_ns::spe_pool2d_avg_nc<T, kNb, 3, 3, 1, 1, 1, 1, epilogue>(
-        table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, c.cin,
-        oh, ow, ow * c.cin, c.cin, count_include_pad ? 1 : 0);
+    auto           kernel = &ext::scalar::spe_pool2d_avg_nc<T, kNb, 3, 3, 1, 1, 1, 1, epilogue>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (UseRvv) {
+        kernel = &ext::rvv::spe_pool2d_avg_nc<T, kNb, 3, 3, 1, 1, 1, 1, epilogue>;
+    }
+#endif
+    kernel(table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride,
+           c.cin, oh, ow, ow * c.cin, c.cin, count_include_pad ? 1 : 0);
     Compare(expected, out, tol);
 }
 
-template <typename T>
+template <typename T, bool UseRvv>
 void RunMax(const RowTable<T> &        table,
             const WindowCase &         c,
             int64_t                    oh,
@@ -305,13 +331,26 @@ void RunMax(const RowTable<T> &        table,
             const std::vector<float> & expected,
             double                     tol) {
     std::vector<T> out(static_cast<std::size_t>(oh * ow * c.cin));
-    kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
-        table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, c.cin,
-        oh, ow, ow * c.cin, c.cin);
+    auto           kernel = &ext::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (UseRvv) {
+        kernel = &ext::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+    }
+#endif
+    kernel(table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride,
+           c.cin, oh, ow, ow * c.cin, c.cin);
     Compare(expected, out, tol);
 }
 
-template <typename T, int64_t NB = 16, int KH = 3, int KW = 3, int SH = 1, int SW = 1, int DH = 1, int DW = 1>
+template <typename T,
+          bool    UseRvv,
+          int64_t NB = 16,
+          int     KH = 3,
+          int     KW = 3,
+          int     SH = 1,
+          int     SW = 1,
+          int     DH = 1,
+          int     DW = 1>
 void RunDw(const RowTable<T> &        table,
            const WindowCase &         c,
            const std::vector<float> & weight,
@@ -350,20 +389,16 @@ void RunDw(const RowTable<T> &        table,
             pad_typed[static_cast<std::size_t>(ch)] = static_cast<T>((*pad)[ch]);
         }
     }
-    auto run = [&] {
-        kernel_ns::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
-            table.rows.data(), w.data(), out.data() + 1, table.row_count, table.valid_w_begin, table.valid_w_end,
-            table.iw_stride, c.cin, oh, ow, ow * c.cin, c.cin, &epi, pad_typed.empty() ? nullptr : pad_typed.data());
-    };
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-    spert::Stream stream{ 1 };
-    ASSERT_TRUE(stream.valid());
-    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run(); });
-    ASSERT_TRUE(future.valid());
-    ASSERT_EQ(future.sync(), spert::Status::Ok);
-#else
-    run();
+    auto kernel = &ext::scalar::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (UseRvv) {
+        kernel = &ext::rvv::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+    }
 #endif
+    RunOnWorker<UseRvv>([&] {
+        kernel(table.rows.data(), w.data(), out.data() + 1, table.row_count, table.valid_w_begin, table.valid_w_end,
+               table.iw_stride, c.cin, oh, ow, ow * c.cin, c.cin, &epi, pad_typed.empty() ? nullptr : pad_typed.data());
+    });
     EXPECT_EQ(out.front(), static_cast<T>(-99));
     EXPECT_EQ(out.back(), static_cast<T>(-99));
     Compare(expected, std::vector<T>(out.begin() + 1, out.end() - 1), tol);
@@ -374,17 +409,24 @@ void RunDw(const RowTable<T> &        table,
 struct RowTableDtypeParam {
     const char * name;
     double       tol;
+    bool         rvv;
 };
 
-const RowTableDtypeParam kF32{ "f32", 1e-5 };
-const RowTableDtypeParam kF16{ "f16", 5e-2 };
+const RowTableDtypeParam kScalarF32{ "f32", 1e-5, false };
+const RowTableDtypeParam kScalarF16{ "f16", 5e-2, false };
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+const RowTableDtypeParam kRvvF32{ "f32", 1e-5, true };
+const RowTableDtypeParam kRvvF16{ "f16", 5e-2, true };
+#endif
 
 class RowTableKernelTest : public ::testing::TestWithParam<RowTableDtypeParam> {};
+
+class RowTableKernelFullTest : public RowTableKernelTest {};
 
 // Each TEST_P dispatches its typed body once per dtype through these helpers:
 // the table builder and the kernel call must see the SAME element type.
 
-template <typename T> void AvgIncludeExcludePadAcrossLayouts(const RowTableDtypeParam & p) {
+template <typename T, bool UseRvv> void AvgIncludeExcludePadAcrossLayouts(const RowTableDtypeParam & p) {
     // 6x8 image, 3x3 s1 window at the top-left corner: left/top padding rows
     // and columns, right/bottom fully inside.
     WindowCase    c           = MakeCase(6, 8, 32, -1, -1, Geometry{}, 32);
@@ -396,14 +438,14 @@ template <typename T> void AvgIncludeExcludePadAcrossLayouts(const RowTableDtype
     for (auto layout : { RowLayout::kDense, RowLayout::kWStrided, RowLayout::kRing }) {
         const auto table = BuildRows<T>(c, 4, RequiredW(ow, c.g), layout);
         ASSERT_NE(table.valid_w_begin, 0);  // left padding really in play
-        RunAvg<T>(table, c, 4, ow, true, include_pad, p.tol);
-        RunAvg<T>(table, c, 4, ow, false, exclude_pad, p.tol);
+        RunAvg<T, UseRvv>(table, c, 4, ow, true, include_pad, p.tol);
+        RunAvg<T, UseRvv>(table, c, 4, ow, false, exclude_pad, p.tol);
     }
 }
 
 // Both vector paths and channel tails must preserve negative averages when
 // no activation was requested, while the legacy clipped kernel still clips.
-template <typename T> void AvgEpilogueAcrossInteriorAndEdges(const RowTableDtypeParam & p) {
+template <typename T, bool UseRvv> void AvgEpilogueAcrossInteriorAndEdges(const RowTableDtypeParam & p) {
     for (const int64_t origin : { -1, 0 }) {
         for (const int64_t channels : { 5, 32 }) {
             WindowCase c = MakeCase(6, 8, 32, origin, origin, Geometry{}, channels);
@@ -415,8 +457,8 @@ template <typename T> void AvgEpilogueAcrossInteriorAndEdges(const RowTableDtype
                 ASSERT_LT(expected.front(), 0.0f);
                 for (auto layout : { RowLayout::kDense, RowLayout::kWStrided, RowLayout::kRing }) {
                     const auto table = BuildRows<T>(c, 2, RequiredW(4, c.g), layout);
-                    RunAvg<T, EPILOGUE_TYPE_NONE>(table, c, 2, 4, include_pad, expected, p.tol);
-                    RunAvg<T>(table, c, 2, 4, include_pad, NaiveAvg(c, 2, 4, include_pad), p.tol);
+                    RunAvg<T, UseRvv, EPILOGUE_TYPE_NONE>(table, c, 2, 4, include_pad, expected, p.tol);
+                    RunAvg<T, UseRvv>(table, c, 2, 4, include_pad, NaiveAvg(c, 2, 4, include_pad), p.tol);
                 }
             }
         }
@@ -426,7 +468,7 @@ template <typename T> void AvgEpilogueAcrossInteriorAndEdges(const RowTableDtype
 // Fast interior unrolling may share loads, but each lane must keep ordered
 // FP32 additions and division before the single output conversion. The width
 // enters Fast8 and its odd tail; channels force complete and partial VL chunks.
-template <typename T> void AvgInteriorOrderedFp32AndChannelTails(const RowTableDtypeParam &) {
+template <typename T, bool UseRvv> void AvgInteriorOrderedFp32AndChannelTails(const RowTableDtypeParam &) {
     constexpr int64_t pitch = 37, width = 19, output_width = 17;
     const float       values[] = { 65504.0f, -65504.0f, 0.03125f, -0.0625f, 1.0f, 0.00006103515625f, -2.0f };
     std::vector<T>    input(3 * width * pitch);
@@ -434,10 +476,15 @@ template <typename T> void AvgInteriorOrderedFp32AndChannelTails(const RowTableD
         input[i] = T(values[(i * 13 + i / pitch) % 7]);
     }
     const T * rows[3] = { input.data(), input.data() + width * pitch, input.data() + 2 * width * pitch };
+    auto      kernel  = &ext::scalar::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (UseRvv) {
+        kernel = &ext::rvv::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+    }
+#endif
     for (int64_t cin : { 5, 31, 32 }) {
         std::vector<T> out(output_width * pitch + 2, T(-99));
-        kernel_ns::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
-            rows, out.data() + 1, 3, 0, width, pitch, cin, 1, output_width, output_width * pitch, pitch, 1);
+        kernel(rows, out.data() + 1, 3, 0, width, pitch, cin, 1, output_width, output_width * pitch, pitch, 1);
         for (int64_t x = 0; x < output_width; ++x) {
             for (int64_t c = 0; c < cin; ++c) {
                 float sum = 0;
@@ -457,7 +504,7 @@ template <typename T> void AvgInteriorOrderedFp32AndChannelTails(const RowTableD
     }
 }
 
-template <typename T> void MaxAllNegativeAndInfInputs(const RowTableDtypeParam & p) {
+template <typename T, bool UseRvv> void MaxAllNegativeAndInfInputs(const RowTableDtypeParam & p) {
     // All-negative image: a zero-as-padding bug lifts every boundary window
     // to 0; the correct result stays negative.
     WindowCase c = MakeCase(5, 5, 32, -1, -1, Geometry{}, 32);
@@ -470,7 +517,7 @@ template <typename T> void MaxAllNegativeAndInfInputs(const RowTableDtypeParam &
         ASSERT_LT(v, 0.0f);
     }
     const auto table = BuildRows<T>(c, 3, RequiredW(ow, c.g), RowLayout::kDense);
-    RunMax<T>(table, c, 3, ow, expected, p.tol);
+    RunMax<T, UseRvv>(table, c, 3, ow, expected, p.tol);
 
     // A finite negative must win over a -inf tap and never poison the
     // accumulator through the padding path.
@@ -485,7 +532,7 @@ template <typename T> void MaxAllNegativeAndInfInputs(const RowTableDtypeParam &
     ASSERT_FLOAT_EQ(inf_expected[(0 * 2 + 0) * 32 + 7], -1.0f);
     const auto inf_table = BuildRows<T>(inf_case, 2, RequiredW(2, inf_case.g), RowLayout::kDense);
     // fp16 represents -inf; the cast round-trip keeps it.
-    RunMax<T>(inf_table, inf_case, 2, 2, inf_expected, p.tol);
+    RunMax<T, UseRvv>(inf_table, inf_case, 2, 2, inf_expected, p.tol);
 
     // An ALL -inf window yields the accumulator seed: -inf itself, never the
     // float::lowest seed leaking through an fp16 round-trip mismatch.
@@ -496,12 +543,12 @@ template <typename T> void MaxAllNegativeAndInfInputs(const RowTableDtypeParam &
     const auto all_inf_expected = NaiveMax(all_inf, 2, 2);
     const auto all_inf_table    = BuildRows<T>(all_inf, 2, RequiredW(2, all_inf.g), RowLayout::kDense);
     ASSERT_TRUE(std::isinf(all_inf_expected[0]) && all_inf_expected[0] < 0);
-    RunMax<T>(all_inf_table, all_inf, 2, 2, all_inf_expected, p.tol);
+    RunMax<T, UseRvv>(all_inf_table, all_inf, 2, 2, all_inf_expected, p.tol);
 }
 
 // The row-table fast path must match ND fmax semantics at every boundary:
 // NaN is ignored, +0 wins over -0, and absent/numeric -inf taps stay -inf.
-template <typename T> void MaxNonfiniteAndSignedZero(const RowTableDtypeParam &) {
+template <typename T, bool UseRvv> void MaxNonfiniteAndSignedZero(const RowTableDtypeParam &) {
     constexpr int64_t channels = 32, width = 11;
     const float       inf = std::numeric_limits<float>::infinity();
     const float       nan = std::numeric_limits<float>::quiet_NaN();
@@ -517,6 +564,12 @@ template <typename T> void MaxNonfiniteAndSignedZero(const RowTableDtypeParam &)
         }
     }
     const T * rows[3] = { image.data(), image.data() + width * channels, image.data() + 2 * width * channels };
+    auto      kernel  = &ext::scalar::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (UseRvv) {
+        kernel = &ext::rvv::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+    }
+#endif
     for (int64_t live : { 5, 32 }) {
         for (int mode : { 0, 1, 2 }) {
             SCOPED_TRACE(::testing::Message() << "live=" << live << " mode=" << mode);
@@ -527,8 +580,7 @@ template <typename T> void MaxNonfiniteAndSignedZero(const RowTableDtypeParam &)
             }
             const int64_t  begin = mode == 1 ? 1 : 0;
             std::vector<T> out(9 * channels + 2, T(-99));
-            kernel_ns::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
-                table, out.data() + 1, 3, begin, width, channels, live, 1, 9, 9 * channels, channels);
+            kernel(table, out.data() + 1, 3, begin, width, channels, live, 1, 9, 9 * channels, channels);
             EXPECT_EQ(float(out.front()), -99);
             EXPECT_EQ(float(out.back()), -99);
             for (int64_t w = 0; w < 9; ++w) {
@@ -551,7 +603,7 @@ template <typename T> void MaxNonfiniteAndSignedZero(const RowTableDtypeParam &)
     }
 }
 
-template <typename T> void NullTopAndBottomRows(const RowTableDtypeParam & p) {
+template <typename T, bool UseRvv> void NullTopAndBottomRows(const RowTableDtypeParam & p) {
     // Window wider than the image vertically: rows -2..-1 are nullptr.
     WindowCase    c            = MakeCase(4, 8, 32, -2, 0, Geometry{}, 32);
     const int64_t ow           = 6;
@@ -560,34 +612,39 @@ template <typename T> void NullTopAndBottomRows(const RowTableDtypeParam & p) {
     const auto    table        = BuildRows<T>(c, 2, RequiredW(ow, c.g), RowLayout::kDense);
     ASSERT_EQ(table.rows[0], nullptr);
     ASSERT_EQ(table.rows[1], nullptr);
-    RunMax<T>(table, c, 2, ow, max_expected, p.tol);
-    RunAvg<T>(table, c, 2, ow, false, avg_expected, p.tol);
+    RunMax<T, UseRvv>(table, c, 2, ow, max_expected, p.tol);
+    RunAvg<T, UseRvv>(table, c, 2, ow, false, avg_expected, p.tol);
 }
 
-template <typename T> void InputRowCountAboveRequiredIgnored(const RowTableDtypeParam & p) {
+template <typename T, bool UseRvv> void InputRowCountAboveRequiredIgnored(const RowTableDtypeParam & p) {
     WindowCase    c        = MakeCase(5, 8, 32, 0, 0, Geometry{}, 32);
     const int64_t ow       = 6;
     auto          table    = BuildRows<T>(c, 3, RequiredW(ow, c.g), RowLayout::kDense);
     const auto    expected = NaiveMax(c, 3, ow);
     AppendPoisonRows(table, 4);
     ASSERT_GT(table.row_count, RequiredRows(c.g, 3));
-    RunMax<T>(table, c, 3, ow, expected, p.tol);
+    RunMax<T, UseRvv>(table, c, 3, ow, expected, p.tol);
 }
 
-template <typename T> void ChannelTail(const RowTableDtypeParam & p) {
+template <typename T, bool UseRvv> void ChannelTail(const RowTableDtypeParam & p) {
     // cin < nb: the kernel computes only the first channels of the block.
     WindowCase     c        = MakeCase(4, 8, 32, 0, 0, Geometry{}, 5);
     const int64_t  ow       = 6;
     const auto     expected = NaiveMax(c, 2, ow);
     const auto     table    = BuildRows<T>(c, 2, RequiredW(ow, c.g), RowLayout::kDense);
     std::vector<T> out(static_cast<std::size_t>(2 * ow * 5), ToT<T>(12345.0f));
-    kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
-        table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, 5, 2,
-        ow, ow * 5, 5);
+    auto           kernel = &ext::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (UseRvv) {
+        kernel = &ext::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+    }
+#endif
+    kernel(table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, 5,
+           2, ow, ow * 5, 5);
     Compare(expected, out, p.tol);
 }
 
-template <typename T> void DwConvBiasAndClip(const RowTableDtypeParam & p) {
+template <typename T, bool UseRvv> void DwConvBiasAndClip(const RowTableDtypeParam & p) {
     WindowCase         c  = MakeCase(6, 8, 16, -1, -1, Geometry{}, 16);
     const int64_t      ow = 6;
     std::vector<float> weight(static_cast<std::size_t>(9 * 16));
@@ -601,12 +658,13 @@ template <typename T> void DwConvBiasAndClip(const RowTableDtypeParam & p) {
     const auto               expected_clip = NaiveDwConv(c, weight, bias, 4, ow, clip);
     for (auto layout : { RowLayout::kDense, RowLayout::kRing }) {
         const auto table = BuildRows<T>(c, 4, RequiredW(ow, c.g), layout);
-        RunDw<T>(table, c, weight, bias, nullptr, 4, ow, expected_bias, p.tol);
-        RunDw<T>(table, c, weight, bias, clip, 4, ow, expected_clip, p.tol);
+        RunDw<T, UseRvv>(table, c, weight, bias, nullptr, 4, ow, expected_bias, p.tol);
+        RunDw<T, UseRvv>(table, c, weight, bias, clip, 4, ow, expected_clip, p.tol);
     }
 }
 
-template <typename T, int KH, int SH, int DH, int64_t nb> void DwWideChannels(const RowTableDtypeParam & p) {
+template <typename T, bool UseRvv, int KH, int SH, int DH, int64_t nb>
+void DwWideChannels(const RowTableDtypeParam & p) {
     constexpr int64_t oh = 3, ow = 9;
     for (int64_t channels : { nb / 4 + 1, nb / 2 + 1, 3 * nb / 4 + 1, nb - 1, nb }) {
         for (bool edge : { false, true }) {
@@ -627,42 +685,63 @@ template <typename T, int KH, int SH, int DH, int64_t nb> void DwWideChannels(co
             const auto  expected = NaiveDwConv(c, weight, bias, oh, ow, clip, &pad);
             for (auto layout : { RowLayout::kDense, RowLayout::kWStrided, RowLayout::kRing }) {
                 const auto table = BuildRows<T>(c, oh, RequiredW(ow, c.g), layout);
-                RunDw<T, nb, KH, KH, SH, SH, DH, DH>(table, c, weight, bias, clip, oh, ow, expected, p.tol, &pad);
+                RunDw<T, UseRvv, nb, KH, KH, SH, SH, DH, DH>(table, c, weight, bias, clip, oh, ow, expected, p.tol,
+                                                             &pad);
             }
         }
     }
 }
 
-template <typename T, int NB> void DwGeometriesAndTails(const RowTableDtypeParam & p) {
-    DwWideChannels<T, 3, 1, 1, NB>(p);
-    DwWideChannels<T, 3, 2, 1, NB>(p);
-    DwWideChannels<T, 5, 1, 1, NB>(p);
-    DwWideChannels<T, 5, 2, 1, NB>(p);
-    DwWideChannels<T, 3, 1, 2, NB>(p);
-    DwWideChannels<T, 7, 1, 1, NB>(p);
+template <typename T, bool UseRvv, int NB> void DwGeometriesAndTails(const RowTableDtypeParam & p) {
+    DwWideChannels<T, UseRvv, 3, 1, 1, NB>(p);
+    DwWideChannels<T, UseRvv, 3, 2, 1, NB>(p);
+    DwWideChannels<T, UseRvv, 5, 1, 1, NB>(p);
+    DwWideChannels<T, UseRvv, 5, 2, 1, NB>(p);
+    DwWideChannels<T, UseRvv, 3, 1, 2, NB>(p);
+    DwWideChannels<T, UseRvv, 7, 1, 1, NB>(p);
 }
 
-template <typename T> void DwTargetBlockAndTails(const RowTableDtypeParam & p) {
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-    const auto vlen = spert::backend_info(spert::default_backend()).vlen;
-    if (vlen == 32) {
-        DwGeometriesAndTails<T, sizeof(T) == 4 ? 16 : 32>(p);
+template <typename T, bool UseRvv> void DwTargetBlockAndTails(const RowTableDtypeParam & p) {
+    if constexpr (UseRvv) {
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+        const auto vlen = spert::backend_info(spert::default_backend()).vlen;
+        if (vlen == 32) {
+            DwGeometriesAndTails<T, true, sizeof(T) == 4 ? 16 : 32>(p);
+        } else {
+            DwGeometriesAndTails<T, true, sizeof(T) == 4 ? 64 : 128>(p);
+        }
+#endif
     } else {
-        DwGeometriesAndTails<T, sizeof(T) == 4 ? 64 : 128>(p);
+        DwGeometriesAndTails<T, false, 64>(p);
+        DwWideChannels<T, false, 7, 1, 1, 32>(p);
+    }
+}
+
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+#define ROW_TABLE_TYPED_BODY(fn)            \
+    const auto & p = GetParam();            \
+    if (p.rvv) {                            \
+        if (std::string(p.name) == "f32") { \
+            fn<float, true>(p);             \
+        } else {                            \
+            fn<_spe_fp16_, true>(p);        \
+        }                                   \
+    } else {                                \
+        if (std::string(p.name) == "f32") { \
+            fn<float, false>(p);            \
+        } else {                            \
+            fn<_spe_fp16_, false>(p);       \
+        }                                   \
     }
 #else
-    DwGeometriesAndTails<T, 64>(p);
-    DwWideChannels<T, 7, 1, 1, 32>(p);
-#endif
-}
-
 #define ROW_TABLE_TYPED_BODY(fn)        \
     const auto & p = GetParam();        \
     if (std::string(p.name) == "f32") { \
-        fn<float>(p);                   \
+        fn<float, false>(p);            \
     } else {                            \
-        fn<_spe_fp16_>(p);              \
+        fn<_spe_fp16_, false>(p);       \
     }
+#endif
 
 TEST_P(RowTableKernelTest, AvgIncludeExcludePadAcrossLayouts) {
     ROW_TABLE_TYPED_BODY(AvgIncludeExcludePadAcrossLayouts);
@@ -696,11 +775,11 @@ TEST_P(RowTableKernelTest, ChannelTail) {
     ROW_TABLE_TYPED_BODY(ChannelTail);
 }
 
-TEST_P(RowTableKernelTest, DwTargetBlockAndTails) {
+TEST_P(RowTableKernelFullTest, DwTargetBlockAndTails) {
     ROW_TABLE_TYPED_BODY(DwTargetBlockAndTails);
 }
 
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(RowTableKernelAbiTest, DwRejectsOversizedBlockWithSingleChannelTail) {
     const auto    vlen = spert::backend_info(spert::default_backend()).vlen;
     spert::Stream stream{ 1 };
@@ -711,14 +790,13 @@ TEST(RowTableKernelAbiTest, DwRejectsOversizedBlockWithSingleChannelTail) {
                          std::invalid_argument);
         };
         if (vlen == 32) {
-            expect_invalid(kernel_ns::spe_conv2d_dw_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+            expect_invalid(ext::rvv::spe_conv2d_dw_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
             expect_invalid(
-                kernel_ns::spe_conv2d_dw_nc<_spe_fp16_, 64, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+                ext::rvv::spe_conv2d_dw_nc<_spe_fp16_, 64, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
             expect_invalid(
-                kernel_ns::spe_conv2d_dw_nc<int8_t, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
+                ext::rvv::spe_conv2d_dw_nc<int8_t, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
         } else {
-            expect_invalid(
-                kernel_ns::spe_conv2d_dw_nc<float, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
+            expect_invalid(ext::rvv::spe_conv2d_dw_nc<float, 128, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>);
         }
     });
     ASSERT_TRUE(future.valid());
@@ -730,7 +808,7 @@ TEST_P(RowTableKernelTest, DwConvBiasAndClip) {
     ROW_TABLE_TYPED_BODY(DwConvBiasAndClip);
 }
 
-template <typename T> void StridedAndDilatedGeometryFor(const RowTableDtypeParam & p) {
+template <typename T, bool UseRvv> void StridedAndDilatedGeometryFor(const RowTableDtypeParam & p) {
     // Stride 2 and dilation 2, each alone and both riding the same
     // instantiation surface the compiler emits. Every variant cross-checks the
     // three physical row layouts against the naive reference, in BOTH dtypes —
@@ -742,6 +820,14 @@ template <typename T> void StridedAndDilatedGeometryFor(const RowTableDtypeParam
         bool    dilated;
     };
 
+    auto strided_fn = &ext::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>;
+    auto dilated_fn = &ext::scalar::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (UseRvv) {
+        strided_fn = &ext::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>;
+        dilated_fn = &ext::rvv::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>;
+    }
+#endif
     const std::vector<Variant> variants = {
         { 2, 2, 1, 1, true,  false },
         { 1, 1, 2, 2, false, true  }
@@ -759,15 +845,8 @@ template <typename T> void StridedAndDilatedGeometryFor(const RowTableDtypeParam
         for (auto layout : { RowLayout::kDense, RowLayout::kWStrided, RowLayout::kRing }) {
             const auto     table = BuildRows<T>(c, oh, RequiredW(ow, g), layout);
             std::vector<T> out(static_cast<std::size_t>(oh * ow * 32), ToT<T>(0.0f));
-            if (v.strided) {
-                kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>(
-                    table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end,
-                    table.iw_stride, 32, oh, ow, ow * 32, 32);
-            } else {
-                kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>(
-                    table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end,
-                    table.iw_stride, 32, oh, ow, ow * 32, 32);
-            }
+            (v.strided ? strided_fn : dilated_fn)(table.rows.data(), out.data(), table.row_count, table.valid_w_begin,
+                                                  table.valid_w_end, table.iw_stride, 32, oh, ow, ow * 32, 32);
             Compare(expected, out, p.tol);
         }
 
@@ -777,15 +856,9 @@ template <typename T> void StridedAndDilatedGeometryFor(const RowTableDtypeParam
         const auto     interior_rect = NaiveMax(interior, oh, ow);
         const auto     interior_rows = BuildRows<T>(interior, oh, RequiredW(ow, g), RowLayout::kDense);
         std::vector<T> interior_out(static_cast<std::size_t>(oh * ow * 32), ToT<T>(0.0f));
-        if (v.strided) {
-            kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>(
-                interior_rows.rows.data(), interior_out.data(), interior_rows.row_count, interior_rows.valid_w_begin,
-                interior_rows.valid_w_end, interior_rows.iw_stride, 32, oh, ow, ow * 32, 32);
-        } else {
-            kernel_ns::spe_pool2d_max_nc<T, kNb, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>(
-                interior_rows.rows.data(), interior_out.data(), interior_rows.row_count, interior_rows.valid_w_begin,
-                interior_rows.valid_w_end, interior_rows.iw_stride, 32, oh, ow, ow * 32, 32);
-        }
+        (v.strided ? strided_fn : dilated_fn)(interior_rows.rows.data(), interior_out.data(), interior_rows.row_count,
+                                              interior_rows.valid_w_begin, interior_rows.valid_w_end,
+                                              interior_rows.iw_stride, 32, oh, ow, ow * 32, 32);
         Compare(interior_rect, interior_out, p.tol);
     }
 }
@@ -794,7 +867,7 @@ TEST_P(RowTableKernelTest, StridedAndDilatedGeometry) {
     ROW_TABLE_TYPED_BODY(StridedAndDilatedGeometryFor);
 }
 
-template <typename T> void Max5x5S1For(const RowTableDtypeParam & p) {
+template <typename T, bool UseRvv> void Max5x5S1For(const RowTableDtypeParam & p) {
     // 5x5 s1 window: the interior pair-merge shares s = sw/dw = 1 of the 5 taps
     // per row between adjacent output columns (4 shared taps), and the edge path
     // resolves the valid kwi range arithmetically over the 5-tap row.
@@ -802,6 +875,12 @@ template <typename T> void Max5x5S1For(const RowTableDtypeParam & p) {
     g.kh = 5;
     g.kw = 5;
 
+    auto max5_fn = &ext::scalar::spe_pool2d_max_nc<T, kNb, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (UseRvv) {
+        max5_fn = &ext::rvv::spe_pool2d_max_nc<T, kNb, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+    }
+#endif
     // Edge window: left/top padding in play, right/bottom inside.
     WindowCase    c        = MakeCase(12, 14, 32, -2, -3, g, 32);
     const int64_t oh       = 4;
@@ -810,9 +889,8 @@ template <typename T> void Max5x5S1For(const RowTableDtypeParam & p) {
     for (auto layout : { RowLayout::kDense, RowLayout::kWStrided, RowLayout::kRing }) {
         const auto     table = BuildRows<T>(c, oh, RequiredW(ow, g), layout);
         std::vector<T> out(static_cast<std::size_t>(oh * ow * 32), ToT<T>(0.0f));
-        kernel_ns::spe_pool2d_max_nc<T, kNb, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
-            table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, 32,
-            oh, ow, ow * 32, 32);
+        max5_fn(table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride,
+                32, oh, ow, ow * 32, 32);
         Compare(expected, out, p.tol);
     }
 
@@ -822,9 +900,8 @@ template <typename T> void Max5x5S1For(const RowTableDtypeParam & p) {
     const auto     interior_rect = NaiveMax(interior, oh, ow);
     const auto     interior_rows = BuildRows<T>(interior, oh, RequiredW(ow, g), RowLayout::kDense);
     std::vector<T> interior_out(static_cast<std::size_t>(oh * ow * 32), ToT<T>(0.0f));
-    kernel_ns::spe_pool2d_max_nc<T, kNb, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
-        interior_rows.rows.data(), interior_out.data(), interior_rows.row_count, interior_rows.valid_w_begin,
-        interior_rows.valid_w_end, interior_rows.iw_stride, 32, oh, ow, ow * 32, 32);
+    max5_fn(interior_rows.rows.data(), interior_out.data(), interior_rows.row_count, interior_rows.valid_w_begin,
+            interior_rows.valid_w_end, interior_rows.iw_stride, 32, oh, ow, ow * 32, 32);
     Compare(interior_rect, interior_out, p.tol);
 }
 
@@ -833,30 +910,40 @@ TEST_P(RowTableKernelTest, Max5x5S1) {
 }
 
 TEST(RowTableKernelAbiTest, AvgEpilogueUsesOrderedReluWithoutImplicitUpperBound) {
-    namespace ext = mlir::speir::spekernel_ext;
     EXPECT_FALSE(ext::AveragePoolEpilogue(ext::EpilogueKind::kClamp).has_value());
     // The only nonzero tap is the centre. Division by nine rounds the
     // negative subnormal to -0, observable only if ReLU uses an ordered <.
-    float  image[3][12]{};
-    auto * center = image[1] + 4;
-    center[0]     = -18.f;
-    center[1]     = 27.f;
-    center[2]     = std::numeric_limits<float>::quiet_NaN();
-    center[3]     = -std::numeric_limits<float>::denorm_min();
-    for (const bool edge : { false, true }) {
-        const float * rows[] = { edge ? nullptr : image[0], edge ? center : image[1], edge ? nullptr : image[2] };
-        const auto check = [&](auto kernel, float negative) {
-            float output[4]{};
-            kernel(rows, output, 3, edge ? 1 : 0, edge ? 2 : 3, 4, 4, 1, 1, 4, 4, 1);
-            EXPECT_EQ(output[0], negative);
-            EXPECT_EQ(output[1], 3.f);
-            EXPECT_TRUE(std::isnan(output[2]));
-            EXPECT_EQ(output[3], 0.f);
-            EXPECT_TRUE(std::signbit(output[3]));
-        };
-        check(kernel_ns::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>, -2.f);
-        check(kernel_ns::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>, 0.f);
-    }
+    ForEachBackend([](auto rvv_tag) {
+        constexpr bool UseRvv  = decltype(rvv_tag)::value;
+        auto           none_fn = &ext::scalar::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        auto           clip_fn = &ext::scalar::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+        if constexpr (UseRvv) {
+            none_fn = &ext::rvv::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+            clip_fn = &ext::rvv::spe_pool2d_avg_nc<float, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>;
+        }
+#endif
+        float  image[3][12]{};
+        auto * center = image[1] + 4;
+        center[0]     = -18.f;
+        center[1]     = 27.f;
+        center[2]     = std::numeric_limits<float>::quiet_NaN();
+        center[3]     = -std::numeric_limits<float>::denorm_min();
+        for (const bool edge : { false, true }) {
+            const float * rows[] = { edge ? nullptr : image[0], edge ? center : image[1], edge ? nullptr : image[2] };
+            const auto check = [&](auto kernel, float negative) {
+                float output[4]{};
+                kernel(rows, output, 3, edge ? 1 : 0, edge ? 2 : 3, 4, 4, 1, 1, 4, 4, 1);
+                EXPECT_EQ(output[0], negative);
+                EXPECT_EQ(output[1], 3.f);
+                EXPECT_TRUE(std::isnan(output[2]));
+                EXPECT_EQ(output[3], 0.f);
+                EXPECT_TRUE(std::signbit(output[3]));
+            };
+            check(none_fn, -2.f);
+            check(clip_fn, 0.f);
+        }
+    });
 }
 
 TEST(RowTableKernelAbiTest, OhGreaterThanOneCall) {
@@ -871,22 +958,22 @@ TEST(RowTableKernelAbiTest, OhGreaterThanOneCall) {
     const auto    expected = NaiveMax(c, oh, ow);
     const auto    table    = BuildRows<float>(c, 2, RequiredW(ow, g), RowLayout::kDense);
     ASSERT_GE(table.row_count, RequiredRows(g, oh));  // the table covers the oh=2 call
-    std::vector<float> out(static_cast<std::size_t>(oh * ow * 32), 0.0f);
-    kernel_ns::spe_pool2d_max_nc<float, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
-        table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride, 32, oh,
-        ow, ow * 32, 32);
-    Compare(expected, out, 1e-5);
+    ForEachBackend([&](auto rvv_tag) {
+        constexpr bool UseRvv = decltype(rvv_tag)::value;
+        auto           max_fn = &ext::scalar::spe_pool2d_max_nc<float, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+        if constexpr (UseRvv) {
+            max_fn = &ext::rvv::spe_pool2d_max_nc<float, kNb, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        }
+#endif
+        std::vector<float> out(static_cast<std::size_t>(oh * ow * 32), 0.0f);
+        max_fn(table.rows.data(), out.data(), table.row_count, table.valid_w_begin, table.valid_w_end, table.iw_stride,
+               32, oh, ow, ow * 32, 32);
+        Compare(expected, out, 1e-5);
+    });
 }
 
 TEST(RowTableKernelAbiTest, InteriorRowsDeriveFromOh) {
-    // The interior test's ROW requirement derives from the call's output row
-    // count (oh); its column requirement from the output width (ow). The
-    // historical copy derived both from ow, so every oh != ow window — the
-    // compiler's oh==1 wide calls, and every multi-row call with a wider W
-    // block — was misrouted to the edge path (numerically right, several times
-    // slower). An all-valid oh=2/ow=6 window is the smallest shape where the
-    // two derivations disagree: this is the multi-row interior form the
-    // macro-stepped dwconv lowering emits.
     Geometry           g;
     WindowCase         c  = MakeCase(12, 14, 16, 2, 3, g, 16);  // window fully inside the image
     const int64_t      oh = 2;
@@ -901,17 +988,12 @@ TEST(RowTableKernelAbiTest, InteriorRowsDeriveFromOh) {
     }
     const auto expected = NaiveDwConv(c, weight, bias, oh, ow, nullptr);
     const auto table    = BuildRows<float>(c, oh, RequiredW(ow, g), RowLayout::kDense);
-    RunDw(table, c, weight, bias, nullptr, oh, ow, expected, 1e-5);
+    ForEachBackend([&](auto rvv_tag) {
+        RunDw<float, decltype(rvv_tag)::value>(table, c, weight, bias, nullptr, oh, ow, expected, 1e-5);
+    });
 }
 
 TEST(RowTableKernelAbiTest, PaddedWindowSplitsDenseMiddleFromEdgeTails) {
-    // A pad-shifted WIDE window — the compiler's folded full-row call shape
-    // (SAME padding keeps valid_w_begin == 1 while the plane is much wider
-    // than the kernel): only the boundary columns and the pad rows need the
-    // checked path; the wide middle and the interior rows are dense. The
-    // whole-call interior test rejects this call outright — the per-position
-    // split must still reproduce the naive values everywhere (left edge
-    // column, dense middle, right edge column, and the null-row output row).
     Geometry           g;
     WindowCase         c  = MakeCase(12, 20, 16, -1, -1, g, 16);
     const int64_t      oh = 4;
@@ -926,17 +1008,12 @@ TEST(RowTableKernelAbiTest, PaddedWindowSplitsDenseMiddleFromEdgeTails) {
     }
     const auto expected = NaiveDwConv(c, weight, bias, oh, ow, nullptr);
     const auto table    = BuildRows<float>(c, oh, RequiredW(ow, g), RowLayout::kDense);
-    RunDw(table, c, weight, bias, nullptr, oh, ow, expected, 1e-5);
+    ForEachBackend([&](auto rvv_tag) {
+        RunDw<float, decltype(rvv_tag)::value>(table, c, weight, bias, nullptr, oh, ow, expected, 1e-5);
+    });
 }
 
 TEST(RowTableKernelAbiTest, DwPadVectorFillsPaddingTaps) {
-    // The trailing pad vector is the per-input-channel window fill value: a
-    // padding tap contributes pad[c] * w exactly like real input data, while
-    // nullptr keeps the literal-zero padding every compiled conv uses today.
-    // A pad-shifted window exercises BOTH padding forms at once — null rows
-    // (the window starts above the image) and out-of-range columns (the left
-    // edge) — so a kernel that ignored the vector, or broadcast pad[0] across
-    // channels, diverges from the naive reference immediately.
     Geometry           g;
     WindowCase         c  = MakeCase(6, 8, 16, -1, -1, g, 16);
     const int64_t      oh = 2;
@@ -958,9 +1035,12 @@ TEST(RowTableKernelAbiTest, DwPadVectorFillsPaddingTaps) {
     // Sanity: the non-zero pad must actually change the result somewhere.
     ASSERT_NE(expected, expected_pad0);
     const auto table = BuildRows<float>(c, oh, RequiredW(ow, g), RowLayout::kDense);
-    RunDw(table, c, weight, bias, nullptr, oh, ow, expected, 1e-5, &pad);
-    // And nullptr keeps the historical zero-fill semantics.
-    RunDw(table, c, weight, bias, nullptr, oh, ow, expected_pad0, 1e-5);
+    ForEachBackend([&](auto rvv_tag) {
+        constexpr bool UseRvv = decltype(rvv_tag)::value;
+        RunDw<float, UseRvv>(table, c, weight, bias, nullptr, oh, ow, expected, 1e-5, &pad);
+        // And nullptr keeps the historical zero-fill semantics.
+        RunDw<float, UseRvv>(table, c, weight, bias, nullptr, oh, ow, expected_pad0, 1e-5);
+    });
 }
 
 // Integer-only coverage: float oracle seeds, infinities and out-of-range
@@ -1047,10 +1127,19 @@ void CheckSignedMaxWindow(int64_t cin, SignedMaxBoundary boundary, bool all_mini
             }
         }
     }
-    kernel_ns::spe_pool2d_max_nc<int8_t, nb, kh, kw, sh, sw, dh, dw, EPILOGUE_TYPE_NONE>(
-        rows.data(), actual.data() + guard, rows.size(), valid_begin, valid_end, iw_stride, cin, oh, ow, oh_stride,
-        ow_stride);
-    EXPECT_EQ(actual, expected);  // Includes prefix/suffix, channel gaps and row gaps.
+    ForEachBackend([&](auto rvv_tag) {
+        constexpr bool UseRvv = decltype(rvv_tag)::value;
+        auto           max_fn = &ext::scalar::spe_pool2d_max_nc<int8_t, nb, kh, kw, sh, sw, dh, dw, EPILOGUE_TYPE_NONE>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+        if constexpr (UseRvv) {
+            max_fn = &ext::rvv::spe_pool2d_max_nc<int8_t, nb, kh, kw, sh, sw, dh, dw, EPILOGUE_TYPE_NONE>;
+        }
+#endif
+        std::vector<int8_t> actual(2 * guard + oh * oh_stride, 77);
+        max_fn(rows.data(), actual.data() + guard, rows.size(), valid_begin, valid_end, iw_stride, cin, oh, ow,
+               oh_stride, ow_stride);
+        EXPECT_EQ(actual, expected);  // Includes prefix/suffix, channel gaps and row gaps.
+    });
     EXPECT_EQ(storage, original_storage);
     EXPECT_EQ(poison_row, original_poison);
 }
@@ -1098,17 +1187,29 @@ TEST(RowTableKernelAbiTest, SignedInt8MaxDoesNotReadOrWritePastTailAllocation) {
     }
     output[-1]            = 77;
     const int8_t * rows[] = { nullptr, input, nullptr };
-    kernel_ns::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(rows, output, 3, 1, 2, 31, 31, 1, 1,
-                                                                                   31, 31);
-    for (int64_t c = 0; c < 31; ++c) {
-        EXPECT_EQ(input[c], -128 + c);
-        EXPECT_EQ(output[c], input[c]);
-    }
-    EXPECT_EQ(output[-1], 77);
+    ForEachBackend([&](auto rvv_tag) {
+        constexpr bool UseRvv = decltype(rvv_tag)::value;
+        auto           max_fn = &ext::scalar::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+        if constexpr (UseRvv) {
+            max_fn = &ext::rvv::spe_pool2d_max_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>;
+        }
+#endif
+        for (int64_t c = 0; c < 31; ++c) {
+            output[c] = 77;
+        }
+        output[-1] = 77;
+        max_fn(rows, output, 3, 1, 2, 31, 31, 1, 1, 31, 31);
+        for (int64_t c = 0; c < 31; ++c) {
+            EXPECT_EQ(input[c], -128 + c);
+            EXPECT_EQ(output[c], input[c]);
+        }
+        EXPECT_EQ(output[-1], 77);
+    });
     EXPECT_EQ(munmap(mapping, 4 * page), 0);
 }
 
-template <typename T, size_t NB>
+template <typename T, bool UseRvv, size_t NB>
 void CheckDwConvCommonCase(int64_t kh,
                            int64_t kw,
                            int64_t sh,
@@ -1162,12 +1263,17 @@ void CheckDwConvCommonCase(int64_t kh,
     std::vector<T> actual(static_cast<size_t>(oh * oh_stride), static_cast<T>(0));
     std::vector<T> expected(actual.size(), static_cast<T>(0));
 
-    mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+    auto kernel = &ext::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (UseRvv) {
+        kernel = &ext::rvv::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+    }
+#endif
+    ext::scalar::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
         rows.data(), weights.data(), expected.data(), row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow,
         oh_stride, ow_stride, kh, kw, sh, sw, dh, dw, &epi, with_pad ? pad_vec.data() : nullptr);
-    kernel_ns::spe_conv2d_dw_nc_common<T, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
-        rows.data(), weights.data(), actual.data(), row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow,
-        oh_stride, ow_stride, kh, kw, sh, sw, dh, dw, &epi, with_pad ? pad_vec.data() : nullptr);
+    kernel(rows.data(), weights.data(), actual.data(), row_count, valid_w_begin, valid_w_end, iw_stride, cin, oh, ow,
+           oh_stride, ow_stride, kh, kw, sh, sw, dh, dw, &epi, with_pad ? pad_vec.data() : nullptr);
 
     const float tol = std::is_same_v<T, float> ? 1e-5f : 2e-3f;
     for (int64_t h = 0; h < oh; ++h) {
@@ -1182,95 +1288,87 @@ void CheckDwConvCommonCase(int64_t kh,
 }
 
 TEST(RowTableKernelAbiTest, DwConvCommonArbitraryDilationAndAsymmetricGeometry) {
-    auto run_all = []() {
-        for (bool with_pad : { false, true }) {
-            CheckDwConvCommonCase<float, 16>(5, 5, 1, 1, 2, 2, 4, 15, 4, 4, 13, with_pad);
-            CheckDwConvCommonCase<float, 16>(3, 3, 1, 1, 6, 6, 4, 17, 6, 6, 16, with_pad);
-            CheckDwConvCommonCase<float, 16>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 9, with_pad);
-            CheckDwConvCommonCase<float, 16>(3, 5, 2, 1, 2, 3, 3, 11, 2, 6, 16, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(5, 5, 1, 1, 2, 2, 4, 32, 4, 4, 32, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(3, 3, 1, 1, 6, 6, 4, 17, 6, 6, 21, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 32, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(3, 5, 1, 2, 3, 2, 3, 11, 3, 4, 19, with_pad);
-        }
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-        if (spert::backend_info(spert::default_backend()).vlen >= 64) {
-            CheckDwConvCommonCase<_spe_fp16_, 128>(5, 5, 1, 1, 2, 2, 3, 32, 4, 4, 128, false);
-            CheckDwConvCommonCase<_spe_fp16_, 128>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 97, true);
-        }
-#else
-        CheckDwConvCommonCase<_spe_fp16_, 128>(5, 5, 1, 1, 2, 2, 3, 32, 4, 4, 128, false);
-        CheckDwConvCommonCase<_spe_fp16_, 128>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 97, true);
+    ForEachBackend([](auto rvv_tag) {
+        constexpr bool UseRvv = decltype(rvv_tag)::value;
+        RunOnWorker<UseRvv>([]() {
+            for (bool with_pad : { false, true }) {
+                CheckDwConvCommonCase<float, UseRvv, 16>(5, 5, 1, 1, 2, 2, 4, 15, 4, 4, 13, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(3, 3, 1, 1, 6, 6, 4, 17, 6, 6, 16, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 9, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(3, 5, 2, 1, 2, 3, 3, 11, 2, 6, 16, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(5, 5, 1, 1, 2, 2, 4, 32, 4, 4, 32, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(3, 3, 1, 1, 6, 6, 4, 17, 6, 6, 21, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 32, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(3, 5, 1, 2, 3, 2, 3, 11, 3, 4, 19, with_pad);
+            }
+            if constexpr (UseRvv) {
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+                if (spert::backend_info(spert::default_backend()).vlen >= 64) {
+                    CheckDwConvCommonCase<_spe_fp16_, true, 128>(5, 5, 1, 1, 2, 2, 3, 32, 4, 4, 128, false);
+                    CheckDwConvCommonCase<_spe_fp16_, true, 128>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 97, true);
+                }
 #endif
-    };
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-    spert::Stream stream{ 1 };
-    ASSERT_TRUE(stream.valid());
-    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run_all(); });
-    ASSERT_TRUE(future.valid());
-    EXPECT_EQ(future.sync(), spert::Status::Ok);
-#else
-    run_all();
-#endif
+            } else {
+                CheckDwConvCommonCase<_spe_fp16_, false, 128>(5, 5, 1, 1, 2, 2, 3, 32, 4, 4, 128, false);
+                CheckDwConvCommonCase<_spe_fp16_, false, 128>(3, 3, 1, 1, 18, 18, 3, 32, 18, 18, 97, true);
+            }
+        });
+    });
 }
 
 TEST(RowTableKernelAbiTest, DwConvCommonStrip1xKAndKx1Geometries) {
-    auto run_all = []() {
-        for (bool with_pad : { false, true }) {
-            // 1xK unit-stride unit-dilation: K=1, 7 (<8 tail), 8 (exact cycle),
-            // 11 (1 cycle + tail), 21 (2 cycles + tail), plus narrow ow < kw and null rows.
-            CheckDwConvCommonCase<float, 16>(1, 1, 1, 1, 1, 1, 2, 19, 0, 0, 13, with_pad);
-            CheckDwConvCommonCase<float, 16>(1, 7, 1, 1, 1, 1, 3, 25, 1, 3, 16, with_pad);
-            CheckDwConvCommonCase<float, 16>(1, 8, 1, 1, 1, 1, 2, 23, 0, 4, 15, with_pad);
-            CheckDwConvCommonCase<float, 16>(1, 11, 1, 1, 1, 1, 2, 29, 0, 5, 16, with_pad);
-            CheckDwConvCommonCase<float, 16>(1, 21, 1, 1, 1, 1, 2, 35, 0, 10, 11, with_pad);
-            CheckDwConvCommonCase<float, 16>(1, 21, 1, 1, 1, 1, 2, 9, 0, 10, 16, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(1, 7, 1, 1, 1, 1, 3, 35, 1, 3, 32, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(1, 8, 1, 1, 1, 1, 2, 27, 0, 4, 17, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(1, 11, 1, 1, 1, 1, 2, 33, 0, 5, 32, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(1, 21, 1, 1, 1, 1, 2, 41, 0, 10, 32, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(1, 21, 1, 1, 1, 1, 2, 11, 0, 10, 29, with_pad);
-
-            // Kx1 vertical strip: K=7, 11, 21 with top/bottom null rows, sw=1/2,
-            // dh=1/2, horizontal pad_l > 0, all-null row, and kh > 64 fallback.
-            CheckDwConvCommonCase<float, 16>(7, 1, 1, 1, 1, 1, 5, 35, 3, 0, 16, with_pad);
-            CheckDwConvCommonCase<float, 16>(11, 1, 1, 2, 2, 1, 4, 19, 5, 2, 13, with_pad);
-            CheckDwConvCommonCase<float, 16>(21, 1, 1, 1, 1, 1, 4, 35, 10, 0, 15, with_pad);
-            CheckDwConvCommonCase<float, 16>(65, 1, 1, 1, 1, 1, 2, 19, 32, 0, 16, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(7, 1, 1, 1, 1, 1, 5, 35, 3, 0, 32, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(11, 1, 1, 1, 1, 1, 5, 37, 5, 1, 19, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(21, 1, 1, 1, 1, 1, 5, 39, 10, 0, 32, with_pad);
-            CheckDwConvCommonCase<_spe_fp16_, 32>(7, 1, 1, 1, 1, 1, 1, 19, 20, 0, 24, with_pad);
-        }
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-        if (spert::backend_info(spert::default_backend()).vlen >= 64) {
+    ForEachBackend([](auto rvv_tag) {
+        constexpr bool UseRvv = decltype(rvv_tag)::value;
+        RunOnWorker<UseRvv>([]() {
             for (bool with_pad : { false, true }) {
-                // Exercises F32M2Ops, F16M1M2Ops (cin=48/64), and F16M2M4Ops (cin=97/128).
-                CheckDwConvCommonCase<float, 64>(1, 21, 1, 1, 1, 1, 2, 35, 0, 10, 48, with_pad);
-                CheckDwConvCommonCase<float, 64>(21, 1, 1, 1, 1, 1, 3, 27, 10, 0, 48, with_pad);
-                CheckDwConvCommonCase<_spe_fp16_, 64>(1, 11, 1, 1, 1, 1, 2, 35, 0, 5, 64, with_pad);
-                CheckDwConvCommonCase<_spe_fp16_, 64>(1, 21, 1, 1, 1, 1, 2, 41, 0, 10, 48, with_pad);
-                CheckDwConvCommonCase<_spe_fp16_, 64>(21, 1, 1, 1, 1, 1, 3, 29, 10, 0, 64, with_pad);
-                CheckDwConvCommonCase<_spe_fp16_, 128>(1, 7, 1, 1, 1, 1, 2, 23, 0, 3, 128, with_pad);
-                CheckDwConvCommonCase<_spe_fp16_, 128>(1, 21, 1, 1, 1, 1, 2, 24, 0, 10, 97, with_pad);
-                CheckDwConvCommonCase<_spe_fp16_, 128>(21, 1, 1, 1, 1, 1, 3, 24, 10, 0, 128, with_pad);
+                // 1xK unit-stride unit-dilation: K=1, 7 (<8 tail), 8 (exact cycle),
+                // 11 (1 cycle + tail), 21 (2 cycles + tail), plus narrow ow < kw and null rows.
+                CheckDwConvCommonCase<float, UseRvv, 16>(1, 1, 1, 1, 1, 1, 2, 19, 0, 0, 13, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(1, 7, 1, 1, 1, 1, 3, 25, 1, 3, 16, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(1, 8, 1, 1, 1, 1, 2, 23, 0, 4, 15, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(1, 11, 1, 1, 1, 1, 2, 29, 0, 5, 16, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(1, 21, 1, 1, 1, 1, 2, 35, 0, 10, 11, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(1, 21, 1, 1, 1, 1, 2, 9, 0, 10, 16, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(1, 7, 1, 1, 1, 1, 3, 35, 1, 3, 32, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(1, 8, 1, 1, 1, 1, 2, 27, 0, 4, 17, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(1, 11, 1, 1, 1, 1, 2, 33, 0, 5, 32, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(1, 21, 1, 1, 1, 1, 2, 41, 0, 10, 32, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(1, 21, 1, 1, 1, 1, 2, 11, 0, 10, 29, with_pad);
+
+                // Kx1 vertical strip: K=7, 11, 21 with top/bottom null rows, sw=1/2,
+                // dh=1/2, horizontal pad_l > 0, all-null row, and kh > 64 fallback.
+                CheckDwConvCommonCase<float, UseRvv, 16>(7, 1, 1, 1, 1, 1, 5, 35, 3, 0, 16, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(11, 1, 1, 2, 2, 1, 4, 19, 5, 2, 13, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(21, 1, 1, 1, 1, 1, 4, 35, 10, 0, 15, with_pad);
+                CheckDwConvCommonCase<float, UseRvv, 16>(65, 1, 1, 1, 1, 1, 2, 19, 32, 0, 16, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(7, 1, 1, 1, 1, 1, 5, 35, 3, 0, 32, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(11, 1, 1, 1, 1, 1, 5, 37, 5, 1, 19, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(21, 1, 1, 1, 1, 1, 5, 39, 10, 0, 32, with_pad);
+                CheckDwConvCommonCase<_spe_fp16_, UseRvv, 32>(7, 1, 1, 1, 1, 1, 1, 19, 20, 0, 24, with_pad);
             }
-        }
-#else
-        CheckDwConvCommonCase<_spe_fp16_, 64>(1, 21, 1, 1, 1, 1, 2, 41, 0, 10, 48, false);
-        CheckDwConvCommonCase<_spe_fp16_, 128>(1, 21, 1, 1, 1, 1, 2, 24, 0, 10, 128, true);
-        CheckDwConvCommonCase<_spe_fp16_, 128>(21, 1, 1, 1, 1, 1, 3, 24, 10, 0, 128, false);
+            if constexpr (UseRvv) {
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+                if (spert::backend_info(spert::default_backend()).vlen >= 64) {
+                    for (bool with_pad : { false, true }) {
+                        // Exercises F32M2Ops, F16M1M2Ops (cin=48/64), and F16M2M4Ops (cin=97/128).
+                        CheckDwConvCommonCase<float, true, 64>(1, 21, 1, 1, 1, 1, 2, 35, 0, 10, 48, with_pad);
+                        CheckDwConvCommonCase<float, true, 64>(21, 1, 1, 1, 1, 1, 3, 27, 10, 0, 48, with_pad);
+                        CheckDwConvCommonCase<_spe_fp16_, true, 64>(1, 11, 1, 1, 1, 1, 2, 35, 0, 5, 64, with_pad);
+                        CheckDwConvCommonCase<_spe_fp16_, true, 64>(1, 21, 1, 1, 1, 1, 2, 41, 0, 10, 48, with_pad);
+                        CheckDwConvCommonCase<_spe_fp16_, true, 64>(21, 1, 1, 1, 1, 1, 3, 29, 10, 0, 64, with_pad);
+                        CheckDwConvCommonCase<_spe_fp16_, true, 128>(1, 7, 1, 1, 1, 1, 2, 23, 0, 3, 128, with_pad);
+                        CheckDwConvCommonCase<_spe_fp16_, true, 128>(1, 21, 1, 1, 1, 1, 2, 24, 0, 10, 97, with_pad);
+                        CheckDwConvCommonCase<_spe_fp16_, true, 128>(21, 1, 1, 1, 1, 1, 3, 24, 10, 0, 128, with_pad);
+                    }
+                }
 #endif
-    };
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-    spert::Stream stream{ 1 };
-    ASSERT_TRUE(stream.valid());
-    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run_all(); });
-    ASSERT_TRUE(future.valid());
-    EXPECT_EQ(future.sync(), spert::Status::Ok);
-#else
-    run_all();
-#endif
+            } else {
+                CheckDwConvCommonCase<_spe_fp16_, false, 64>(1, 21, 1, 1, 1, 1, 2, 41, 0, 10, 48, false);
+                CheckDwConvCommonCase<_spe_fp16_, false, 128>(1, 21, 1, 1, 1, 1, 2, 24, 0, 10, 128, true);
+                CheckDwConvCommonCase<_spe_fp16_, false, 128>(21, 1, 1, 1, 1, 1, 3, 24, 10, 0, 128, false);
+            }
+        });
+    });
 }
 
 TEST(RowTableKernelAbiTest, DwConvCommonStrip1xKDoesNotReadPastRowAllocation) {
@@ -1284,50 +1382,48 @@ TEST(RowTableKernelAbiTest, DwConvCommonStrip1xKDoesNotReadPastRowAllocation) {
     ASSERT_NE(mapping, MAP_FAILED);
     ASSERT_EQ(mprotect(static_cast<char *>(mapping) + page, page, PROT_NONE), 0);
 
-    auto run_guard = [&]() {
-        constexpr size_t  kNb  = 32;
-        constexpr int64_t kCin = 32;
-        for (int64_t kw : { int64_t{ 1 }, int64_t{ 7 }, int64_t{ 8 }, int64_t{ 11 }, int64_t{ 21 } }) {
-            for (int64_t pad_l : { int64_t{ 0 }, kw / 2 }) {
-                const int64_t iw    = 24;
-                const int64_t ow    = pad_l == 0 ? (iw - kw + 1) : iw;
-                auto *        input = reinterpret_cast<_spe_fp16_ *>(static_cast<char *>(mapping) + page) - iw * kCin;
-                for (int64_t i = 0; i < iw * kCin; ++i) {
-                    input[i] = static_cast<_spe_fp16_>(0.02f * static_cast<float>((i % 13) - 6));
-                }
-                std::vector<_spe_fp16_> weights(static_cast<size_t>(kw * kNb), static_cast<_spe_fp16_>(0.1f));
-                std::vector<_spe_fp16_> actual(static_cast<size_t>(ow * kCin), static_cast<_spe_fp16_>(0));
-                std::vector<_spe_fp16_> expected(static_cast<size_t>(ow * kCin), static_cast<_spe_fp16_>(0));
-                const _spe_fp16_ *      rows[1] = { input };
+    ForEachBackend([&](auto rvv_tag) {
+        constexpr bool UseRvv = decltype(rvv_tag)::value;
+        RunOnWorker<UseRvv>([&]() {
+            constexpr size_t  kNb  = 32;
+            constexpr int64_t kCin = 32;
+            auto kernel = &ext::scalar::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+            if constexpr (UseRvv) {
+                kernel = &ext::rvv::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+            }
+#endif
+            for (int64_t kw : { int64_t{ 1 }, int64_t{ 7 }, int64_t{ 8 }, int64_t{ 11 }, int64_t{ 21 } }) {
+                for (int64_t pad_l : { int64_t{ 0 }, kw / 2 }) {
+                    const int64_t iw = 24;
+                    const int64_t ow = pad_l == 0 ? (iw - kw + 1) : iw;
+                    auto * input     = reinterpret_cast<_spe_fp16_ *>(static_cast<char *>(mapping) + page) - iw * kCin;
+                    for (int64_t i = 0; i < iw * kCin; ++i) {
+                        input[i] = static_cast<_spe_fp16_>(0.02f * static_cast<float>((i % 13) - 6));
+                    }
+                    std::vector<_spe_fp16_> weights(static_cast<size_t>(kw * kNb), static_cast<_spe_fp16_>(0.1f));
+                    std::vector<_spe_fp16_> actual(static_cast<size_t>(ow * kCin), static_cast<_spe_fp16_>(0));
+                    std::vector<_spe_fp16_> expected(static_cast<size_t>(ow * kCin), static_cast<_spe_fp16_>(0));
+                    const _spe_fp16_ *      rows[1] = { input };
 
-                mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc_common<_spe_fp16_, kNb,
-                                                                            EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
-                    rows, weights.data(), expected.data(), 1, pad_l, pad_l + iw, kCin, kCin, 1, ow, ow * kCin, kCin, 1,
-                    kw, 1, 1, 1, 1, nullptr, nullptr);
-                kernel_ns::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
-                    rows, weights.data(), actual.data(), 1, pad_l, pad_l + iw, kCin, kCin, 1, ow, ow * kCin, kCin, 1,
-                    kw, 1, 1, 1, 1, nullptr, nullptr);
+                    ext::scalar::spe_conv2d_dw_nc_common<_spe_fp16_, kNb, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+                        rows, weights.data(), expected.data(), 1, pad_l, pad_l + iw, kCin, kCin, 1, ow, ow * kCin, kCin,
+                        1, kw, 1, 1, 1, 1, nullptr, nullptr);
+                    kernel(rows, weights.data(), actual.data(), 1, pad_l, pad_l + iw, kCin, kCin, 1, ow, ow * kCin,
+                           kCin, 1, kw, 1, 1, 1, 1, nullptr, nullptr);
 
-                for (size_t i = 0; i < actual.size(); ++i) {
-                    EXPECT_NEAR(static_cast<float>(actual[i]), static_cast<float>(expected[i]), 2e-3f)
-                        << "kw=" << kw << " pad_l=" << pad_l << " i=" << i;
+                    for (size_t i = 0; i < actual.size(); ++i) {
+                        EXPECT_NEAR(static_cast<float>(actual[i]), static_cast<float>(expected[i]), 2e-3f)
+                            << "kw=" << kw << " pad_l=" << pad_l << " i=" << i;
+                    }
                 }
             }
-        }
-    };
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-    spert::Stream stream{ 1 };
-    ASSERT_TRUE(stream.valid());
-    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run_guard(); });
-    ASSERT_TRUE(future.valid());
-    EXPECT_EQ(future.sync(), spert::Status::Ok);
-#else
-    run_guard();
-#endif
+        });
+    });
     EXPECT_EQ(munmap(mapping, 2 * page), 0);
 }
 
-template <typename T, int64_t NB, int KH, int KW, int SH, int SW, int DH, int DW>
+template <typename T, bool UseRvv, int64_t NB, int KH, int KW, int SH, int SW, int DH, int DW>
 void CheckDw7x7PadAndWidthMatrix(const RowTableDtypeParam & p, const std::vector<int64_t> & channel_list) {
     Geometry g;
     g.kh                = KH;
@@ -1344,12 +1440,8 @@ void CheckDw7x7PadAndWidthMatrix(const RowTableDtypeParam & p, const std::vector
     for (int64_t ow : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 3 }, int64_t{ 5 }, int64_t{ 7 }, int64_t{ 8 },
                         int64_t{ 16 }, int64_t{ 32 } }) {
         const int64_t                iw   = (ow - 1) * SW + 1;
-        // H = 8 with oh = 8 (or scaled by SH) exercises top border rows,
-        // interior rows, and bottom border rows in a single call.
         const int64_t                oh   = (SH == 1) ? 8 : 4;
         const int64_t                ih   = (oh - 1) * SH + 1;
-        // Exercise representative channel counts on every width, and the full
-        // tail list on ow in {5, 8, 16, 32} to keep runtime fast while thorough.
         const std::vector<int64_t> & cins = (ow == 5 || ow == 8 || ow == 16 || ow == 32) ?
                                                 channel_list :
                                                 std::vector<int64_t>{ channel_list.front(), channel_list.back() };
@@ -1379,30 +1471,25 @@ void CheckDw7x7PadAndWidthMatrix(const RowTableDtypeParam & p, const std::vector
             const auto exp_lastonly = NaiveDwConv(c, weight, bias, oh, ow, clip, &pad_last_only);
             const auto exp_nobias   = NaiveDwConv(c, weight, {}, oh, ow, nullptr, &pad_nonzero);
 
-            // Non-zero pad must materially change at least one border element.
             if (pad_h > 0 || pad_w > 0) {
                 ASSERT_NE(exp_null, exp_nonzero);
                 ASSERT_NE(exp_null, exp_lastonly);
             }
 
-            // 1) nullptr pad
-            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_null, p.tol, nullptr);
-            // 2) non-null all-zero pad (must take HasNonZero()==false skip path and match nullptr)
-            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_null, p.tol, &pad_zero);
-            // 3) non-null mixed-sign pad (must hoist null-row pad & apply edge-column pad)
-            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_nonzero, p.tol,
-                                                 &pad_nonzero);
-            // 4) non-null pad with ONLY last channel cin-1 non-zero (discriminates VL in HasNonZero)
-            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_lastonly, p.tol,
-                                                 &pad_last_only);
-            // 5) bias == nullptr with non-zero pad and unbounded clip
-            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, {}, nullptr, oh, ow, exp_nobias, p.tol,
-                                                 &pad_nonzero);
+            RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_null, p.tol,
+                                                         nullptr);
+            RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_null, p.tol,
+                                                         &pad_zero);
+            RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_nonzero, p.tol,
+                                                         &pad_nonzero);
+            RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, oh, ow, exp_lastonly, p.tol,
+                                                         &pad_last_only);
+            RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, {}, nullptr, oh, ow, exp_nobias, p.tol,
+                                                         &pad_nonzero);
         }
     }
 
-    // 2. Degenerate boundary cases: simultaneously top+bottom padded short H,
-    //    all-null rows, and empty valid_w span (valid_w_begin == valid_w_end).
+    // 2. Degenerate boundary cases
     const int64_t      cin = channel_list.back();
     std::vector<float> weight(static_cast<size_t>(KH * KW * cin));
     for (size_t i = 0; i < weight.size(); ++i) {
@@ -1415,26 +1502,22 @@ void CheckDw7x7PadAndWidthMatrix(const RowTableDtypeParam & p, const std::vector
     }
     const float clip[2] = { -5.0f, 5.0f };
 
-    // 2a) Short H=3 with top+bottom null rows simultaneously
     {
         WindowCase c        = MakeCase(3, 9, cin, -pad_h, -pad_w, g, cin);
         const auto table    = BuildRows<T>(c, 3, RequiredW(9, g), RowLayout::kWStrided);
         const auto exp_zero = NaiveDwConv(c, weight, bias, 3, 9, clip, nullptr);
         const auto exp_pad  = NaiveDwConv(c, weight, bias, 3, 9, clip, &pad_nonzero);
-        RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 3, 9, exp_zero, p.tol, nullptr);
-        RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 3, 9, exp_pad, p.tol, &pad_nonzero);
+        RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 3, 9, exp_zero, p.tol, nullptr);
+        RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 3, 9, exp_pad, p.tol, &pad_nonzero);
     }
-    // 2b) All-null rows (h0 = -KH - 2)
     {
         WindowCase c        = MakeCase(4, 8, cin, -KH - 2, -pad_w, g, cin);
         const auto table    = BuildRows<T>(c, 2, RequiredW(8, g), RowLayout::kDense);
         const auto exp_zero = NaiveDwConv(c, weight, bias, 2, 8, clip, nullptr);
         const auto exp_pad  = NaiveDwConv(c, weight, bias, 2, 8, clip, &pad_nonzero);
-        RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 8, exp_zero, p.tol, nullptr);
-        RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 8, exp_pad, p.tol, &pad_nonzero);
+        RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 8, exp_zero, p.tol, nullptr);
+        RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 8, exp_pad, p.tol, &pad_nonzero);
     }
-    // 2c) Empty valid_w: past left edge (valid_w_begin == valid_w_end == req_w)
-    //     and past right edge (valid_w_begin == valid_w_end == 0).
     {
         const int64_t req_w = RequiredW(5, g);
         for (int64_t w0 : { -req_w - 2, int64_t{ 6 } }) {
@@ -1443,16 +1526,15 @@ void CheckDw7x7PadAndWidthMatrix(const RowTableDtypeParam & p, const std::vector
             ASSERT_EQ(table.valid_w_begin, table.valid_w_end);
             const auto exp_zero = NaiveDwConv(c, weight, bias, 2, 5, clip, nullptr);
             const auto exp_pad  = NaiveDwConv(c, weight, bias, 2, 5, clip, &pad_nonzero);
-            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 5, exp_zero, p.tol, nullptr);
-            RunDw<T, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 5, exp_pad, p.tol, &pad_nonzero);
+            RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 5, exp_zero, p.tol, nullptr);
+            RunDw<T, UseRvv, NB, KH, KW, SH, SW, DH, DW>(table, c, weight, bias, clip, 2, 5, exp_pad, p.tol,
+                                                         &pad_nonzero);
         }
     }
-    // 2d) Strided concat-like output (ow_stride > cin, oh_stride > ow * ow_stride)
-    //     with sentinels in gaps, exercising sliding-window, dense tail, and edges.
     {
         const int64_t oh_s      = (SH == 1) ? 8 : 4;
         const int64_t ih_s      = (oh_s - 1) * SH + 1;
-        const int64_t ow_s      = 19;  // exercises 8/4-wide slide + dense tail + left/right edges
+        const int64_t ow_s      = 19;
         const int64_t iw_s      = (ow_s - 1) * SW + 1;
         const int64_t ow_stride = cin + 5;
         const int64_t oh_stride = ow_s * ow_stride + 7;
@@ -1475,20 +1557,16 @@ void CheckDw7x7PadAndWidthMatrix(const RowTableDtypeParam & p, const std::vector
 
         const T        sentinel = ToT<T>(-77.5f);
         std::vector<T> actual(static_cast<size_t>(oh_s * oh_stride + 2), sentinel);
-        auto           run = [&] {
-            kernel_ns::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
-                table.rows.data(), w_packed.data(), actual.data() + 1, table.row_count, table.valid_w_begin,
-                table.valid_w_end, table.iw_stride, cin, oh_s, ow_s, oh_stride, ow_stride, &epi, nullptr);
-        };
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-        spert::Stream stream{ 1 };
-        ASSERT_TRUE(stream.valid());
-        auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run(); });
-        ASSERT_TRUE(future.valid());
-        ASSERT_EQ(future.sync(), spert::Status::Ok);
-#else
-        run();
+        auto kernel = &ext::scalar::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+        if constexpr (UseRvv) {
+            kernel = &ext::rvv::spe_conv2d_dw_nc<T, NB, KH, KW, SH, SW, DH, DW, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+        }
 #endif
+        RunOnWorker<UseRvv>([&] {
+            kernel(table.rows.data(), w_packed.data(), actual.data() + 1, table.row_count, table.valid_w_begin,
+                   table.valid_w_end, table.iw_stride, cin, oh_s, ow_s, oh_stride, ow_stride, &epi, nullptr);
+        });
         EXPECT_EQ(static_cast<float>(actual.front()), static_cast<float>(sentinel));
         EXPECT_EQ(static_cast<float>(actual.back()), static_cast<float>(sentinel));
         for (int64_t h = 0; h < oh_s; ++h) {
@@ -1514,60 +1592,64 @@ void CheckDw7x7PadAndWidthMatrix(const RowTableDtypeParam & p, const std::vector
     }
 }
 
-template <typename T> void Dw7x7S1P3ZeroVsNonZeroPadAndSmallWidthsFor(const RowTableDtypeParam & p) {
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-    const auto vlen = spert::backend_info(spert::default_backend()).vlen;
-    if (vlen == 32) {
-        if constexpr (std::is_same_v<T, float>) {
-            const std::vector<int64_t> cins = { 1, 7, 8, 9, 15, 16 };
-            CheckDw7x7PadAndWidthMatrix<T, 16, 7, 7, 1, 1, 1, 1>(p, cins);
-            CheckDw7x7PadAndWidthMatrix<T, 16, 3, 3, 1, 1, 1, 1>(p, { 1, 8, 16 });
-            CheckDw7x7PadAndWidthMatrix<T, 16, 5, 5, 1, 1, 1, 1>(p, { 1, 8, 16 });
-            CheckDw7x7PadAndWidthMatrix<T, 16, 3, 3, 2, 2, 1, 1>(p, { 1, 8, 16 });
+template <typename T, bool UseRvv> void Dw7x7S1P3ZeroVsNonZeroPadAndSmallWidthsFor(const RowTableDtypeParam & p) {
+    if constexpr (UseRvv) {
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+        const auto vlen = spert::backend_info(spert::default_backend()).vlen;
+        if (vlen == 32) {
+            if constexpr (std::is_same_v<T, float>) {
+                const std::vector<int64_t> cins = { 1, 7, 8, 9, 15, 16 };
+                CheckDw7x7PadAndWidthMatrix<T, true, 16, 7, 7, 1, 1, 1, 1>(p, cins);
+                CheckDw7x7PadAndWidthMatrix<T, true, 16, 3, 3, 1, 1, 1, 1>(p, { 1, 8, 16 });
+                CheckDw7x7PadAndWidthMatrix<T, true, 16, 5, 5, 1, 1, 1, 1>(p, { 1, 8, 16 });
+                CheckDw7x7PadAndWidthMatrix<T, true, 16, 3, 3, 2, 2, 1, 1>(p, { 1, 8, 16 });
+            } else {
+                const std::vector<int64_t> cins = { 1, 7, 8, 9, 16, 17, 31, 32 };
+                CheckDw7x7PadAndWidthMatrix<T, true, 32, 7, 7, 1, 1, 1, 1>(p, cins);
+                CheckDw7x7PadAndWidthMatrix<T, true, 32, 3, 3, 1, 1, 1, 1>(p, { 1, 16, 32 });
+                CheckDw7x7PadAndWidthMatrix<T, true, 32, 5, 5, 1, 1, 1, 1>(p, { 1, 16, 32 });
+                CheckDw7x7PadAndWidthMatrix<T, true, 32, 3, 3, 2, 2, 1, 1>(p, { 1, 16, 32 });
+            }
         } else {
-            const std::vector<int64_t> cins = { 1, 7, 8, 9, 16, 17, 31, 32 };
-            CheckDw7x7PadAndWidthMatrix<T, 32, 7, 7, 1, 1, 1, 1>(p, cins);
-            CheckDw7x7PadAndWidthMatrix<T, 32, 3, 3, 1, 1, 1, 1>(p, { 1, 16, 32 });
-            CheckDw7x7PadAndWidthMatrix<T, 32, 5, 5, 1, 1, 1, 1>(p, { 1, 16, 32 });
-            CheckDw7x7PadAndWidthMatrix<T, 32, 3, 3, 2, 2, 1, 1>(p, { 1, 16, 32 });
+            if constexpr (std::is_same_v<T, float>) {
+                const std::vector<int64_t> cins = { 1, 31, 32, 33, 64 };
+                CheckDw7x7PadAndWidthMatrix<T, true, 64, 7, 7, 1, 1, 1, 1>(p, cins);
+                CheckDw7x7PadAndWidthMatrix<T, true, 64, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64 });
+                CheckDw7x7PadAndWidthMatrix<T, true, 64, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64 });
+                CheckDw7x7PadAndWidthMatrix<T, true, 64, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64 });
+            } else {
+                const std::vector<int64_t> cins = { 1, 31, 32, 33, 64, 65, 96, 128 };
+                CheckDw7x7PadAndWidthMatrix<T, true, 128, 7, 7, 1, 1, 1, 1>(p, cins);
+                CheckDw7x7PadAndWidthMatrix<T, true, 128, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
+                CheckDw7x7PadAndWidthMatrix<T, true, 128, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
+                CheckDw7x7PadAndWidthMatrix<T, true, 128, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64, 96, 128 });
+            }
         }
+#endif
     } else {
         if constexpr (std::is_same_v<T, float>) {
             const std::vector<int64_t> cins = { 1, 31, 32, 33, 64 };
-            CheckDw7x7PadAndWidthMatrix<T, 64, 7, 7, 1, 1, 1, 1>(p, cins);
-            CheckDw7x7PadAndWidthMatrix<T, 64, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64 });
-            CheckDw7x7PadAndWidthMatrix<T, 64, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64 });
-            CheckDw7x7PadAndWidthMatrix<T, 64, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64 });
+            CheckDw7x7PadAndWidthMatrix<T, false, 64, 7, 7, 1, 1, 1, 1>(p, cins);
+            CheckDw7x7PadAndWidthMatrix<T, false, 64, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64 });
+            CheckDw7x7PadAndWidthMatrix<T, false, 64, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64 });
+            CheckDw7x7PadAndWidthMatrix<T, false, 64, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64 });
         } else {
             const std::vector<int64_t> cins = { 1, 31, 32, 33, 64, 65, 96, 128 };
-            CheckDw7x7PadAndWidthMatrix<T, 128, 7, 7, 1, 1, 1, 1>(p, cins);
-            CheckDw7x7PadAndWidthMatrix<T, 128, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
-            CheckDw7x7PadAndWidthMatrix<T, 128, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
-            CheckDw7x7PadAndWidthMatrix<T, 128, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64, 96, 128 });
+            CheckDw7x7PadAndWidthMatrix<T, false, 128, 7, 7, 1, 1, 1, 1>(p, cins);
+            CheckDw7x7PadAndWidthMatrix<T, false, 128, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
+            CheckDw7x7PadAndWidthMatrix<T, false, 128, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
+            CheckDw7x7PadAndWidthMatrix<T, false, 128, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64, 96, 128 });
         }
     }
-#else
-    if constexpr (std::is_same_v<T, float>) {
-        const std::vector<int64_t> cins = { 1, 31, 32, 33, 64 };
-        CheckDw7x7PadAndWidthMatrix<T, 64, 7, 7, 1, 1, 1, 1>(p, cins);
-        CheckDw7x7PadAndWidthMatrix<T, 64, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64 });
-        CheckDw7x7PadAndWidthMatrix<T, 64, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64 });
-        CheckDw7x7PadAndWidthMatrix<T, 64, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64 });
-    } else {
-        const std::vector<int64_t> cins = { 1, 31, 32, 33, 64, 65, 96, 128 };
-        CheckDw7x7PadAndWidthMatrix<T, 128, 7, 7, 1, 1, 1, 1>(p, cins);
-        CheckDw7x7PadAndWidthMatrix<T, 128, 3, 3, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
-        CheckDw7x7PadAndWidthMatrix<T, 128, 5, 5, 1, 1, 1, 1>(p, { 1, 32, 64, 96, 128 });
-        CheckDw7x7PadAndWidthMatrix<T, 128, 3, 3, 2, 2, 1, 1>(p, { 1, 32, 64, 96, 128 });
-    }
-#endif
 }
 
-TEST_P(RowTableKernelTest, Dw7x7S1P3ZeroVsNonZeroPadAndSmallWidths) {
+TEST_P(RowTableKernelFullTest, Dw7x7S1P3ZeroVsNonZeroPadAndSmallWidths) {
     ROW_TABLE_TYPED_BODY(Dw7x7S1P3ZeroVsNonZeroPadAndSmallWidthsFor);
 }
 
-template <typename T, size_t NB, size_t K>
+#undef ROW_TABLE_TYPED_BODY
+
+template <typename T, bool UseRvv, size_t NB, size_t K>
 void RunDwGuardPageCheck(char * page_end, int64_t cin, int64_t ow, int64_t pad_w, bool has_null_row) {
     const int64_t iw    = pad_w == 0 ? (ow + static_cast<int64_t>(K) - 1) : ow;
     auto *        input = reinterpret_cast<T *>(page_end) - iw * cin;
@@ -1582,12 +1664,17 @@ void RunDwGuardPageCheck(char * page_end, int64_t cin, int64_t ow, int64_t pad_w
     std::vector<T> actual(static_cast<size_t>(ow * cin), static_cast<T>(0));
     std::vector<T> expected(static_cast<size_t>(ow * cin), static_cast<T>(0));
 
-    mlir::speir::spekernel_ext::scalar::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+    auto kernel = &ext::scalar::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    if constexpr (UseRvv) {
+        kernel = &ext::rvv::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>;
+    }
+#endif
+    ext::scalar::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
         rows, weights.data(), expected.data(), static_cast<int64_t>(K), pad_w, pad_w + iw, cin, cin, 1, ow, ow * cin,
         cin, nullptr, nullptr);
-    kernel_ns::spe_conv2d_dw_nc<T, NB, K, K, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
-        rows, weights.data(), actual.data(), static_cast<int64_t>(K), pad_w, pad_w + iw, cin, cin, 1, ow, ow * cin, cin,
-        nullptr, nullptr);
+    kernel(rows, weights.data(), actual.data(), static_cast<int64_t>(K), pad_w, pad_w + iw, cin, cin, 1, ow, ow * cin,
+           cin, nullptr, nullptr);
 
     const float tol = std::is_same_v<T, float> ? 1e-5f : 5e-3f;
     for (size_t i = 0; i < actual.size(); ++i) {
@@ -1610,47 +1697,63 @@ TEST(RowTableKernelAbiTest, Dw7x7S1SlidingWindowDoesNotReadPastRowAllocation) {
     ASSERT_EQ(mprotect(static_cast<char *>(mapping) + rw_size, page, PROT_NONE), 0);
     char * page_end = static_cast<char *>(mapping) + rw_size;
 
-    auto run_guard = [&]() {
-        for (int64_t ow : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 3 }, int64_t{ 5 }, int64_t{ 7 }, int64_t{ 8 },
-                            int64_t{ 16 }, int64_t{ 32 } }) {
-            for (bool has_null_row : { false, true }) {
-                RunDwGuardPageCheck<float, 16, 7>(page_end, 13, ow, 3, has_null_row);
-                RunDwGuardPageCheck<float, 16, 7>(page_end, 16, ow, 0, has_null_row);
-                RunDwGuardPageCheck<_spe_fp16_, 32, 7>(page_end, 31, ow, 3, has_null_row);
-                RunDwGuardPageCheck<_spe_fp16_, 32, 5>(page_end, 32, ow, 2, has_null_row);
-                RunDwGuardPageCheck<_spe_fp16_, 32, 3>(page_end, 32, ow, 1, has_null_row);
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-                if (spert::backend_info(spert::default_backend()).vlen >= 64) {
-                    RunDwGuardPageCheck<float, 64, 7>(page_end, 33, ow, 3, has_null_row);
-                    RunDwGuardPageCheck<float, 64, 7>(page_end, 64, ow, 0, has_null_row);
-                    RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 64, ow, 3, has_null_row);
-                    RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 97, ow, 3, has_null_row);
-                    RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 128, ow, 3, has_null_row);
-                    RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 128, ow, 0, has_null_row);
-                    RunDwGuardPageCheck<_spe_fp16_, 128, 5>(page_end, 128, ow, 2, has_null_row);
-                    RunDwGuardPageCheck<_spe_fp16_, 128, 3>(page_end, 128, ow, 1, has_null_row);
+    ForEachBackend([&](auto rvv_tag) {
+        constexpr bool UseRvv = decltype(rvv_tag)::value;
+        RunOnWorker<UseRvv>([&]() {
+            for (int64_t ow : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 3 }, int64_t{ 5 }, int64_t{ 7 }, int64_t{ 8 },
+                                int64_t{ 16 }, int64_t{ 32 } }) {
+                for (bool has_null_row : { false, true }) {
+                    RunDwGuardPageCheck<float, UseRvv, 16, 7>(page_end, 13, ow, 3, has_null_row);
+                    RunDwGuardPageCheck<float, UseRvv, 16, 7>(page_end, 16, ow, 0, has_null_row);
+                    RunDwGuardPageCheck<_spe_fp16_, UseRvv, 32, 7>(page_end, 31, ow, 3, has_null_row);
+                    RunDwGuardPageCheck<_spe_fp16_, UseRvv, 32, 5>(page_end, 32, ow, 2, has_null_row);
+                    RunDwGuardPageCheck<_spe_fp16_, UseRvv, 32, 3>(page_end, 32, ow, 1, has_null_row);
+                    if constexpr (UseRvv) {
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+                        if (spert::backend_info(spert::default_backend()).vlen >= 64) {
+                            RunDwGuardPageCheck<float, true, 64, 7>(page_end, 33, ow, 3, has_null_row);
+                            RunDwGuardPageCheck<float, true, 64, 7>(page_end, 64, ow, 0, has_null_row);
+                            RunDwGuardPageCheck<_spe_fp16_, true, 128, 7>(page_end, 64, ow, 3, has_null_row);
+                            RunDwGuardPageCheck<_spe_fp16_, true, 128, 7>(page_end, 97, ow, 3, has_null_row);
+                            RunDwGuardPageCheck<_spe_fp16_, true, 128, 7>(page_end, 128, ow, 3, has_null_row);
+                            RunDwGuardPageCheck<_spe_fp16_, true, 128, 7>(page_end, 128, ow, 0, has_null_row);
+                            RunDwGuardPageCheck<_spe_fp16_, true, 128, 5>(page_end, 128, ow, 2, has_null_row);
+                            RunDwGuardPageCheck<_spe_fp16_, true, 128, 3>(page_end, 128, ow, 1, has_null_row);
+                        }
+#endif
+                    } else {
+                        RunDwGuardPageCheck<float, false, 64, 7>(page_end, 64, ow, 3, has_null_row);
+                        RunDwGuardPageCheck<_spe_fp16_, false, 128, 7>(page_end, 97, ow, 3, has_null_row);
+                        RunDwGuardPageCheck<_spe_fp16_, false, 128, 7>(page_end, 128, ow, 3, has_null_row);
+                    }
                 }
-#else
-                RunDwGuardPageCheck<float, 64, 7>(page_end, 64, ow, 3, has_null_row);
-                RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 97, ow, 3, has_null_row);
-                RunDwGuardPageCheck<_spe_fp16_, 128, 7>(page_end, 128, ow, 3, has_null_row);
-#endif
             }
-        }
-    };
-#if defined(SPINE_KERNEL_EXT_ROW_TABLE_TEST_RVV)
-    spert::Stream stream{ 1 };
-    ASSERT_TRUE(stream.valid());
-    auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { run_guard(); });
-    ASSERT_TRUE(future.valid());
-    EXPECT_EQ(future.sync(), spert::Status::Ok);
-#else
-    run_guard();
-#endif
+        });
+    });
     EXPECT_EQ(munmap(mapping, rw_size + page), 0);
 }
 
-INSTANTIATE_TEST_SUITE_P(F32, RowTableKernelTest, ::testing::Values(kF32));
-INSTANTIATE_TEST_SUITE_P(F16, RowTableKernelTest, ::testing::Values(kF16));
+INSTANTIATE_TEST_SUITE_P(ScalarF32, RowTableKernelTest, ::testing::Values(kScalarF32));
+INSTANTIATE_TEST_SUITE_P(ScalarF16, RowTableKernelTest, ::testing::Values(kScalarF16));
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+INSTANTIATE_TEST_SUITE_P(RvvF32, RowTableKernelTest, ::testing::Values(kRvvF32));
+INSTANTIATE_TEST_SUITE_P(RvvF16, RowTableKernelTest, ::testing::Values(kRvvF16));
+#endif
+
+const RowTableDtypeParam kFullRowTableCases[] = {
+    kScalarF32,
+    kScalarF16,
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+    kRvvF32,
+    kRvvF16,
+#endif
+};
+
+INSTANTIATE_TEST_SUITE_P(Full,
+                         RowTableKernelFullTest,
+                         ::testing::ValuesIn(kFullRowTableCases),
+                         [](const ::testing::TestParamInfo<RowTableDtypeParam> & info) {
+                             return std::string(info.param.rvv ? "Rvv_" : "Scalar_") + info.param.name;
+                         });
 
 }  // namespace
