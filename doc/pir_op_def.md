@@ -204,6 +204,16 @@ MatMul 绑定原节点的结果和来源信息。
 
 ### 导入和构造的实际表示
 
+[推断规则表] 按完整的 `pd_op.*` 名称记录静态推断函数、符号推断函数和构图策略。
+静态推断缺失时返回空类型列表，符号推断缺失时返回 `false`。两者都保留算子本身的参数校验和异常。
+调用方显式提供结果类型时，通用构造器直接保留这些类型。其余情况按下表选择构图路径。
+
+| Build 策略 | 构图时的结果类型 | 示例 |
+| --- | --- | --- |
+| `kMetaFirst` | 先调用静态推断，采用全部返回类型。列表为空时回到通用构造。 | `add`、`dynamic_quantize_linear` |
+| `kViewMeta` | 按需从常量操作数恢复 `shape` 或 `axis`，用局部属性调用静态推断。若有结果，取首个类型。 | `reshape`、`squeeze` |
+| `kGeneric` | 由通用构造器处理结果类型及封装。算子仍可在后续形状推断中调用静态和符号规则。 | `mod`、`split` |
+
 - 张量列表构造形式以 `builtin.combine` 的单个 `VectorType` 值传给 `pd_op.concat`。导入形式可把列表元素直接排成操作数。通用 `pd_op.split` 构造路径返回一个含分段成员的 `VectorType` 值，可用 `builtin.slice` 或 `builtin.split` 读取。导入形式每段一个结果，分段属性为 `split`、`num` 或 `num_outputs`，后者表示向上取整的段长和可能更短的尾段。兼容定义 `pd_op.split_with_num` 的通用构造沿用单结果回退，调用方可指定向量结果类型。 [通用构造] [SpineGraph 导入器] [CINN 兼容改写]
 - 直接构造时，星号参数按声明顺序成为操作数。例如 `pd_op.scale(x, scale, bias)` 显式传值时两个标量都可物化，省略时构造器补标量 `scale=1` 和属性 `bias=0`。用于承载标量的 `pd_op.full` 本身由生成器直接写入 `shape`、`value`、`dtype`、`place` 属性。导入形式可把 `reshape` 的 `shape`、`squeeze` 或 `unsqueeze` 的 `axis` 以及常量归约 `axis` 留在属性里。`reshape` 的 `result_axis_roles` 若显式存在，其长度等于结果秩，每项取 `AxisRole` 枚举之一。空数组描述零秩结果，省略属性表示由分析推导。 [通用构造] [SpineGraph 导入器] [Reshape 轴角色]
 - `pd_op.assign_value` 的 `values` 长度必须为 1 或等于结果元素数。`shape=[]` 产生一个标量，含零长维的形状允许空列表。静态和符号推断可读取一维 INT32/INT64 结果作为参数。编译器把可解析的 view 参数折入属性，把用作数据的结果放进 `pd_op.module_init` 统一物化。TileCompiler 对物化张量沿用各维长度为正的约束。 [字面量读取] [初始化准备]
@@ -327,7 +337,8 @@ PIR 运行时的顶层模块、张量列表和 region 终结操作如下。 [PIR
 [方言注册]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.cc#L21
 [YAML 定义]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/ops.yaml
 [生成器]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/gen_generic_op.py
-[通用构造]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h#L994
+[通用构造]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h#L1027
+[推断规则表]: ../src/paddle/fluid_meta/pir/dialect/operator/interface/infer_rule.cc
 [字面量读取]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h
 [初始化准备]: tile_compiler/frontend_canonicalization.md#preparation-and-runtime-consumers
 [手写通用定义]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/manual_op.h
