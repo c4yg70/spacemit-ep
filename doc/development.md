@@ -34,6 +34,7 @@ EP 使用预编译或已安装的 ONNX Runtime SDK。
 预编译 SDK（`rv64`、`rv64-ohos`、`x86_64`）。如需使用本地自定义 SDK，可将 `ONNXRUNTIME_INSTALL_DIR`
 指向包含 `include` 和 `lib` 的安装目录（支持发行包的平铺头文件及 CMake install 的 `include/onnxruntime` 目录，无需 pkg-config）。
 以下命令均从仓库根目录执行。将 `TOOLCHAIN_ROOT` 设为 RISC-V 工具链根目录，然后初始化子模块。
+如果之前从 GitLab 初始化过 `spine-kernel`，先运行 `git submodule sync -- thirdparty/spine-kernel`，将本地子模块的远端地址更新为 GitHub 地址。
 
 ```bash
 git submodule update --init thirdparty/spine-kernel
@@ -192,7 +193,7 @@ pre-commit run && git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 | 依赖 | 版本 | 来源 | 说明 |
 |------|------|------|------|
 | **onnxruntime** | 1.31.1+spacemit.a0 | FetchContent | 预编译 ONNX Runtime SDK（`cmake/deps.txt`） |
-| **spine-kernel** | 内部 | submodule | SpacemiT 高性能 RVV 内核库 |
+| **spine-kernel** | `main` 分支上锁定的提交 | [GitHub 子模块](https://github.com/spacemit-com/spine-kernel) | SpacemiT 高性能 RVV 内核库 |
 | **spine-runtime** | 0.7.6 | FetchContent | 执行运行时及架构信息，部署时由系统或外部安装提供 |
 | fmt | 11.2.0 | FetchContent | 格式化库 |
 | abseil-cpp | 20250512.0 | FetchContent | Google 基础库 |
