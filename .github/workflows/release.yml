@@ -1,0 +1,52 @@
+name: Build EP Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Package EP (${{ matrix.platform }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x86_64, riscv64, riscv64.ohos]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/build-ep
+        id: sdk
+        with:
+          platform: ${{ matrix.platform }}
+
+      - name: Package the SDK with ONNX Runtime and verify the archive
+        id: package
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SPACEMIT_EP_INSTALL_DIR: ${{ steps.sdk.outputs.install-dir }}
+        run: |
+          set -euo pipefail
+          bash scripts/release-package-spacemit-ort.sh "$PLATFORM" Release
+          package="spacemit-ort.$PLATFORM.$(tr -d '[:space:]' < VERSION_NUMBER)"
+          cd release
+          sha256sum --check "$package.tar.gz.sha256"
+          tar -tzf "$package.tar.gz" "$package/manifest.json" \
+            "$package/lib/libonnxruntime.so" "$package/lib/libonnxruntime_ep_spacemit.so"
+          echo "name=$package" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            release/${{ steps.package.outputs.name }}.tar.gz
+            release/${{ steps.package.outputs.name }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0

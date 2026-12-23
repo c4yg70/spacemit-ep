@@ -271,6 +271,24 @@ job 超时默认不执行 `after_script`，需根据完整矩阵耗时设置 `RU
 
 ## 手动发布 Linux 与 OpenHarmony 包
 
+### GitHub Actions 构建发布包
+
+[Build EP Release](../.github/workflows/release.yml) 仅接受 `workflow_dispatch`。
+工作流合入默认分支后，在 **Actions → Build EP Release → Run workflow** 选择分支并运行。
+也可以通过 [REST API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
+指定包含该工作流的分支或 tag，例如使用有 Actions 写权限的凭据执行
+
+```bash
+gh api --method POST repos/spacemit-com/spacemit-ep/actions/workflows/release.yml/dispatches -f ref=main
+```
+
+每次运行都为 `x86_64`、`riscv64` 和 `riscv64.ohos` 构建包含 ONNX Runtime 的发布包。
+在运行页的 **Artifacts** 下载对应平台的 `spacemit-ort.<平台>.<版本>`，解压后在同一目录执行
+`sha256sum --check *.tar.gz.sha256` 校验压缩包。工作流不会创建 GitHub Release 或上传 Nexus。
+推送分支、推送 tag 和提交 PR 都不会触发打包，常规 [Build EP](../.github/workflows/build.yml) 仍检查 SDK 构建。
+
+### GitLab 构建与上传 Nexus
+
 在 GitLab 的 Run pipeline 页面设置 `BUILD_COMMIT`，指定要发布的 Git 分支、tag 或完整
 commit SHA。web pipeline 将运行 `release-riscv64-linux`、`release-riscv64-ohos` 与
 `release-x86_64-linux`，先获取远端引用和 tag，再检出该版本并分别构建、打包；其中
