@@ -2,7 +2,7 @@ default_language_version:
   python: python3
 
 repos:
-  - repo: https://gitlab.dc.com:8443/ai/pre-commit-hooks.git
+  - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
     hooks:
       - id: check-added-large-files
@@ -11,13 +11,13 @@ repos:
       - id: end-of-file-fixer
       - id: trailing-whitespace
 
-  - repo: https://gitlab.dc.com:8443/ai/mirrors-clang-format.git
+  - repo: https://github.com/pre-commit/mirrors-clang-format
     rev: v19.1.6
     hooks:
       - id: clang-format
         files: '^(include|src|test|tools)/.*\.(c|cc|cpp|h|hpp)$'
 
-  - repo: https://gitlab.dc.com:8443/ai/cmake-format-precommit.git
+  - repo: https://github.com/cheshirekow/cmake-format-precommit
     rev: v0.6.13
     hooks:
       - id: cmake-format
@@ -26,7 +26,7 @@ repos:
         files: '(^|/)(CMakeLists\.txt|.*\.cmake)$'
         exclude: 'cmake/helper_functions\.cmake'
 
-  - repo: https://gitlab.dc.com:8443/ai/shellcheck-py.git
+  - repo: https://github.com/shellcheck-py/shellcheck-py
     rev: v0.10.0.1
     hooks:
       - id: shellcheck
