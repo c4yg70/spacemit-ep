@@ -10,11 +10,12 @@ namespace pir {
 // dense accuracy policy (SPACEMIT_EP_DENSE_ACCURACY_LEVEL=1).
 class AttentionPrecisionPass : public ::pir::Pass {
  public:
-    explicit AttentionPrecisionPass(bool cast_fp32_to_fp16 = false);
+    explicit AttentionPrecisionPass(bool cast_fp32_to_fp16 = false, bool move_casts = false);
     void Run(::pir::Operation * op) override;
 
  private:
     bool cast_fp32_to_fp16_{false};
+    bool move_casts_{false};
 };
-std::unique_ptr<::pir::Pass> CreateAttentionPrecisionPass(bool cast_fp32_to_fp16 = false);
+std::unique_ptr<::pir::Pass> CreateAttentionPrecisionPass(bool cast_fp32_to_fp16 = false, bool move_casts = false);
 }  // namespace pir

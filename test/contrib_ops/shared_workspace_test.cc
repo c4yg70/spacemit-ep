@@ -10,6 +10,7 @@
 #include "spert.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -216,6 +217,103 @@ TEST(SharedAttentionWorkspace, KernelBlockPlanKeepsLargeKvPackedWithoutQuadratic
                   nullptr);
         EXPECT_LT(doubled.worker_bytes, original * 3) << "doubling sequence must not create a full score matrix";
     }
+}
+
+TEST(SharedAttentionWorkspace, CooperativeValuePackingPreservesHeadOrderAndTail) {
+    // More logical tiles than resident workers, a partial K block and a one-row final query group.
+    constexpr int64_t workers = 4, heads = 2, sequence = 129, depth = 8;
+    spert::Stream     stream(spert::default_backend(), 1);
+    ASSERT_TRUE(stream.valid());
+    const auto info  = spert::backend_info();
+    const auto arch  = workspace::DefaultBackendArch();
+    const auto check = [&](int64_t width, bool packed, float scale) {
+        SCOPED_TRACE(::testing::Message() << "Dv=" << width << " packed=" << packed << " scale=" << scale);
+        const auto shape = [&](int64_t d) {
+            return packed ? std::vector<int64_t>{ 1, sequence, heads * d } :
+                            std::vector<int64_t>{ 1, heads, sequence, d };
+        };
+        auto       qshape = shape(depth), vshape = shape(width);
+        const auto view = [](auto & shape) {
+            return ::spacemit::core::MakeTensor(nullptr, Dtype<_Float16>(), shape.size(), shape.data());
+        };
+        DLTensor   inputs[]{ view(qshape), view(qshape), view(vshape) }, output = view(vshape);
+        auto       selection = attention::Select({ heads, 1, 1, scale, 1 }, output.dtype, arch, info.vlen * 8, false);
+        auto       kernels   = *selection.kernels;
+        const auto pack      = kernels.pack_v;
+        ASSERT_TRUE(pack);
+        std::atomic<int> wide_calls{ 0 };
+        kernels.pack_v = [&](void * src, auto off, auto & strides, void * dst, auto out_off, auto & pitches,
+                             auto & size, auto & blocks, void * pad) {
+            if (size[1] == width && size[0] < sequence && !kernels.value_nk_view) {
+                ++wide_calls;
+            }
+            pack(src, off, strides, dst, out_off, pitches, size, blocks, pad);
+        };
+        selection.kernels = &kernels;
+        workspace::Prepared<attention::Context> prepared{};
+        ASSERT_EQ(attention::BindPlan(selection, inputs, 3, &output, 1, true, &prepared), nullptr);
+        const auto plan = attention::PlanCooperative(prepared.context, workers, 16 * 1024);
+        ASSERT_GT(plan.rows, 0) << Inventory(prepared.context);
+        // An unwritten row or column of padding must not look like a valid packed zero.
+        std::vector<uint8_t> memory(plan.shared_bytes + workers * plan.worker_bytes + workspace::kAlignment, 0xa5);
+        auto *               base = memory.data() + workspace::AlignPadding(reinterpret_cast<uintptr_t>(memory.data()));
+        std::vector<_Float16> zeros(heads * sequence * depth), v(heads * sequence * width), y(v.size() + 2, -99);
+        const auto            index = [&](int64_t h, int64_t s, int64_t d) {
+            return ((packed ? s * heads + h : h * sequence + s) * width + d);
+        };
+        for (int64_t h = 0; h < heads; ++h) {
+            for (int64_t s = 0; s < sequence; ++s) {
+                for (int64_t d = 0; d < width; ++d) {
+                    // The row-dependent part sums to zero but makes incorrect shard offsets observable.
+                    v[index(h, s, d)] =
+                        _Float16((h * 3 + d % 7 + (s == sequence - 1 ? 64 : 0)) * .125f + (s - sequence / 2) / 256.f);
+                }
+            }
+        }
+        inputs[0].data = inputs[1].data = zeros.data();
+        inputs[2].data                  = v.data();
+        output.data                     = y.data() + 1;
+        ASSERT_TRUE(LaunchWorkers(stream, workers, [&](spert::Context * ctx) {
+            attention::ForwardCooperative(prepared.context, plan, inputs, 3, &output, *ctx, base,
+                                          base + plan.shared_bytes + ctx->program_id() * plan.worker_bytes);
+        }));
+        const bool wide = kernels.mb == 16 && kernels.nb == 32 && width >= 64 && width <= 160 && scale == 1;
+        EXPECT_EQ(wide_calls.load(), wide ? workers * heads : 0);
+        EXPECT_EQ(float(y.front()), -99);
+        EXPECT_EQ(float(y.back()), -99);
+        if (wide) {
+            // The last head remains in shared V in [panel, sequence block, 32, 8] order.
+            // Uniform scores alone cannot distinguish a permutation of rows.
+            constexpr auto blocks = (sequence + 7) / 8;
+            for (int64_t d = 0; d < (width + 31) / 32 * 32; ++d) {
+                for (int64_t s = 0; s < blocks * 8; ++s) {
+                    const int64_t offset   = ((d / 32 * blocks + s / 8) * 32 + d % 32) * 8 + s % 8;
+                    _Float16      expected = d < width && s < sequence ? v[index(heads - 1, s, d)] : _Float16(0);
+                    ASSERT_EQ(std::memcmp(base + offset * sizeof(expected), &expected, sizeof(expected)), 0)
+                        << "row " << s << " column " << d;
+                }
+            }
+        }
+        // Zero Q/K give uniform probabilities. The last value row must contribute exactly once.
+        for (int64_t h = 0; h < heads; ++h) {
+            for (int64_t s = 0; s < sequence; ++s) {
+                for (int64_t d = 0; d < width; ++d) {
+                    const auto expected = (h * 3 + d % 7 + 64.f / sequence) * .125f * scale;
+                    ASSERT_NEAR(float(y[1 + index(h, s, d)]), expected, .002);
+                }
+            }
+        }
+    };
+    check(72, true, 1);
+    check(64, false, 1);
+    check(63, true, 1);
+    // At most 5 sequence blocks per shard. Five panels fit (12800 of 13056 bytes);
+    // six would fit only on the shorter shards, so every worker must use the fallback.
+    check(97, false, 1);
+    check(128, true, 1);
+    check(160, false, 1);
+    check(161, false, 1);
+    check(72, false, .5f);
 }
 
 TEST(SharedAttentionWorkspace, PackedExtentOverflowFailsInsteadOfSilentlyUsingReference) {

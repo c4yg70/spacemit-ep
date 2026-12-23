@@ -456,6 +456,17 @@ SE 不会吸收 Conv 和 Pool 尾处理中的激活函数。只有当激活属�
 可观察的中间结果及其来源链仍会保留。
 数值计算的 lowering 和准备数据的生命周期见 [op_strategy.md](op_strategy.md#pd_opse_module-prepared-attention-and-tiled-multiply)。
 
+## 保留换轴时的精度转换
+
+在 Default 的 FP32 Attention 降精度路径中，`AttentionPrecisionPass` 独立检查 Q、K、V 和输出。
+仅当换轴可直接表示为一次单轴移动，且保留长度大于 1 的连续末维时，输入在换轴前转为 FP16，输出在换轴后恢复 FP32。
+移动末轴的矩阵转置、末维为 1 或需要多步分解的置换均停止遍历。多步分解可能在中间步骤移动末轴。
+换轴与 Attention 之间可以有静态 Squeeze、Unsqueeze 或仅改变单例轴的 Reshape。没有符合条件的换轴时保持原有的转换位置。
+
+仅当中间值没有其他消费者且未导出时才移动。遇到算术、动态形状、未证明的视图或可观察的边界时停止。
+例如 K 上的 FP32 标量乘法仍在转换前执行。最终换轴的外部消费者与图输出都接收恢复后的 FP32 值。
+掩码继续使用原来的共享转换，闭合 QDQ 路径和模型已有的 Cast 保持原有处理。
+
 ## 四维加性掩码注意力
 
 现有 Attention 融合变换将私有的四维浮点 `QK -> [scale] -> Add -> Softmax -> PV` 核心子图识别为 `pd_op.attention`，第四个输入为 `attention_mask`。
