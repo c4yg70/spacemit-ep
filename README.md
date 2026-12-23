@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="doc/assets/spacemit-ep.svg" width="96" height="96" alt="SpacemiT EP">
+</p>
+
 <h1 align="center">SpacemiT-ExecutionProvider</h1>
 
 <p align="center">
