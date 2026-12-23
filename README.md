@@ -6,7 +6,7 @@
   <p><strong>面向 SpacemiT RISC-V AI 芯片的推理加速插件集成</strong></p>
 
   <p>
-    <a href="VERSION_NUMBER"><img src="https://img.shields.io/badge/version-2.1.0--a3-blue" alt="Version 2.1.0-a3"></a>
+    <a href="https://github.com/spacemit-com/spacemit-ep/tags"><img src="https://img.shields.io/github/v/tag/spacemit-com/spacemit-ep?sort=date&amp;include_prereleases&amp;label=version&amp;color=blue" alt="Latest GitHub tag"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
     <a href="doc/Release_README.md"><img src="https://img.shields.io/badge/ONNX%20Runtime-%3E%3D1.31.1-purple" alt="ONNX Runtime >= 1.31.1"></a>
     <a href="doc/configuration_reference.md#常用-provider-options"><img src="https://img.shields.io/badge/RISC--V-K1%20%2F%20K3-orange?logo=riscv&amp;logoColor=white" alt="RISC-V K1 / K3"></a>
