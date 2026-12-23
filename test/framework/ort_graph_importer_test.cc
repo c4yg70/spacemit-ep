@@ -235,6 +235,28 @@ class OrtGraphImportTest : public testing::Test {
         return raw;
     }
 
+    void ExpectSingleNodeAdmissionAcrossBackends(const ImportNode * node) {
+        OrtEpApi ep_api{};
+        ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                      size_t count,
+                                                      const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+            auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+            claimed.insert(claimed.end(), selected, selected + count);
+            return nullptr;
+        };
+        for (const auto * backend : { "default", "tile_compiler" }) {
+            SCOPED_TRACE(backend);
+            SpaceMITExecutionProviderInfo info({
+                { "SPACEMIT_EP_IMPL_BACKEND", backend }
+            });
+            SpacemitEp                    provider(api, ep_api, info);
+            std::vector<const OrtNode *>  claimed;
+            CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                            reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+            EXPECT_EQ(claimed, std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(node) });
+        }
+    }
+
     frontend::OrtGraphImportResult Import() {
         frontend::OrtGraphImportResult result;
         CheckApi(frontend::OrtGraphImporter::Import(api, *reinterpret_cast<const OrtGraph *>(&graph), result));
@@ -251,24 +273,32 @@ TEST_F(OrtGraphImportTest, UnionAdmissionDoesNotDependOnSelectedBackend) {
     auto * equal  = Node(0, { x, y }, { result });
     equal->op     = "Equal";
     equal->name   = "equal";
-    OrtEpApi ep_api{};
-    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
-                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
-        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
-        claimed.insert(claimed.end(), selected, selected + count);
+    ExpectSingleNodeAdmissionAcrossBackends(equal);
+}
+
+TEST_F(OrtGraphImportTest, DeformConvUsesDefaultAdmissionAcrossBackends) {
+    api.Graph_GetOperatorSets = [](const OrtGraph *, const char ** domains, int64_t * versions,
+                                   size_t) noexcept -> OrtStatus * {
+        domains[0]  = "";
+        versions[0] = 22;
         return nullptr;
     };
-    for (const auto * backend : { "default", "tile_compiler" }) {
-        SCOPED_TRACE(backend);
-        SpaceMITExecutionProviderInfo info({
-            { "SPACEMIT_EP_IMPL_BACKEND", backend }
-        });
-        SpacemitEp                    provider(api, ep_api, info);
-        std::vector<const OrtNode *>  claimed;
-        CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
-                                        reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
-        EXPECT_EQ(claimed, std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(equal) });
-    }
+    auto *      x      = Value("x", { 1, 1, 2, 2 });
+    auto *      w      = Value("w", { 1, 1, 1, 1 });
+    auto *      offset = Value("offset", { 1, 2, 2, 2 });
+    auto *      y      = Value("y", { 1, 1, 2, 2 });
+    const float weight = 1.f;
+    TypedInitializer(*w, { 1, 1, 1, 1 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &weight, sizeof(weight), true);
+    graph.inputs       = { x, offset };
+    graph.initializers = { w };
+    graph.outputs      = { y };
+    auto * conv        = Node(0, { x, w, offset }, { y });
+    conv->op           = "DeformConv";
+    conv->name         = "deform";
+    conv->version      = 22;
+
+    // TileCompiler rejects this node at Compile, after the common partitioning step.
+    ExpectSingleNodeAdmissionAcrossBackends(conv);
 }
 
 TEST_F(OrtGraphImportTest, DefaultUnsupportedNodesFallBackInGetCapability) {

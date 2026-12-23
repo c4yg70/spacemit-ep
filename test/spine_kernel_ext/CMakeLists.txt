@@ -9,6 +9,18 @@ set(SPINE_KERNEL_EXT_TEST_INCLUDES
     ${SPINE_KERNEL_SRC_DIR}/utils
     ${SPERT_INCLUDE_DIR})
 
+set(DEFORM_PACK_TEST spacemit_spekernel_ext_deform_pack_unit_test)
+add_executable(${DEFORM_PACK_TEST} spe_deform_im2col_pack_2d_test.cc)
+target_include_directories(${DEFORM_PACK_TEST}
+                           PRIVATE ${SPINE_KERNEL_EXT_TEST_INCLUDES})
+target_compile_features(${DEFORM_PACK_TEST} PRIVATE cxx_std_17)
+target_link_libraries(${DEFORM_PACK_TEST} PRIVATE spacemit_core
+                                                  GTest::gtest_main)
+if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)
+  target_compile_definitions(${DEFORM_PACK_TEST} PRIVATE DEFORM_PACK_RVV=1)
+endif()
+add_test(NAME ${DEFORM_PACK_TEST} COMMAND ${DEFORM_PACK_TEST})
+
 set(SPINE_KERNEL_EXT_NORMALIZATION_TEST
     spacemit_spekernel_ext_normalization_unit_test)
 add_executable(${SPINE_KERNEL_EXT_NORMALIZATION_TEST} spe_norm_nc_test.cc)

@@ -19,6 +19,14 @@
 
 namespace mlir::speir::spekernel_ext {
 
+// One NHWC image and its NHWC (dy, dx) maps. Spatial pitches are in bytes.
+// The caller validates geometry and reserves [ceil(K/KB), MB, KB] for 0 < rows <= MB.
+struct DeformPack2D {
+    int64_t ih, iw, channels, ow;
+    int64_t kh, kw, sh, sw, dh, dw, pad_top, pad_left;
+    int64_t x_h_bytes, x_w_bytes, offset_h_bytes, offset_w_bytes;
+};
+
 // The reduction axis is always N. NC reduces the rows of [N,C], CN
 // reduces the columns of [C,N]. Both accept (c, n) in that order and write
 // c results. Offsets and strides are bytes. out_stride[0] steps results.
@@ -101,6 +109,14 @@ enum class spe_bitwise_op : int64_t {
 }  // namespace mlir::speir::spekernel_ext
 
 namespace mlir::speir::spekernel_ext::scalar {
+
+template <typename T, int MB, int KB>
+void spe_deform_im2col_pack_2d(const T *            image,
+                               const T *            offsets,
+                               const DeformPack2D & geometry,
+                               int64_t              first_pixel,
+                               int64_t              rows,
+                               T *                  packed_a);
 
 template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
 void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
@@ -1052,6 +1068,14 @@ void spe_layernorm_quantize_nc(void *  in,
 }  // namespace mlir::speir::spekernel_ext::scalar
 
 namespace mlir::speir::spekernel_ext::rvv {
+
+template <typename T, int MB, int KB>
+void spe_deform_im2col_pack_2d(const T *            image,
+                               const T *            offsets,
+                               const DeformPack2D & geometry,
+                               int64_t              first_pixel,
+                               int64_t              rows,
+                               T *                  packed_a);
 
 template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
 void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),

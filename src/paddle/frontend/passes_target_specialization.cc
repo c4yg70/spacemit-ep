@@ -142,6 +142,7 @@ TargetSpecializationOptions DefaultSpecializationOptions(bool disable_float16_ep
     policy.real_conv_transpose_output = true;
     policy.dynamic_zero_point = true;
     policy.fp32_conv_reduction = true;
+    policy.deform_conv2d = dialect::ir::OpSpecializationPolicy::DeformConvPlan::kNative;
     policy.matmul.promote_vectors = true;
     policy.matmul.prepacked_transpose_a = true;
     policy.matmul.require_fixed_positive_rhs = true;

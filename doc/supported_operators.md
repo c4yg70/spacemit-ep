@@ -68,6 +68,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `ConvTranspose` | 1D/2D/3D 同型 FP16/FP32（支持动态 batch 和空间维），IO[spatial] 权重为不可变 initializer 或通过验证的常量 DQ，可带同型通道 bias。支持合法分组、膨胀、非对称填充、`output_padding` 和 `output_shape`，可融合符合条件的对称 INT8 QDQ。 | FP16/FP32，仅静态二维、执行时 NHWC。常量 IOHW 权重（允许全常量标准 DQ）与可选同型通道偏置。支持可解析的 group、dilation、非对称 padding、`output_padding` 和 `output_shape`，受 TCM 预算约束。符合条件的对称 有符号 INT8 QDQ 可融合。 |
 | `Cos` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
 | `Cosh` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
+| `DeformConv` | 标准域 opset 19 起，二维静态正尺寸，X、W、offset、可选 bias 和 Y 同型 FP16/FP32。常量 OIHW 权重和常量 bias，group=offset_group=1，未传入 mask。支持非对称零填充、步长和膨胀。offset 形状为 [B,2·KH·KW,OH,OW]，按 (dy,dx) 交替。FP16 精度见[配置参考](configuration_reference.md)。 | — |
 | `DepthToSpace` | 静态正四维，输入输出同型 FP16/FP32、INT8/UINT8 或 INT32。DCR/CRD，通道能被 `blocksize²` 整除，输出形状匹配。标准域按 NCHW，ORT 内部 NHWC 变体按 NHWC。 | FP16/FP32、INT8/UINT8、INT32 同型。静态正尺寸四维 NCHW，`blocksize>0` 且通道数可被其平方整除。支持 DCR（默认）/CRD。 |
 | `DequantizeLinear` | INT8/UINT8→FP16/FP32 或 INT16/INT32→FP32。支持不可变 FP16/FP32 scale 与可选同整数类型 zero point（逐张量或显式轴逐通道），并支持运行时标量（`{}` 或 `[1]`）scale/zero point（含 `DynamicQuantizeLinear → DequantizeLinear` 组合），遵循 opset 23+ 的 `output_dtype`。 | INT8 或不可变 INT32 数据，常量 FP32 scale，zero point 为同整数 dtype 常量或隐式零。支持标量和显式 `axis` 匹配静态轴长的向量，禁止 blocked。FP32 输出，合法 FP16 结果经 FP32 DQ 后 Cast（ONNX DQ23 起须显式匹配 `output_dtype`）。 |
 | `Div` | FP16/FP32、INT32/INT64 同型，按尾轴进行多向广播。浮点路径可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持右对齐广播，维度角色须兼容。量化图中的计算保留浮点路径。 |

@@ -1862,6 +1862,61 @@ bool ResolveWhere(const ::spacemit::framework::SpineNode & node) {
     return MatchesBroadcastOutput(node);
 }
 
+bool ResolveDeformConv(const ::spacemit::framework::SpineNode & node,
+                       const ::spacemit::framework::SpineGraph & graph,
+                       ::common::DeformConvGeometry * geometry) {
+    if ((!node.OpDomain().empty() && node.OpDomain() != ::spacemit::framework::kOnnxDomainAlias) ||
+        (node.SinceVersion() > 0 && node.SinceVersion() < 19) || node.InputCount() < 3 || node.InputCount() > 5 ||
+        node.OutputCount() != 1 || !node.OutputPtr(0) || !node.Output(0).Exists()) {
+        return false;
+    }
+    const auto present = [&](size_t i) {
+        return i < node.InputCount() && node.InputPtr(i) && node.Input(i).Exists();
+    };
+    if (!present(0) || !present(1) || !present(2) || present(4) ||
+        !graph.IsConstantInitializer(node.Input(1).Name())) {
+        return false;
+    }
+    const auto dtype = DTypeForCapability(node.Input(0));
+    if ((dtype != ::spacemit::core::dtype::kFloat16 && dtype != ::spacemit::core::dtype::kFloat32) ||
+        DTypeForCapability(node.Input(1)) != dtype || DTypeForCapability(node.Input(2)) != dtype ||
+        DTypeForCapability(node.Output(0)) != dtype) {
+        return false;
+    }
+    const auto x = node.Input(0).Dim(), w = node.Input(1).Dim();
+    if (x.size() != 4 || w.size() != 4 || w[1] != x[1] ||
+        (present(3) && (!graph.IsConstantInitializer(node.Input(3).Name()) ||
+                        DTypeForCapability(node.Input(3)) != dtype ||
+                        node.Input(3).Dim() != std::vector<int64_t>{ w[0] }))) {
+        return false;
+    }
+    ::common::DeformConvGeometry cfg;
+    cfg.kernel = { w[2], w[3] };
+    for (const auto & [name, attr] : node.Attributes()) {
+        if (name == "group" || name == "offset_group") {
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::INT || attr.i() != 1) return false;
+            continue;
+        }
+        if (attr.type() != ONNX_NAMESPACE::AttributeProto::INTS) return false;
+        const std::vector<int64_t> values(attr.ints().begin(), attr.ints().end());
+        if (name == "kernel_shape") {
+            if (values != cfg.kernel) return false;
+        } else if (name == "strides") {
+            cfg.strides = values;
+        } else if (name == "pads") {
+            cfg.pads = values;
+        } else if (name == "dilations") {
+            cfg.dilations = values;
+        } else {
+            return false;
+        }
+    }
+    const auto expected = cfg.Output(x, node.Input(2).Dim(), w[0], false);
+    if (expected.empty() || node.Output(0).Dim() != expected) return false;
+    if (geometry) *geometry = std::move(cfg);
+    return true;
+}
+
 // GridSample
 
 bool ResolveGridSample(const ::spacemit::framework::SpineNode & node, GridSampleConfig * config, bool require_static) {

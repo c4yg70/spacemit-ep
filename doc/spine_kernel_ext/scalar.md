@@ -1,5 +1,9 @@
 通用内核的标量参考实现
 
+[`spe_deform_im2col_pack_2d`](../okf-helper/references/nn.md#spe_deform_im2col_pack_2d)
+按输出像素和采样点计算四邻双线性权重，以 FP32 累加后写入 A。K 维以通道为最内轴，
+不同采样点可以共享同一 KB 块。支持 FP16 M8/M16 和 FP32 M8，KB 均为 8。
+
 QDQ 使用有符号 i8 边界和 f32 量化参数。
 
 - 逐张量 Q/DQ、二元和一元量化以及浮点一元算子使用二维扩展。逐轴 Q/DQ 沿用公开的 spekernel API。

@@ -173,6 +173,7 @@ bool        IsSpeIm2col2dNcSpecialized(int dtype, int kh, int kw, int sh, int sw
 // the reference -- doc/benchmark.md).
 SpeKernelNs SelectSpeIm2col2dNcCommonNs(SpeKernelTarget arch, int dtype);
 // Exact {1,2,4,8}-byte x {INT32,INT64} Gather instances; RVV when target capabilities allow.
+SpeKernelNs SelectSpeDeformIm2colPack2dNs(SpeKernelTarget target, int dtype, int mb, int kb, int64_t channels);
 SpeKernelNs SelectSpeGatherNs(SpeKernelTarget target, int element_bytes, int index_dtype);
 SpeKernelNs SelectSpeWhere1dNs(SpeKernelTarget target, int element_bytes);
 SpeKernelNs SelectSpeTileCpyNcNs(SpeKernelTarget arch, int dtype, int rank);

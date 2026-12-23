@@ -98,6 +98,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_conv2d_transpose_mmt4d_pack_weight` / `spe_conv2d_transpose_finalize` | `spekernel_ext` | `stable`，显式 FP16/FP32 实例，打包还支持 INT8 NB32/KB16/false | scalar/RVV 按采样点打包 IOHW 权重，使用 FP32 加偏置、截断和写回 | [ConvTranspose](convtranspose.md) |
 | `spe_im2col_2d_nc<T,kh,kw,sh,sw>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable` | RVV 几何特化、scalar 参考 | [nn](nn.md#spe_im2col_2d_nc) |
 | `spe_im2col_pack_2d<1,1,8,8,KH,KW,2,2,1,1>` | `spekernel` | 3x4 和 6x6 均有显式 scalar/RVV 实例 | RVV 以运行时 VL 按字节打包带填充的 NHWC 窗口，scalar 处理 K/M 尾块 | [nn](nn.md#public-narrow-fused-im2col-pack) |
+| `spe_deform_im2col_pack_2d<T,MB,8>` | `spekernel_ext` | `stable`，scalar、RVV，FP16 M8/M16、FP32 M8。融合像素坐标采样与 A 打包 | [nn](nn.md#spe_deform_im2col_pack_2d) |
 | `spe_im2col_2d_nc_common<T>` | `spekernel_ext` | `stable` | 通用几何形式。按架构选中 RVV 时，K=S 的速度为原来的 1.5~1.95x，其余几何配置慢约 10% | [nn](nn.md#spe_im2col_2d_nc_common) |
 | `spe_conv2d_dw_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | 已列出的 scalar 参考实现和 RVV 特化为 `stable`（K1/K3 实测） | fp32/fp16/i8 使用 NB16/32/64/128，RVV 上受 LMUL=2 限制。共六种几何配置，包括 7x7/s1 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
 | `spe_conv2d_dw_nc_common<T,NB,epilogue>` | `spekernel_ext` | scalar 参考实现和 RVV 通用几何实现为 `stable`（K3 实测） | fp32/fp16/i8 使用 NB16/32/64/128，RVV 上受 LMUL=2 限制。运行时指定 kh/kw/sh/sw/dh/dw，支持任意膨胀率和非对称几何配置 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |

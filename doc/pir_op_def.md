@@ -1,6 +1,6 @@
 # PIR 算子定义
 
-本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **196 个 `pd_op.*`**。其中 **149** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
+本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **202 个 `pd_op.*`**。其中 **153** 个由 `ops.yaml` 生成，**44** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
 `SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
 
@@ -159,6 +159,8 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.gather_elements` | `x, index` → `out` | `axis: int64_t = 0` | 与输入同秩的逐元素索引采集：在 `axis` 维用 `index` 对应位置的值（支持负索引）替换坐标，输出形状与 `index` 相同。 |
 | `pd_op.gather_nd` | `x, index` → `out` | 无 | 由 `index` 最后一维的坐标组索引输入切片。 |
 | `pd_op.scatter_nd` | `x, index, updates` → `out` | 无 | 把 `updates` 写到 `index` 指定的输入位置。 |
+| `pd_op.deform_conv2d` | `x, filter, offset, bias` → `out` | `kernel_size, strides, paddings, dilations, data_format` | Default 二维可变形卷积。X、offset、Y 采用 NHWC，常量 filter 采用 OIHW，bias 统一为 FP32 向量，省略时补零。padding 按上、左、下、右排列。 |
+| `pd_op.deform_conv2d_mmt4d` | `x, packed_filter, offset, bias` → `out` | 上述几何及 `logical_weight_shape, mb, nb, kb, perm_inner` | 专化时保留原 OIHW 形状。预打包权重的末两轴由 perm_inner 决定。运行期按输出位置分块，将双线性采样值直接写入 MMT4D 左矩阵。 |
 | `pd_op.grid_sample` | `x, grid` → `out` | `mode: str = "bilinear"`, `padding_mode: str = "zeros"`, `align_corners: bool = true`, `data_format: str = "NCHW"` | 二维双线性或最近邻采样。X 和 out 同为 NCHW 或 NHWC，out 的批次、通道和类型取自 X，高宽取自 `grid[N,Hout,Wout,2]`。网格尾轴为 (x,y)。ONNX 导入显式写入其缺省值 `align_corners=false`。 |
 | `pd_op.depth_to_space` | `x` → `out` | `blocksize: int64_t`, `mode: str = "DCR"`, `data_format: str = "NCHW"`, `out_shape: int64_t[] = {}` | 按 `blocksize` 把通道数据重排到两个空间轴，排列由 `mode` 选择。 |
 | `pd_op.resize1d` | `x` → `out` | `out_shape: int64_t[]`, `data_format: str = "NWC"`, `mode: str = "nearest"`, `coordinate_transformation_mode: str = "half_pixel"`, `nearest_mode: str = "round_prefer_floor"` | 在一维空间轴上重采样，目标尺寸来自 `out_shape`。 |

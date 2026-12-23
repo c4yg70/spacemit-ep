@@ -4,6 +4,7 @@
 
 #include "framework/spine_graph.h"
 #include "paddle/common/conv_transpose_geometry.h"
+#include "paddle/common/deform_conv_geometry.h"
 #include "paddle/phi_meta/common/scalar.h"
 
 #include <cstdint>
@@ -129,6 +130,10 @@ bool ResolveCompare(const ::spacemit::framework::SpineNode & node);
 bool IsLogicalOp(const std::string & op_type);
 bool ResolveLogical(const ::spacemit::framework::SpineNode & node);
 bool ResolveWhere(const ::spacemit::framework::SpineNode & node);
+
+bool ResolveDeformConv(const ::spacemit::framework::SpineNode & node,
+                       const ::spacemit::framework::SpineGraph & graph,
+                       ::common::DeformConvGeometry * geometry = nullptr);
 
 // GridSample
 

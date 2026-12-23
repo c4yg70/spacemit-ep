@@ -132,6 +132,13 @@ RVV 将 DQ 与 FP32 矩累加融合，将仿射变换与 Q 融合，共遍历通
 
 `spe_dequantize_2d<int8_t,_spe_fp16_>` 使用 FP32 缩放系数和独立的字节行距，直接写入 FP16，无需 FP32 中间张量或 Cast。
 
+## DeformConv 采样打包
+
+[`spe_deform_im2col_pack_2d`](../okf-helper/references/nn.md#spe_deform_im2col_pack_2d)
+在通道数是 8 的倍数时沿 C 用运行时 VL 连续加载。向量以 FP32 累加，按 KB=8 分段索引写入 A。
+每段以当前采样点和通道片段为基址，16 位索引只表示该向量内部的字节偏移。
+通道不对齐时使用 scalar 实现。
+
 ## ConvTranspose 与打包
 
 - `spe_col2im_2d_nc<in_type,out_type,...>` 覆盖 K2S2、K3S3、K4S4、K8S8、K1X4S1X1 和 K1X8S1X8。
