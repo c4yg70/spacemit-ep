@@ -1043,7 +1043,8 @@ bool ResolveReduction(const ::spacemit::framework::SpineNode &  node,
                       ReductionConfig *                         config,
                       const ::spacemit::framework::SpineGraph * graph,
                       const std::vector<int64_t> *              axes_payload) {
-    if (node.OpType() != "ReduceMean" && node.OpType() != "ReduceMax" && node.OpType() != "ReduceSum") {
+    if (node.OpType() != "ReduceMean" && node.OpType() != "ReduceMax" && node.OpType() != "ReduceSum" &&
+        node.OpType() != "ReduceL2") {
         return false;
     }
     if (node.InputCount() < 1 || node.InputCount() > 2 || node.OutputCount() != 1 || !node.InputPtr(0) ||

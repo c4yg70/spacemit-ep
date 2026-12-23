@@ -87,6 +87,7 @@ std::unordered_map<std::string, OperatorSpec> BuiltinOperators() {
         { "pd_op.attention",                          { &SingleOutput<CreateAttentionDispatch> }                                     },
         { "pd_op.swin_attention",                     { &SingleOutput<CreateAttentionDispatch> }                                     },
         { "pd_op.mean",                               { &SameTypeOutput<CreateReduceDispatch> }                                      },
+        { "pd_op.reduce_l2",                          { &SameTypeOutput<CreateReduceDispatch> }                                      },
         { "pd_op.sum",                                { &SameTypeOutput<CreateReduceDispatch> }                                      },
         { "pd_op.max",                                { &SameTypeOutput<CreateReduceDispatch> }                                      },
         { "pd_op.argmax",                             { &SingleOutput<CreateArgReduceDispatch> }                                     },

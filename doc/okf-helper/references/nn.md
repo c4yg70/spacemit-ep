@@ -988,6 +988,8 @@ void spe_reduce_quantize_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
 
 **普通归约**包含 `spe_reduce_{nc,cn}<T, T, op>`，其中 `op` 为 `ReduceSum`、`ReduceMean`、`ReduceMin` 或 `ReduceMax`。四种操作均支持 F16、F32、F64 以及有符号和无符号 8/16/32/64 位整数。内轴连续，输入行跨度按 `in_stride[0]`，输出连续。整数 Sum 按元素位宽取模。整数 Mean 在足够宽的累加器中求和后向零截断。浮点 Min/Max 以数据作初值，单侧 NaN 取数值，全 NaN 输出 NaN。浮点 Sum/Mean 的标量参考用 double 累加，RVV 对 F16 使用 F32 累加，向量归约顺序可能带来舍入差异。
 
+`ReduceL2` 也使用上述普通归约接口，仅支持 F16→F16 和 F32→F32。沿 N 归约输出 C 个范数，NC 的每列或 CN 的每行独立计算。每 256 项以内用 F32 累加平方和，块间以 F64 合并以降低长轴舍入误差，最终以 F32 开方并转换到输出类型。调用方无需提供工作区。扩展核的 N 表示归约轴，与公共 `spe_reduce_L2_nc` 和 `spe_reduce_L2_cn` 中的 C 对应。
+
 **量化归约**包含 `spe_reduce_quantize_{nc,cn}<I, O, op>`，其中 `op` 为 `ReduceMean` 或 `ReduceSum`。输入为 I8，输出 I8。`ReduceMean` 另支持 F16、F32 输出。先完整累加，减 `n * in_zero_point`，`ReduceMean` 再计入除数 n。输出 I8 时将输入 scale、除数和输出 scale 合并后乘以中心化的和，按最近偶数舍入，再加输出零点并饱和。实数输出忽略输出编码。编码 scale 为有限正数，零点在 I8 范围内。必须满足 `255*n <= INT64_MAX`。通用正步长或较长归约由标量 I64 处理，RVV 要求连续内轴、连续输出和 `255*n <= INT32_MAX`。
 
 当 `c == 1` 且 `in_stride[0] == sizeof(in_type)` 时，NC 的单列在内存中等价于 CN 的单行。普通归约在核内复用 CN 计算。量化归约沿用原有向量化条件和标量回退，符合条件时 RVV 复用 CN。浮点求和与平均的累加顺序及舍入可能随之变化。

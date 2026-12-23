@@ -35,7 +35,7 @@ template <typename T> void ExpectValue(T actual, T expected, bool exact, int64_t
         } else if (exact || std::isinf(e)) {
             EXPECT_EQ(a, e) << "channel=" << ci;
         } else {
-            // Only floating sums and means permit reordering and rounding.
+            // Floating sums, means and L2 norms permit reordering and rounding.
             const double tol = std::is_same_v<T, double> ? 1e-12 : std::is_same_v<T, float> ? 1e-5 : 5e-3;
             EXPECT_NEAR(a, e, tol * std::max(1.0, std::abs(e))) << "channel=" << ci;
         }
@@ -48,15 +48,21 @@ template <typename T> void CheckReductions(const std::vector<T> & samples, int64
     SCOPED_TRACE(::testing::Message() << "c=" << c << " n=" << n << " bytes=" << sizeof(T)
                                       << " signed=" << std::is_signed_v<T>);
     ASSERT_EQ(samples.size(), c * n);
-    std::vector<T> sums(c), means(c), minima(c), maxima(c);
+    constexpr bool has_l2 = std::is_same_v<T, float> || std::is_same_v<T, _spe_fp16_>;
+    std::vector<T> sums(c), means(c), minima(c), maxima(c), norms(c);
     for (int64_t ci = 0; ci < c; ++ci) {
-        const T * row = samples.data() + ci * n;
-        using Acc     = std::conditional_t<std::is_integral_v<T>, __int128, double>;
-        Acc sum       = 0;
-        T   lo        = row[0];
-        T   hi        = row[0];
+        const T * row  = samples.data() + ci * n;
+        using Acc      = std::conditional_t<std::is_integral_v<T>, __int128, double>;
+        Acc    sum     = 0;
+        double squares = 0;
+        T      lo      = row[0];
+        T      hi      = row[0];
         for (int64_t ni = 0; ni < n; ++ni) {
             sum += static_cast<Acc>(row[ni]);
+            if constexpr (has_l2) {
+                const double x = static_cast<double>(row[ni]);
+                squares += x * x;
+            }
             if constexpr (std::is_integral_v<T>) {
                 lo = std::min(lo, row[ni]);
                 hi = std::max(hi, row[ni]);
@@ -67,8 +73,11 @@ template <typename T> void CheckReductions(const std::vector<T> & samples, int64
         }
         // Only Sum wraps to the destination width. Mean divides the exact
         // integer sum once, including for signed values with a remainder.
-        sums[ci]   = static_cast<T>(sum);
-        means[ci]  = static_cast<T>(sum / n);
+        sums[ci]  = static_cast<T>(sum);
+        means[ci] = static_cast<T>(sum / n);
+        if constexpr (has_l2) {
+            norms[ci] = static_cast<T>(std::sqrt(squares));
+        }
         minima[ci] = lo;
         maxima[ci] = hi;
     }
@@ -98,10 +107,13 @@ template <typename T> void CheckReductions(const std::vector<T> & samples, int64
             }
         };
 
-#define CHECK_KERNELS(ARCH, LAYOUT)                                                                            \
-    run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceSum>, sums, false, #ARCH "_sum_" #LAYOUT);   \
-    run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMean>, means, false, #ARCH "_avg_" #LAYOUT); \
-    run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMin>, minima, true, #ARCH "_min_" #LAYOUT);  \
+#define CHECK_KERNELS(ARCH, LAYOUT)                                                                             \
+    if constexpr (has_l2) {                                                                                     \
+        run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceL2>, norms, false, #ARCH "_l2_" #LAYOUT); \
+    }                                                                                                           \
+    run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceSum>, sums, false, #ARCH "_sum_" #LAYOUT);    \
+    run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMean>, means, false, #ARCH "_avg_" #LAYOUT);  \
+    run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMin>, minima, true, #ARCH "_min_" #LAYOUT);   \
     run(ext::ARCH::spe_reduce_##LAYOUT<T, T, spe_reduce_op::ReduceMax>, maxima, true, #ARCH "_max_" #LAYOUT)
 
         if (nc) {
@@ -318,6 +330,67 @@ TEST(SpeReduceAllTest, FloatingExtremaIgnoreIsolatedNanAndPreserveAllNanAndInfin
 TEST(SpeReduceAllTest, DoubleExtremaPreservePrecisionBelowOneFloatUlp) {
     const double step = std::ldexp(1.0, -40);
     CheckReductions<double>({ 1.0, 1.0 + step, 1.0 - step, -1.0, -1.0 - step, -1.0 + step }, 2, 3);
+}
+
+TEST(SpeReduceAllTest, L2WidensBeforeSquaringAndBoundsLongPartialSums) {
+    const std::vector<float> values{ -300, 400, 0, 0, 0, 0, 0, -3, -4 };
+    CheckReductions(std::vector<_spe_fp16_>(values.begin(), values.end()), 3, 3);
+    // Alternating signs keep the existing sum/mean exact while all squares accumulate.
+    std::vector<float> samples(2 * 65536, 0.1f);
+    for (size_t i = 1; i < samples.size(); i += 2) {
+        samples[i] = -samples[i];
+    }
+    CheckReductions(samples, 2, 65536);
+}
+
+TEST(SpeReduceAllTest, L2PreservesInputOrderAcrossHalfRoundingBoundary) {
+    // Accumulating the first and third squares before the second gives
+    // sqrt(sum) == 1121.5f, which narrows to 1122 instead of 1121.
+    const auto check = [](auto kernel, bool nc) {
+        constexpr int64_t       n    = 64;
+        const int64_t           step = nc ? 2 : 1;
+        std::vector<_spe_fp16_> input(n * step, static_cast<_spe_fp16_>(0.f));
+        input[0]         = static_cast<_spe_fp16_>(910.f);
+        input[step]      = static_cast<_spe_fp16_>(496.25f);
+        input[32 * step] = static_cast<_spe_fp16_>(428.25f);
+        _spe_fp16_ output{};
+        // The pitched single column must take the NC path, not the packed CN shortcut.
+        kernel(input.data(), 0, { nc ? 4 : 2 * n, 2 }, &output, 0, { 2, 2 }, 1, n);
+        EXPECT_EQ(static_cast<float>(output), 1121.f);
+    };
+    check(ext::scalar::spe_reduce_nc<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, true);
+    check(ext::scalar::spe_reduce_cn<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, false);
+#ifdef SPINE_KERNEL_EXT_REDUCE_TEST_RVV
+    check(ext::rvv::spe_reduce_nc<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, true);
+    check(ext::rvv::spe_reduce_cn<_spe_fp16_, _spe_fp16_, spe_reduce_op::ReduceL2>, false);
+#endif
+}
+
+TEST(SpeReduceAllTest, L2RetainsSmallBlockSumsAfterOneLargeSquare) {
+    // A float accumulator at 4096^2 would round away every following block of 256*(1/16)^2.
+    constexpr int64_t n        = 1 << 20;
+    const auto        expected = static_cast<float>(std::sqrt(4096.0 * 4096.0 + (n - 256) / 256.0));
+    const auto        check    = [&](auto nc, auto cn) {
+        std::vector<float> input(2 * n, 1.0f / 16);
+        std::fill_n(input.begin(), 2 * 256, 0.0f);
+        input[0] = input[1] = 4096;
+        float output[2]{};
+        nc(input.data(), 0, { 8, 4 }, output, 0, { 4, 4 }, 2, n);
+        EXPECT_FLOAT_EQ(output[0], expected);
+        EXPECT_FLOAT_EQ(output[1], expected);
+
+        input[1] = 0;
+        std::fill_n(input.begin() + 256, 256, 1.0f / 16);
+        output[0] = 0;
+        cn(input.data(), 0, { n * 4, 4 }, output, 0, { 4, 4 }, 1, n);
+        EXPECT_FLOAT_EQ(output[0], expected);
+    };
+    check(ext::scalar::spe_reduce_nc<float, float, spe_reduce_op::ReduceL2>,
+          ext::scalar::spe_reduce_cn<float, float, spe_reduce_op::ReduceL2>);
+#ifdef SPINE_KERNEL_EXT_REDUCE_TEST_RVV
+    check(ext::rvv::spe_reduce_nc<float, float, spe_reduce_op::ReduceL2>,
+          ext::rvv::spe_reduce_cn<float, float, spe_reduce_op::ReduceL2>);
+#endif
 }
 
 TEST(SpeReduceAllTest, AvgFp16DoesNotOverflowIntermediateSum) {

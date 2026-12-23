@@ -309,6 +309,7 @@ TEST(SpineKernelArtifactsTest, SelectsAllNumericReductionsInBothDirections) {
     EXPECT_EQ(SpeKernelReduceOpId("pd_op.mean"), static_cast<int>(spe_reduce_op::ReduceMean));
     EXPECT_EQ(SpeKernelReduceOpId("pd_op.max"), static_cast<int>(spe_reduce_op::ReduceMax));
     EXPECT_EQ(SpeKernelReduceOpId("pd_op.min"), static_cast<int>(spe_reduce_op::ReduceMin));
+    EXPECT_EQ(SpeKernelReduceOpId("pd_op.reduce_l2"), static_cast<int>(spe_reduce_op::ReduceL2));
     EXPECT_EQ(SpeKernelReduceOpId("pd_op.l2"), static_cast<int>(spe_reduce_op::REDUCE_NONE));
     for (auto selector : { SelectSpeReduceNcExtNs, SelectSpeReduceCnExtNs }) {
         for (const auto op : { spe_reduce_op::ReduceMean, spe_reduce_op::ReduceSum, spe_reduce_op::ReduceMin,
@@ -327,9 +328,17 @@ TEST(SpineKernelArtifactsTest, SelectsAllNumericReductionsInBothDirections) {
             EXPECT_THROW(selector(0, SpeKernelDTypeId("float"), SpeKernelDTypeId("double"), op_id),
                          std::invalid_argument);
         }
-        EXPECT_THROW(selector(arch, SpeKernelDTypeId("float"), SpeKernelDTypeId("float"),
-                              static_cast<int>(spe_reduce_op::ReduceL2)),
-                     std::invalid_argument);
+        const int l2 = static_cast<int>(spe_reduce_op::ReduceL2);
+        for (auto name : { "float", "_spe_fp16_" }) {
+            const int type = SpeKernelDTypeId(name);
+            ExpectExtensionArch(selector(arch, type, type, l2), SpeKernelArch::kRvv);
+            ExpectExtensionArch(selector(0, type, type, l2), SpeKernelArch::kScalar);
+        }
+        for (auto name : { "double", "int8_t", "int32_t", "bool" }) {
+            const int type = SpeKernelDTypeId(name);
+            EXPECT_THROW(selector(arch, type, type, l2), std::invalid_argument);
+        }
+        EXPECT_THROW(selector(0, SpeKernelDTypeId("float"), SpeKernelDTypeId("_spe_fp16_"), l2), std::invalid_argument);
         EXPECT_THROW(selector(0, SpeKernelDTypeId("float"), SpeKernelDTypeId("float"),
                               static_cast<int>(spe_reduce_op::REDUCE_NONE)),
                      std::invalid_argument);

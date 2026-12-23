@@ -698,6 +698,12 @@
   kernel: {func: log_softmax, data_type: x}
   backward: log_softmax_grad
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+- op: reduce_l2
+  args: (Tensor x, IntArray axis={}, bool keepdim=false)
+  output: Tensor(out)
+  infer_meta: {func: ReduceIntArrayAxisInferMeta}
+  kernel: {func: reduce_l2}
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
 - op: mean
   args: (Tensor x, IntArray axis={}, bool keepdim=false)
   output: Tensor(out)

@@ -710,6 +710,10 @@ enum class Layout { NC, CN };
 
 template <Op op> inline constexpr bool kAdditive = op == Op::ReduceSum || op == Op::ReduceMean;
 
+// Bound each FP32 sum of squares. Merge blocks in FP64 so a large first
+// square cannot repeatedly round away an entire block of small values.
+constexpr int64_t kL2Block = 256;
+
 // Both layouts have contiguous inner elements. Only the row pitch is dynamic.
 template <typename T> struct Input {
     const uint8_t * data;

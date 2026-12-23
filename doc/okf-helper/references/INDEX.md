@@ -111,7 +111,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_pool2d_avg_nc<T,32,kh,kw,sh,sw,epilogue>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable`（旧版 v1，编译器不再生成） | RVV 特化、scalar 参考实现 | [nn](nn.md#spe_pool2d_avg_nc) |
 | `spe_pool2d_max_nc<T,32,kh,kw,sh,sw,epilogue>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable`（旧版 v1，编译器不再生成） | RVV 特化、scalar 参考实现 | [nn](nn.md#spe_pool2d_max_nc) |
 | `spe_reduce<Tin,Tout,op>` | `spekernel` | 已从源码核对所列实例，硬件证据另计 | scalar/RVV 仅支持连续向量。支持 F32/F16 归约和 F32/F16/I8 输入、I64 输出的 Arg 运算。F16 Mean/Arg 有使用限制 | [nn](nn.md#spe_reduce) |
-| `spe_reduce_{nc,cn}<T,T,op>` | `spekernel_ext` | `stable` scalar/RVV | `op` 为 `Reduce{Sum,Mean,Min,Max}`，11 种数值类型。参数为 `c,n`，N 为归约轴，C 为输出轴，8 个实参 | [nn](nn.md#extension-reductions) |
+| `spe_reduce_{nc,cn}<T,T,op>` | `spekernel_ext` | `stable` scalar/RVV | `Reduce{Sum,Mean,Min,Max}` 支持 11 种数值类型，`ReduceL2` 仅支持 F16/F32。参数为 `c,n`，N 为归约轴，C 为输出轴，8 个实参 | [nn](nn.md#extension-reductions) |
 | `spe_reduce_quantize_{nc,cn}<I,O,op>` | `spekernel_ext` | `stable` scalar/RVV | `op` 为 `Reduce{Mean,Sum}`，I8→I8，`ReduceMean` 还支持 F16/F32 输出。显式传入缩放系数和零点，共 12 个实参 | [nn](nn.md#extension-reductions) |
 | `spe_pool2d_avg_quantize_nc` | `spekernel_ext` | `stable` scalar/RVV | i8 NB32/NB128，NONE 或实数域 ReLU，按有效计数修正填充影响 | [nn](nn.md#quantized-average-pooling-and-reduction) |
 | `spe_layernorm_nc<T>` | `spekernel_ext` | `stable` scalar/RVV | f32/fp16 跨步 NC 布局，以字节计步长，沿用上游基于矩的方差计算方式，末尾保留工作区参数 | [nn](nn.md#spe_layernorm_nc) |
