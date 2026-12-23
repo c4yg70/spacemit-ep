@@ -287,10 +287,11 @@ job 超时默认不执行 `after_script`，需根据完整矩阵耗时设置 `RU
 
 - **仅构建**。工作流合入默认分支后，在 **Actions → Build EP Release → Run workflow** 选择分支，
   或通过 [REST API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
-  指定分支或 tag。手动运行只生成 Actions 产物，即使指定了 tag 也不会修改 Release。
+  指定分支或 tag。手动运行只生成 Actions 产物，即使指定了 tag 也不会修改 Release 或发布 Python 包。
 - **构建并附加到 Release**。在 **Releases → Draft a new release** 选择或创建 tag，保留附件区为空，
   点击 **Publish release**。[发布事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release)
-  会按该 tag 的提交构建。正式版和预发布版都支持。三个平台全部成功后，工作流将三个压缩包和三个校验文件附加到这次发布的 Release。
+  会按该 tag 的提交构建。正式版和预发布版都支持。三个平台全部成功后，工作流将三个压缩包和三个校验文件附加到这次发布的 Release，
+  然后将 Linux riscv64 的两个 wheel 发布到 SpacemiT GitLab PyPI。
 
 通过 API 手动构建 `main` 时，使用具有 Actions 写权限的凭据执行以下命令。
 
@@ -308,6 +309,25 @@ gh api --method POST repos/spacemit-com/spacemit-ep/actions/workflows/release.ym
 
 单独推送 tag、推送分支、提交 PR、保存草稿和编辑 Release 都不会触发打包。
 常规 [Build EP](../.github/workflows/build.yml) 仍检查 SDK 构建。GitHub 工作流不创建 Release，也不上传 Nexus。
+
+### 发布到 SpacemiT GitLab PyPI
+
+首次发布前配置一次凭据。
+
+1. 在 [GitLab 项目 33](https://git.spacemit.com/archive/pypi) 的 **Settings → Repository → Deploy tokens**
+   创建带 `write_package_registry` 权限的[项目部署令牌](https://docs.gitlab.com/user/project/deploy_tokens/)。
+2. 在 GitHub 仓库的 **Settings → Environments → gitlab-pypi → Environment secrets** 中，
+   将部署令牌的用户名存为 `GITLAB_PYPI_USERNAME`，令牌值存为 `GITLAB_PYPI_TOKEN`。
+   该环境只允许 tag 部署，使用匹配 `*` 的版本号 tag，例如 `2.1.0-a4`。
+
+发布任务从本次运行的 `spacemit-ort.riscv64.<版本>` 产物中提取 `onnxruntime-ep-spacemit` 和 `spacemit-epc`，
+校验归档、平台、提交、包名和版本，使用 Twine 上传到
+`https://git.spacemit.com/api/v4/projects/33/packages/pypi`。x86_64 和 OpenHarmony 的 wheel 只保留在各自的 SDK 内。
+Python 版本号来自 `VERSION_NUMBER`，例如 `2.1.0-a4` 对应 `2.1.0a4`。
+
+缺少凭据或上传失败时，已上传的 GitHub 附件会保留。两个包分别发布，修复后只重跑失败的发布任务。
+如果[同名同版本的包已存在](https://docs.gitlab.com/user/packages/pypi_repository/)，先核对已发布的文件。
+要发布新的构建，请更新 `VERSION_NUMBER` 并使用新 tag。
 
 ### GitLab 构建与上传 Nexus
 
