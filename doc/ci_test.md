@@ -269,6 +269,16 @@ job 超时默认不执行 `after_script`，需根据完整矩阵耗时设置 `RU
 `RUNNER_AFTER_SCRIPT_TIMEOUT` 和 job 总超时以预留收尾时间，见
 [GitLab after_script 说明](https://docs.gitlab.com/ci/yaml/#after_script)。
 
+## GitHub Actions 常规构建审批
+
+[Build EP](../.github/workflows/build.yml) 在面向 `main` 的 PR、推送到 `main` 或手动运行时，
+先等待一名仓库管理员批准。管理员在运行页点击 **Review deployments**，选择 `build-approval`，
+再点击 **Approve and deploy**。一次批准即可启动三个平台的 SDK 构建。
+[Pre-commit](../.github/workflows/pre-commit.yml) 独立运行，无需审批。
+
+同一 PR 或 `main` 上的新提交会取消旧的等待或构建任务。每次手动运行单独审批，互不取消。
+仓库管理员变更时，需在 **Settings → Environments → build-approval** 同步更新 **Required reviewers**。
+
 ## 手动发布 Linux 与 OpenHarmony 包
 
 ### GitHub Actions 构建发布包
