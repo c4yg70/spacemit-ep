@@ -20,20 +20,7 @@
 
 - CMake 3.30 或更高版本，支持 C++17 的 GCC 或 Clang。
 - ONNX Runtime SDK 的默认版本为 `1.31.1+spacemit.a0`，可通过 `ONNXRUNTIME_INSTALL_DIR` 覆盖。
-- 使用包含匹配编译器和 sysroot 的 SpacemiT RISC-V 交叉工具链。GitHub CI 默认使用 [Linux glibc 1.2.4](https://github.com/spacemit-com/toolchain/releases/tag/v1.2.4) 和 [OpenHarmony musl oh-20260630](https://github.com/spacemit-com/toolchain/releases/tag/oh-20260630)。
-
-### GitHub 构建检查
-
-向 `main` 提交 PR 或推送提交时，[Build EP](../.github/workflows/build.yml) 会并行构建
-`x86_64`、`riscv64` 和 `riscv64.ohos`。也可在 GitHub Actions 中手动运行。
-各任务只初始化 `thirdparty/spine-kernel`，通过 `scripts/build.sh` 的 `Release --release`
-模式从公开上游获取依赖，检查安装后的 EP、EPC 运行库、编译工具和 Python wheel。
-x86_64 任务还会检查两套 RISC-V 设备核心库。构建失败时可下载对应平台的日志，保留 7 天。
-
-[工具链安装步骤](../.github/actions/setup-spacemit-toolchain/action.yml) 按宿主平台、目标 libc、
-发布版本和 SHA-256 缓存压缩包。命中缓存后仍会在解压前检查 SHA-256。
-升级工具链时，在工作流中同时更新对应的 `release` 和 `sha256`。
-本地构建仍通过 `RISCV_ROOT_PATH` 和 `RISCV_OHOS_ROOT_PATH` 指定已有工具链。
+- 使用包含匹配编译器和 sysroot 的 SpacemiT RISC-V 交叉工具链，例如 `spacemit-toolchain-linux-glibc-x86_64-v1.2.4`。
 
 ### 构建
 
@@ -184,7 +171,7 @@ Python wheel 仍由 `SPACEMIT_EP_BUILD_PYTHON` 和 `SPACEMIT_EP_BUILD_EPC_PYTHON
 
 `spine-kernel` 和可选的 `spine-mlir` 通过 Git 子模块管理。预编译 SpeRT、ONNX Runtime SDK 及第三方源码依赖通过 `cmake/deps.txt` + FetchContent/ExternalProject 管理。
 
-`cmake/deps.txt` 采用 `name;url1|url2;sha1` 三列格式，全部条目均在第二列通过 `|` 同时提供内网 Nexus（在前）与外部源（在后）链接。默认 `SPACEMIT_EP_DEPS_SOURCE=AUTO` 会按序自动回退；内网构建和 GitLab CI 可显式传入 `-DSPACEMIT_EP_DEPS_SOURCE=NEXUS` 仅从 Nexus 拉取，外网环境可传入 `-DSPACEMIT_EP_DEPS_SOURCE=UPSTREAM` 仅从外部源拉取。
+`cmake/deps.txt` 采用 `name;url1|url2;sha1` 三列格式，全部条目均在第二列通过 `|` 同时提供内网 Nexus（在前）与外部源（在后）链接。默认 `SPACEMIT_EP_DEPS_SOURCE=AUTO` 会按序自动回退；内网构建可显式传入 `-DSPACEMIT_EP_DEPS_SOURCE=NEXUS` 仅从 Nexus 拉取，外网环境可传入 `-DSPACEMIT_EP_DEPS_SOURCE=UPSTREAM` 仅从外部源拉取。
 
 ### 更新子模块版本
 
@@ -306,17 +293,14 @@ Default 原生路径可用 [onnx_test_runner](tools/onnx_test_runner/README.md) 
 再用目标端 [epc_test_runner](tools/README.md) 和带参考输出的数据集验证。分别报告构建、运行、
 数值和性能结果。无参考的执行只证明模型可运行。
 
-需要运行现有 ONNX CI 或单独列出整算子 benchmark 时，分别从以下入口查看参数和名称。
-CI 命令在开发机执行。benchmark 需要 `SPACEMIT_EP_BUILD_BENCHMARKS=ON`，
+要列出整算子 benchmark，构建时启用 `SPACEMIT_EP_BUILD_BENCHMARKS=ON`，
 并将 `DEVICE_BENCHMARK_DIR` 设为目标端程序所在目录。
 
 ```bash
-python3 test/ci_test/ci_accuracy_test.py --help
-python3 test/ci_test/ci_perf_test.py --help
 "$DEVICE_BENCHMARK_DIR/spacemit_contrib_perf_test" --benchmark_list_tests
 ```
 
-[测试目录与架构约束](testing/README.md) · [CI 测试指南](ci_test.md) ·
+[测试目录与架构约束](testing/README.md) ·
 [模型和 golden 数据](modelzoo_management.md) · [构建与板端验证](../.agents/skills/build-verify/SKILL.md)
 
 ## 提交前检查
@@ -324,4 +308,4 @@ python3 test/ci_test/ci_perf_test.py --help
 编辑器配置由 [.editorconfig](../.editorconfig) 提供。
 按[贡献指南](CONTRIBUTING.md#提交与-mr-检查)安装 pre-commit 和 Git hook。
 提交前对暂存改动执行 `pre-commit run`，检查工具和作用范围见
-[.pre-commit-config.yaml](../.pre-commit-config.yaml)。GitLab 检查范围见[流水线配置](../.gitlab-ci.yml)。
+[.pre-commit-config.yaml](../.pre-commit-config.yaml)。
