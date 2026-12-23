@@ -111,7 +111,7 @@ TEST(SpeWhere1dScalar, NonPositiveCountTouchesNoBuffer) {
     scalar::spe_where_1d<8>(nullptr, nullptr, nullptr, nullptr, -1, false, false, false);
 }
 
-#if defined(SPINE_WHERE_TEST_HAS_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 namespace rvv = mlir::speir::spekernel_ext::rvv;
 
 TEST(SpeWhere1dRvv, BroadcastAndTailPreserveSelectedBytes) {

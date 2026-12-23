@@ -3,6 +3,7 @@
 
 #include <benchmark/benchmark.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -15,6 +16,7 @@
 #include "core/core.h"
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_ext.h"
+#include "spert_arch_info.h"
 
 namespace {
 
@@ -24,6 +26,20 @@ constexpr int64_t kInnerCount           = 100000;
 // Scalar baselines are much slower than vector kernels; Google Benchmark
 // repeats these bounded batches to meet its requested measurement duration.
 constexpr int64_t kComparisonInnerCount = 1000;
+
+size_t RuntimeSharedBytes() {
+    const size_t reported = spert::backend_info().shared_mem_size;
+    return reported > 0 ? std::min(reported, kTargetSharedBytes) : kTargetSharedBytes;
+}
+
+#if defined(SPACEMIT_SPEKERNEL_BENCH_IME2)
+bool HasRuntimeIme2Vlen128() {
+    const auto       backend = spert::backend_info(spert::default_backend());
+    SpineArchInfoDef arch{};
+    SpineCoreInfo::GetSpineCoreArchInfo(arch, static_cast<SpineCoreArchID>(backend.core_arch_id));
+    return backend.vlen == 128 && arch.fields.core_ext_info.fields.ime >= 2;
+}
+#endif
 
 constexpr size_t AlignUp(size_t value, size_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
@@ -86,7 +102,18 @@ void RunBenchmark(benchmark::State & state,
                   double             bytes_per_call,
                   double             flops_per_call,
                   Kernel             kernel,
-                  int64_t            inner_count = kInnerCount) {
+                  int64_t            inner_count           = kInnerCount,
+                  size_t             required_shared_bytes = 0) {
+    if (required_shared_bytes > 0) {
+        const size_t available = RuntimeSharedBytes();
+        if (required_shared_bytes > available) {
+            const std::string message = "working set (" + std::to_string(required_shared_bytes) +
+                                        " B) exceeds runtime shared memory (" + std::to_string(available) + " B)";
+            state.SkipWithError(message.c_str());
+            return;
+        }
+    }
+
     spert::Stream stream{ 1 };
     if (!stream.valid()) {
         state.SkipWithError("failed to create one-core spert stream");
@@ -173,9 +200,10 @@ template <typename T, int64_t k> void SpeMv(benchmark::State & state) {
                 }
             });
         },
-        kComparisonInnerCount);
+        kComparisonInnerCount, working_set);
 }
 
+#if defined(SPACEMIT_SPEKERNEL_BENCH_IME2)
 // Matrix-engine packed variant: nb=32/kb=8 mmt4d-style weights. The packed
 // buffer is nc*ceil(k/8)*256 elements (both tails rounded up and zero-filled
 // by contract).
@@ -187,23 +215,26 @@ template <typename T, int64_t k> void SpeMvIme2Packed(benchmark::State & state) 
         SharedFootprint({ k * sizeof(T), packed_eles * sizeof(T), m * sizeof(T), m * sizeof(T) });
     static_assert(working_set <= kTargetSharedBytes);
 
-    RunBenchmark(state, static_cast<double>((k + packed_eles + m + m) * sizeof(T)), static_cast<double>(2 * m * k),
-                 [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
-                     T * vec    = arena.Allocate<T>(k);
-                     T * weight = arena.Allocate<T>(packed_eles);
-                     T * bias   = arena.Allocate<T>(m);
-                     T * out    = arena.Allocate<T>(m);
-                     if (!arena.valid()) {
-                         return;
-                     }
-                     MeasureKernel(elapsed_ns, [&] {
-                         for (int64_t i = 0; i < kInnerCount; ++i) {
-                             mlir::speir::spekernel_ext::ime2::spe_mv<T, 32, 8, EPILOGUE_TYPE_NONE, false>(
-                                 vec, weight, bias, out, k, m, nullptr);
-                         }
-                     });
-                 });
+    RunBenchmark(
+        state, static_cast<double>((k + packed_eles + m + m) * sizeof(T)), static_cast<double>(2 * m * k),
+        [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
+            T * vec    = arena.Allocate<T>(k);
+            T * weight = arena.Allocate<T>(packed_eles);
+            T * bias   = arena.Allocate<T>(m);
+            T * out    = arena.Allocate<T>(m);
+            if (!arena.valid()) {
+                return;
+            }
+            MeasureKernel(elapsed_ns, [&] {
+                for (int64_t i = 0; i < kInnerCount; ++i) {
+                    mlir::speir::spekernel_ext::ime2::spe_mv<T, 32, 8, EPILOGUE_TYPE_NONE, false>(vec, weight, bias,
+                                                                                                  out, k, m, nullptr);
+                }
+            });
+        },
+        kInnerCount, working_set);
 }
+#endif
 
 // RVV inner-N layout: FP32 uses NB16, FP16 uses NB32; both use KB8.
 template <typename T, int64_t k> void SpeMvRvvPacked(benchmark::State & state) {
@@ -241,32 +272,36 @@ template <typename T, int64_t k> void SpeMvRvvPacked(benchmark::State & state) {
                 }
             });
         },
-        kComparisonInnerCount);
+        kComparisonInnerCount, working_set);
 }
 
+#if defined(SPACEMIT_SPEKERNEL_BENCH_IME2)
 // Matrix-engine row-major variant with the same logical shapes.
 template <typename T, int64_t k> void SpeMvIme2(benchmark::State & state) {
     constexpr int64_t m           = 256;
     constexpr size_t  working_set = SharedFootprint({ k * sizeof(T), m * k * sizeof(T), m * sizeof(T), m * sizeof(T) });
     static_assert(working_set <= kTargetSharedBytes);
 
-    RunBenchmark(state, static_cast<double>((k + m * k + m + m) * sizeof(T)), static_cast<double>(2 * m * k),
-                 [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
-                     T * vec    = arena.Allocate<T>(k);
-                     T * weight = arena.Allocate<T>(m * k);
-                     T * bias   = arena.Allocate<T>(m);
-                     T * out    = arena.Allocate<T>(m);
-                     if (!arena.valid()) {
-                         return;
-                     }
-                     MeasureKernel(elapsed_ns, [&] {
-                         for (int64_t i = 0; i < kInnerCount; ++i) {
-                             mlir::speir::spekernel_ext::ime2::spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE, false>(
-                                 vec, weight, bias, out, k, m, nullptr);
-                         }
-                     });
-                 });
+    RunBenchmark(
+        state, static_cast<double>((k + m * k + m + m) * sizeof(T)), static_cast<double>(2 * m * k),
+        [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
+            T * vec    = arena.Allocate<T>(k);
+            T * weight = arena.Allocate<T>(m * k);
+            T * bias   = arena.Allocate<T>(m);
+            T * out    = arena.Allocate<T>(m);
+            if (!arena.valid()) {
+                return;
+            }
+            MeasureKernel(elapsed_ns, [&] {
+                for (int64_t i = 0; i < kInnerCount; ++i) {
+                    mlir::speir::spekernel_ext::ime2::spe_mv<T, 1, 1, EPILOGUE_TYPE_NONE, false>(vec, weight, bias, out,
+                                                                                                 k, m, nullptr);
+                }
+            });
+        },
+        kInnerCount, working_set);
 }
+#endif
 
 template <typename T> void SpeTileCpyNc(benchmark::State & state) {
     constexpr int64_t height      = std::is_same_v<T, float> ? 12 : 16;
@@ -276,21 +311,23 @@ template <typename T> void SpeTileCpyNc(benchmark::State & state) {
     constexpr size_t  working_set = SharedFootprint({ elements * sizeof(T), elements * sizeof(T) });
     static_assert(working_set <= kTargetSharedBytes);
 
-    RunBenchmark(state, static_cast<double>(2 * elements * sizeof(T)), 0.0,
-                 [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
-                     T * input  = arena.Allocate<T>(elements);
-                     T * output = arena.Allocate<T>(elements);
-                     if (!arena.valid()) {
-                         return;
-                     }
-                     MeasureKernel(elapsed_ns, [&] {
-                         for (int64_t i = 0; i < kInnerCount; ++i) {
-                             mlir::speir::spekernel_ext::rvv::spe_tile_cpy_nc<T, 2>(
-                                 input, output, nullptr, channels, channels, { height, width },
-                                 { width * channels, channels }, { 0, 0 }, { height, width });
-                         }
-                     });
-                 });
+    RunBenchmark(
+        state, static_cast<double>(2 * elements * sizeof(T)), 0.0,
+        [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
+            T * input  = arena.Allocate<T>(elements);
+            T * output = arena.Allocate<T>(elements);
+            if (!arena.valid()) {
+                return;
+            }
+            MeasureKernel(elapsed_ns, [&] {
+                for (int64_t i = 0; i < kInnerCount; ++i) {
+                    mlir::speir::spekernel_ext::rvv::spe_tile_cpy_nc<T, 2>(
+                        input, output, nullptr, channels, channels, { height, width }, { width * channels, channels },
+                        { 0, 0 }, { height, width });
+                }
+            });
+        },
+        kInnerCount, working_set);
 }
 
 template <typename T, size_t kh, size_t kw, size_t sh, size_t sw, bool baseline = false>
@@ -335,7 +372,7 @@ void SpeIm2col2dNc(benchmark::State & state) {
                 }
             });
         },
-        inner_count);
+        inner_count, working_set);
 }
 
 // The common ABI is the lowering fallback for dilated convolutions and for
@@ -390,7 +427,7 @@ void SpeIm2colCommon(benchmark::State & state) {
                 }
             });
         },
-        inner_count);
+        inner_count, working_set);
 }
 
 // Patch extraction: kernel == stride, unit dilation, no padding, single group.
@@ -434,7 +471,7 @@ template <typename T, int64_t K, bool baseline = false> void SpeIm2colPatchTiles
                 }
             });
         },
-        inner_count);
+        inner_count, working_set);
 }
 
 // ---- v2 row-table window kernels ----------------------------------------------
@@ -494,30 +531,33 @@ template <typename T, bool kInterior, int64_t kCin, int64_t kOh, bool kAvg> void
     static_assert(working_set <= kTargetSharedBytes);
 
     const double bytes_per_call = static_cast<double>((data_size + out_size) * sizeof(T));
-    RunBenchmark(state, bytes_per_call, 0.0, [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
-        T *        data = arena.Allocate<T>(data_size);
-        T *        out  = arena.Allocate<T>(out_size);
-        const T ** rows = arena.Allocate<const T *>(rows_count);
-        if (!arena.valid()) {
-            return;
-        }
-        for (std::size_t i = 0; i < data_size; ++i) {
-            data[i] = static_cast<T>((static_cast<float>(i % 59) / 8.0f) - 3.0f);
-        }
-        FillV2Rows<T, kInterior, kCin, W::kRows, W::kImageW>(data, rows);
-        MeasureKernel(elapsed_ns, [&] {
-            for (int64_t i = 0; i < kInnerCount; ++i) {
-                if constexpr (kAvg) {
-                    mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1,
-                                                                       EPILOGUE_TYPE_MINMAXCLIP>(
-                        rows, out, rows_count, W::kValidWBegin, W::kValidWEnd, cin, cin, kOh, ow, ow * cin, cin, 1);
-                } else {
-                    mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
-                        rows, out, rows_count, W::kValidWBegin, W::kValidWEnd, cin, cin, kOh, ow, ow * cin, cin);
-                }
+    RunBenchmark(
+        state, bytes_per_call, 0.0,
+        [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
+            T *        data = arena.Allocate<T>(data_size);
+            T *        out  = arena.Allocate<T>(out_size);
+            const T ** rows = arena.Allocate<const T *>(rows_count);
+            if (!arena.valid()) {
+                return;
             }
-        });
-    });
+            for (std::size_t i = 0; i < data_size; ++i) {
+                data[i] = static_cast<T>((static_cast<float>(i % 59) / 8.0f) - 3.0f);
+            }
+            FillV2Rows<T, kInterior, kCin, W::kRows, W::kImageW>(data, rows);
+            MeasureKernel(elapsed_ns, [&] {
+                for (int64_t i = 0; i < kInnerCount; ++i) {
+                    if constexpr (kAvg) {
+                        mlir::speir::spekernel_ext::rvv::spe_pool2d_avg_nc<T, 32, 3, 3, 1, 1, 1, 1,
+                                                                           EPILOGUE_TYPE_MINMAXCLIP>(
+                            rows, out, rows_count, W::kValidWBegin, W::kValidWEnd, cin, cin, kOh, ow, ow * cin, cin, 1);
+                    } else {
+                        mlir::speir::spekernel_ext::rvv::spe_pool2d_max_nc<T, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>(
+                            rows, out, rows_count, W::kValidWBegin, W::kValidWEnd, cin, cin, kOh, ow, ow * cin, cin);
+                    }
+                }
+            });
+        },
+        kInnerCount, working_set);
 }
 
 template <typename T, bool kInterior, int64_t kCin, int64_t kOh, int64_t NB = 32>
@@ -538,48 +578,51 @@ void SpeConv2dDwNc(benchmark::State & state) {
     const double bytes_per_call =
         static_cast<double>((data_size + weight_size + out_size) * sizeof(T) + cin * sizeof(float));
     const double flops_per_call = static_cast<double>(kOh * ow * cin * 9 * 2);
-    RunBenchmark(state, bytes_per_call, flops_per_call, [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
-        T *        data   = arena.Allocate<T>(data_size);
-        T *        weight = arena.Allocate<T>(weight_size);
-        float *    bias   = arena.Allocate<float>(cin);
-        T *        out    = arena.Allocate<T>(out_size);
-        const T ** rows   = arena.Allocate<const T *>(blocks * rows_count);
-        if (!arena.valid()) {
-            return;
-        }
-        for (std::size_t i = 0; i < data_size; ++i) {
-            data[i] = static_cast<T>((static_cast<float>(i % 59) / 8.0f) - 3.0f);
-        }
-        for (std::size_t i = 0; i < weight_size; ++i) {
-            const int64_t ch  = (i / (9 * NB)) * NB + i % NB;
-            const int64_t tap = (i / NB) % 9;
-            weight[i]         = static_cast<T>((static_cast<float>((tap * cin + ch) % 7) - 3.0f) * 0.25f);
-        }
-        for (int64_t i = 0; i < cin; ++i) {
-            bias[i] = 0.5f;
-        }
-        FillV2Rows<T, kInterior, kCin, W::kRows, W::kImageW>(data, rows);
-        std::array<mlir::speir::spekernel::spe_epilogue_params_t<float>, blocks> epis{};
-        for (int64_t block = 0; block < blocks; ++block) {
-            for (size_t h = 0; h < rows_count; ++h) {
-                rows[block * rows_count + h] = rows[h] ? rows[h] + block * NB : nullptr;
+    RunBenchmark(
+        state, bytes_per_call, flops_per_call,
+        [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
+            T *        data   = arena.Allocate<T>(data_size);
+            T *        weight = arena.Allocate<T>(weight_size);
+            float *    bias   = arena.Allocate<float>(cin);
+            T *        out    = arena.Allocate<T>(out_size);
+            const T ** rows   = arena.Allocate<const T *>(blocks * rows_count);
+            if (!arena.valid()) {
+                return;
             }
-            epis[block].parameters.AddBias.bias           = bias + block * NB;
-            epis[block].parameters.MinMaxClip.f_min_value = 0.0f;
-            epis[block].parameters.MinMaxClip.f_max_value = mlir::speir::numeric_limits_max<T>();
-        }
-        MeasureKernel(elapsed_ns, [&] {
-            for (int64_t i = 0; i < kInnerCount; ++i) {
-                for (int64_t block = 0; block < blocks; ++block) {
-                    const int64_t live = std::min<int64_t>(NB, cin - block * NB);
-                    mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<T, NB, 3, 3, 1, 1, 1, 1,
-                                                                      EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
-                        rows + block * rows_count, weight + block * 9 * NB, out + block * NB, rows_count,
-                        W::kValidWBegin, W::kValidWEnd, cin, live, kOh, ow, ow * cin, cin, &epis[block], nullptr);
+            for (std::size_t i = 0; i < data_size; ++i) {
+                data[i] = static_cast<T>((static_cast<float>(i % 59) / 8.0f) - 3.0f);
+            }
+            for (std::size_t i = 0; i < weight_size; ++i) {
+                const int64_t ch  = (i / (9 * NB)) * NB + i % NB;
+                const int64_t tap = (i / NB) % 9;
+                weight[i]         = static_cast<T>((static_cast<float>((tap * cin + ch) % 7) - 3.0f) * 0.25f);
+            }
+            for (int64_t i = 0; i < cin; ++i) {
+                bias[i] = 0.5f;
+            }
+            FillV2Rows<T, kInterior, kCin, W::kRows, W::kImageW>(data, rows);
+            std::array<mlir::speir::spekernel::spe_epilogue_params_t<float>, blocks> epis{};
+            for (int64_t block = 0; block < blocks; ++block) {
+                for (size_t h = 0; h < rows_count; ++h) {
+                    rows[block * rows_count + h] = rows[h] ? rows[h] + block * NB : nullptr;
                 }
+                epis[block].parameters.AddBias.bias           = bias + block * NB;
+                epis[block].parameters.MinMaxClip.f_min_value = 0.0f;
+                epis[block].parameters.MinMaxClip.f_max_value = mlir::speir::numeric_limits_max<T>();
             }
-        });
-    });
+            MeasureKernel(elapsed_ns, [&] {
+                for (int64_t i = 0; i < kInnerCount; ++i) {
+                    for (int64_t block = 0; block < blocks; ++block) {
+                        const int64_t live = std::min<int64_t>(NB, cin - block * NB);
+                        mlir::speir::spekernel_ext::rvv::spe_conv2d_dw_nc<T, NB, 3, 3, 1, 1, 1, 1,
+                                                                          EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP>(
+                            rows + block * rows_count, weight + block * 9 * NB, out + block * NB, rows_count,
+                            W::kValidWBegin, W::kValidWEnd, cin, live, kOh, ow, ow * cin, cin, &epis[block], nullptr);
+                    }
+                }
+            });
+        },
+        kInnerCount, working_set);
 }
 
 // ---- resize2d ----------------------------------------------------------------
@@ -602,27 +645,29 @@ void SpeResize2dExt(benchmark::State & state) {
     constexpr size_t working_set     = SharedFootprint({ input_elements * sizeof(T), output_elements * sizeof(T) });
     static_assert(working_set <= kTargetSharedBytes);
 
-    RunBenchmark(state, static_cast<double>((input_elements + output_elements) * sizeof(T)), 0.0,
-                 [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
-                     T * input  = arena.Allocate<T>(input_elements);
-                     T * output = arena.Allocate<T>(output_elements);
-                     if (!arena.valid()) {
-                         return;
-                     }
-                     MeasureKernel(elapsed_ns, [&] {
-                         for (int64_t i = 0; i < kInnerCount; ++i) {
-                             if constexpr (kLinear) {
-                                 mlir::speir::spekernel_ext::rvv::spe_resize2d_linear_nc<T, 32, kCoord>(
-                                     input, output, kC, { kIh, kIw }, { kOh, kOw }, { kIh, kIw }, { 0, 0 }, { 0, 0 },
-                                     { kOh, kOw }, { kIw * kC, kC }, { kOw * kC, kC });
-                             } else {
-                                 mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<T, 32, kCoord, kNearest>(
-                                     input, output, kC, { kIh, kIw }, { kOh, kOw }, { kIh, kIw }, { 0, 0 }, { 0, 0 },
-                                     { kOh, kOw }, { kIw * kC, kC }, { kOw * kC, kC });
-                             }
-                         }
-                     });
-                 });
+    RunBenchmark(
+        state, static_cast<double>((input_elements + output_elements) * sizeof(T)), 0.0,
+        [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
+            T * input  = arena.Allocate<T>(input_elements);
+            T * output = arena.Allocate<T>(output_elements);
+            if (!arena.valid()) {
+                return;
+            }
+            MeasureKernel(elapsed_ns, [&] {
+                for (int64_t i = 0; i < kInnerCount; ++i) {
+                    if constexpr (kLinear) {
+                        mlir::speir::spekernel_ext::rvv::spe_resize2d_linear_nc<T, 32, kCoord>(
+                            input, output, kC, { kIh, kIw }, { kOh, kOw }, { kIh, kIw }, { 0, 0 }, { 0, 0 },
+                            { kOh, kOw }, { kIw * kC, kC }, { kOw * kC, kC });
+                    } else {
+                        mlir::speir::spekernel_ext::rvv::spe_resize2d_nearest_nc<T, 32, kCoord, kNearest>(
+                            input, output, kC, { kIh, kIw }, { kOh, kOw }, { kIh, kIw }, { 0, 0 }, { 0, 0 },
+                            { kOh, kOw }, { kIw * kC, kC }, { kOw * kC, kC });
+                    }
+                }
+            });
+        },
+        kInnerCount, working_set);
 }
 
 // The legacy spine-kernel resize (flat-index ABI, pixel byte strides) on the
@@ -641,30 +686,32 @@ void SpeResizeUpstream(benchmark::State & state) {
     constexpr size_t working_set     = SharedFootprint({ input_elements * sizeof(T), output_elements * sizeof(T) });
     static_assert(working_set <= kTargetSharedBytes);
 
-    RunBenchmark(state, static_cast<double>((input_elements + output_elements) * sizeof(T)), 0.0,
-                 [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
-                     T * input  = arena.Allocate<T>(input_elements);
-                     T * output = arena.Allocate<T>(output_elements);
-                     if (!arena.valid()) {
-                         return;
-                     }
-                     const int64_t     in_shape[2]  = { kIh, kIw };
-                     const int64_t     out_shape[2] = { kOh, kOw };
-                     constexpr int64_t pixel_bytes  = kC * static_cast<int64_t>(sizeof(T));
-                     MeasureKernel(elapsed_ns, [&] {
-                         for (int64_t i = 0; i < kInnerCount; ++i) {
-                             if constexpr (kLinear) {
-                                 mlir::speir::spekernel::rvv::spe_resize_linear_nc<T, kCoord, 2>(
-                                     input, 0, pixel_bytes, output, 0, pixel_bytes, nullptr, kC, in_shape, out_shape, 0,
-                                     kOh * kOw);
-                             } else {
-                                 mlir::speir::spekernel::rvv::spe_resize_nearest_nc<T, kCoord, 2>(
-                                     input, 0, pixel_bytes, output, 0, pixel_bytes, nullptr, kC, in_shape, out_shape, 0,
-                                     kOh * kOw);
-                             }
-                         }
-                     });
-                 });
+    RunBenchmark(
+        state, static_cast<double>((input_elements + output_elements) * sizeof(T)), 0.0,
+        [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
+            T * input  = arena.Allocate<T>(input_elements);
+            T * output = arena.Allocate<T>(output_elements);
+            if (!arena.valid()) {
+                return;
+            }
+            const int64_t     in_shape[2]  = { kIh, kIw };
+            const int64_t     out_shape[2] = { kOh, kOw };
+            constexpr int64_t pixel_bytes  = kC * static_cast<int64_t>(sizeof(T));
+            MeasureKernel(elapsed_ns, [&] {
+                for (int64_t i = 0; i < kInnerCount; ++i) {
+                    if constexpr (kLinear) {
+                        mlir::speir::spekernel::rvv::spe_resize_linear_nc<T, kCoord, 2>(
+                            input, 0, pixel_bytes, output, 0, pixel_bytes, nullptr, kC, in_shape, out_shape, 0,
+                            kOh * kOw);
+                    } else {
+                        mlir::speir::spekernel::rvv::spe_resize_nearest_nc<T, kCoord, 2>(
+                            input, 0, pixel_bytes, output, 0, pixel_bytes, nullptr, kC, in_shape, out_shape, 0,
+                            kOh * kOw);
+                    }
+                }
+            });
+        },
+        kInnerCount, working_set);
 }
 
 constexpr auto kAsym      = mlir::speir::spekernel::spe_resize_op_coordinate_mode::COORDINATE_MODE_ASYMMETRIC;
@@ -699,7 +746,8 @@ template <typename T, int64_t kElements, bool kSwish> void SpeUnaryUpstream(benc
                     }
                 }
             });
-        });
+        },
+        kInnerCount, working_set);
 }
 
 // The same matrix is used for both layouts and both reductions. All shapes
@@ -861,6 +909,14 @@ template <bool baseline, bool edge, size_t EPI> void SpePoolAvgQuantize(benchmar
 
 template <bool baseline> void SpeDirectPackInt8(benchmark::State & state) {
     constexpr int64_t ih = 5, iw = 23, c = 72, kh = 3, mc = 2, kc = (c + 15) / 16;
+    if constexpr (!baseline) {
+#if defined(SPACEMIT_SPEKERNEL_BENCH_IME2)
+        if (!HasRuntimeIme2Vlen128()) {
+            state.SkipWithError("requires runtime IME2 and VLEN=128");
+            return;
+        }
+#endif
+    }
     RunBenchmark(
         state, ih * iw * c + kh * mc * kc * 16 * 16, 0.0,
         [](SharedArena & arena, std::atomic<int64_t> & elapsed_ns) {
@@ -869,12 +925,19 @@ template <bool baseline> void SpeDirectPackInt8(benchmark::State & state) {
             if (!arena.valid()) {
                 return;
             }
-            int8_t pad    = -17;
-            auto   kernel = baseline ? mlir::speir::spekernel_ext::scalar::spe_conv2d_direct_pack<int8_t, 16, 16> :
-                                       mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<int8_t, 16, 16>;
+            int8_t pad = -17;
             MeasureKernel(elapsed_ns, [&] {
                 for (int64_t i = 0; i < kComparisonInnerCount; ++i) {
-                    kernel(input, output, { ih, iw }, { iw * c, c }, { 0, 0 }, { kh, mc, kc }, 1, 1, c, &pad);
+                    if constexpr (baseline) {
+                        mlir::speir::spekernel_ext::scalar::spe_conv2d_direct_pack<int8_t, 16, 16>(
+                            input, output, { ih, iw }, { iw * c, c }, { 0, 0 }, { kh, mc, kc }, 1, 1, c, &pad);
+                    }
+#if defined(SPACEMIT_SPEKERNEL_BENCH_IME2)
+                    else {
+                        mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<int8_t, 16, 16>(
+                            input, output, { ih, iw }, { iw * c, c }, { 0, 0 }, { kh, mc, kc }, 1, 1, c, &pad);
+                    }
+#endif
                 }
             });
         },
@@ -1153,7 +1216,9 @@ BENCHMARK_TEMPLATE(SpePoolAvgQuantize, false, false, EPILOGUE_TYPE_NONE)
 BENCHMARK_TEMPLATE(SpePoolAvgQuantize, false, false, EPILOGUE_TYPE_MINMAXCLIP)
     ->Name("rvv/spe_pool_avg_quantize/i8/edge_false/MINMAXCLIP")
     ->UseManualTime();
+#if defined(SPACEMIT_SPEKERNEL_BENCH_IME2)
 BENCHMARK_TEMPLATE(SpeDirectPackInt8, false)->Name("ime2/spe_direct_pack/i8/m16k16")->UseManualTime();
+#endif
 BENCHMARK_TEMPLATE(SpeIm2col2dNc, int8_t, 1, 1, 1, 1, false)->Name("rvv/spe_im2col_1x1s1/i8")->UseManualTime();
 BENCHMARK_TEMPLATE(SpeIm2col2dNc, int8_t, 1, 1, 2, 2, false)->Name("rvv/spe_im2col_1x1s2/i8")->UseManualTime();
 BENCHMARK_TEMPLATE(SpeIm2col2dNc, int8_t, 3, 3, 1, 1, false)->Name("rvv/spe_im2col_3x3s1/i8")->UseManualTime();
@@ -1209,6 +1274,7 @@ BENCHMARK_TEMPLATE(SpeMv, _spe_fp16_, 128)->Name("rvv/spe_mv/f16/k128_m256")->Us
 BENCHMARK_TEMPLATE(SpeMv, _spe_fp16_, 256)->Name("rvv/spe_mv/f16/k256_m256")->UseManualTime();
 BENCHMARK_TEMPLATE(SpeMv, _spe_fp16_, 257)->Name("rvv/spe_mv/f16/k257_m256")->UseManualTime();
 BENCHMARK_TEMPLATE(SpeMv, _spe_fp16_, 259)->Name("rvv/spe_mv/f16/k259_m256")->UseManualTime();
+#if defined(SPACEMIT_SPEKERNEL_BENCH_IME2)
 BENCHMARK_TEMPLATE(SpeMvIme2, _spe_fp16_, 64)->Name("ime2/spe_mv/f16/k64_m256")->UseManualTime();
 BENCHMARK_TEMPLATE(SpeMvIme2, _spe_fp16_, 128)->Name("ime2/spe_mv/f16/k128_m256")->UseManualTime();
 BENCHMARK_TEMPLATE(SpeMvIme2, _spe_fp16_, 256)->Name("ime2/spe_mv/f16/k256_m256")->UseManualTime();
@@ -1219,6 +1285,7 @@ BENCHMARK_TEMPLATE(SpeMvIme2Packed, _spe_fp16_, 128)->Name("ime2/spe_mv_packed/f
 BENCHMARK_TEMPLATE(SpeMvIme2Packed, _spe_fp16_, 256)->Name("ime2/spe_mv_packed/f16/k256_m256")->UseManualTime();
 BENCHMARK_TEMPLATE(SpeMvIme2Packed, _spe_fp16_, 257)->Name("ime2/spe_mv_packed/f16/k257_m256")->UseManualTime();
 BENCHMARK_TEMPLATE(SpeMvIme2Packed, _spe_fp16_, 259)->Name("ime2/spe_mv_packed/f16/k259_m256")->UseManualTime();
+#endif
 BENCHMARK_TEMPLATE(SpeTileCpyNc, float)->Name("rvv/spe_tile_cpy_nc/f32/12x12x257")->UseManualTime();
 BENCHMARK_TEMPLATE(SpeTileCpyNc, _spe_fp16_)->Name("rvv/spe_tile_cpy_nc/f16/16x16x257")->UseManualTime();
 BENCHMARK_TEMPLATE(SpeIm2col2dNc, float, 1, 1, 2, 2)->Name("rvv/spe_im2col_1x1s2/f32/32x32x65")->UseManualTime();

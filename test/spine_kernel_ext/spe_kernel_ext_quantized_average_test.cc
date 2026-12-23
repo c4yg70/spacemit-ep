@@ -9,15 +9,15 @@
 #include <limits>
 #include <type_traits>
 #include <vector>
-#if defined(SPINE_KERNEL_EXT_AVERAGE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include "core/core.h"
 #endif
 
 namespace {
 namespace ext = mlir::speir::spekernel_ext;
 
-template <typename Fn> void Run(Fn fn) {
-#if defined(SPINE_KERNEL_EXT_AVERAGE_TEST_RVV)
+template <typename Fn> void RunKernel(Fn fn) {
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { fn(); });
@@ -64,7 +64,7 @@ template <typename O> void CheckReduce() {
                     }
                     auto check = [&](auto kernel, std::vector<int8_t> & input, int64_t pitch) {
                         std::fill(actual.begin(), actual.end(), static_cast<O>(77));
-                        Run([&] {
+                        RunKernel([&] {
                             kernel(input.data(), 3, { pitch, stride }, actual.data(), sizeof(O),
                                    { stride * int64_t(sizeof(O)), sizeof(O) }, c, n, iscale, zp, oscale, ozp);
                         });
@@ -73,7 +73,7 @@ template <typename O> void CheckReduce() {
                     using mlir::speir::spekernel::spe_reduce_op;
                     check(ext::scalar::spe_reduce_quantize_nc<int8_t, O, spe_reduce_op::ReduceMean>, nc, nc_pitch);
                     check(ext::scalar::spe_reduce_quantize_cn<int8_t, O, spe_reduce_op::ReduceMean>, cn, cn_pitch);
-#if defined(SPINE_KERNEL_EXT_AVERAGE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                     check(ext::rvv::spe_reduce_quantize_nc<int8_t, O, spe_reduce_op::ReduceMean>, nc, nc_pitch);
                     check(ext::rvv::spe_reduce_quantize_cn<int8_t, O, spe_reduce_op::ReduceMean>, cn, cn_pitch);
 #endif
@@ -140,14 +140,14 @@ template <int NB, int KH, int KW, int SH, int SW, int DH, int DW, size_t EPI> vo
                     }
                     auto check = [&](auto kernel) {
                         std::fill(actual.begin(), actual.end(), 77);
-                        Run([&] {
+                        RunKernel([&] {
                             kernel(rows.data(), actual.data() + 1, rows_count, begin, end, pitch, channels, oh, ow,
                                    ow * out_pitch, out_pitch, include_pad, 0.125f, zp, 0.25f, 3);
                         });
                         EXPECT_EQ(actual, expected);
                     };
                     check(ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, NB, KH, KW, SH, SW, DH, DW, EPI>);
-#if defined(SPINE_KERNEL_EXT_AVERAGE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                     check(ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, NB, KH, KW, SH, SW, DH, DW, EPI>);
 #endif
                 }
@@ -170,14 +170,14 @@ TEST(QuantizedAverageTest, DilatedReluUsesTheOutputZeroPointForNegativeAndEmptyW
     const int8_t * rows[] = { nullptr, nullptr, row, nullptr, nullptr };
     const auto     check  = [&](auto kernel, int8_t negative) {
         std::array<int8_t, 4> output{ 77, 77, 77, 77 };
-        ::Run([&] { kernel(rows, output.data() + 1, 5, 1, 3, 2, 2, 1, 1, 2, 2, 0, .5f, -3, .25f, 11); });
+        RunKernel([&] { kernel(rows, output.data() + 1, 5, 1, 3, 2, 2, 1, 1, 2, 2, 0, .5f, -3, .25f, 11); });
         EXPECT_EQ(output, (std::array<int8_t, 4>{ 77, negative, 33, 77 }));
-        ::Run([&] { kernel(rows, output.data() + 1, 5, 1, 1, 2, 2, 1, 1, 2, 2, 0, .5f, -3, .25f, 11); });
+        RunKernel([&] { kernel(rows, output.data() + 1, 5, 1, 1, 2, 2, 1, 1, 2, 2, 0, .5f, -3, .25f, 11); });
         EXPECT_EQ(output, (std::array<int8_t, 4>{ 77, 11, 11, 77 }));
     };
     check(ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>, 3);
     check(ext::scalar::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_MINMAXCLIP>, 11);
-#if defined(SPINE_KERNEL_EXT_AVERAGE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     check(ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>, 3);
     check(ext::rvv::spe_pool2d_avg_quantize_nc<int8_t, 32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_MINMAXCLIP>, 11);
 #endif
@@ -197,28 +197,28 @@ TEST(QuantizedAverageTest, PoolK3S2D1PaddingAndChannelTail) {
     CheckPool<128, 3, 3, 2, 2, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>();
 }
 
-TEST(QuantizedAverageTest, PoolK5S1D1PaddingAndChannelTail) {
+TEST(QuantizedAverageTest, PoolK5S1D1PaddingAndChannelTail_Full) {
     CheckPool<32, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>();
     CheckPool<32, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>();
     CheckPool<128, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_NONE>();
     CheckPool<128, 5, 5, 1, 1, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>();
 }
 
-TEST(QuantizedAverageTest, PoolK5S2D1PaddingAndChannelTail) {
+TEST(QuantizedAverageTest, PoolK5S2D1PaddingAndChannelTail_Full) {
     CheckPool<32, 5, 5, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>();
     CheckPool<32, 5, 5, 2, 2, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>();
     CheckPool<128, 5, 5, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>();
     CheckPool<128, 5, 5, 2, 2, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>();
 }
 
-TEST(QuantizedAverageTest, PoolK7S2D1PaddingAndChannelTail) {
+TEST(QuantizedAverageTest, PoolK7S2D1PaddingAndChannelTail_Full) {
     CheckPool<32, 7, 7, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>();
     CheckPool<32, 7, 7, 2, 2, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>();
     CheckPool<128, 7, 7, 2, 2, 1, 1, EPILOGUE_TYPE_NONE>();
     CheckPool<128, 7, 7, 2, 2, 1, 1, EPILOGUE_TYPE_MINMAXCLIP>();
 }
 
-TEST(QuantizedAverageTest, PoolK3S1D2PaddingAndChannelTail) {
+TEST(QuantizedAverageTest, PoolK3S1D2PaddingAndChannelTail_Full) {
     CheckPool<32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>();
     CheckPool<32, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_MINMAXCLIP>();
     CheckPool<128, 3, 3, 1, 1, 2, 2, EPILOGUE_TYPE_NONE>();

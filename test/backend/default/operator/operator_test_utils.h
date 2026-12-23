@@ -29,8 +29,15 @@ inline constexpr std::array<DType, 7> kDataMovementTypes{ core::dtype::kInt8,   
                                                           core::dtype::kBool,    core::dtype::kInt16,
                                                           core::dtype::kFloat16, core::dtype::kInt32,
                                                           core::dtype::kFloat32 };
+inline constexpr std::array<DType, 3> kRepresentativeDataMovementTypes{ core::dtype::kInt8, core::dtype::kFloat16,
+                                                                        core::dtype::kFloat32 };
+inline constexpr std::array<DType, 4> kRemainingDataMovementTypes{ core::dtype::kUInt8, core::dtype::kBool,
+                                                                   core::dtype::kInt16, core::dtype::kInt32 };
 Tensor                                MakeBytePatternTensor(DType dtype, const Dims & shape, uint8_t seed = 0);
 
+int                 ToOnnxDType(DType dtype);
+void                DeclareTensorType(framework::SpineTensor & tensor, int onnx_elem_type, const Dims & shape);
+void                AttachInitializers(framework::SpineGraph & graph, const TensorMap & initializers);
 Tensor              MakeTensor(DType dtype, const Dims & shape, const std::vector<double> & values);
 std::vector<double> Values(const Tensor & tensor);
 void                AddInitializer(GraphBuilder &              builder,

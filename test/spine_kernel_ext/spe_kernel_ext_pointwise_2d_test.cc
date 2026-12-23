@@ -12,7 +12,7 @@
 #include <limits>
 #include <type_traits>
 #include <vector>
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include <riscv_vector.h>
 #endif
 
@@ -51,7 +51,7 @@ template <typename I, typename O, spe_unary_op op, bool RVV = false> void UnaryL
     config.precision_mode        = 1;
     auto legacy                  = &scalar::spe_unary<I, O, op>;
     auto candidate               = &ext::scalar::spe_unary_2d<I, O, op>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         if constexpr (op != spe_unary_op::RSqrt) {
             legacy = &mlir::speir::spekernel::rvv::spe_unary<I, O, op>;
@@ -92,7 +92,7 @@ template <typename T, bool RVV> void RsqrtDomainBoundaries() {
     std::array<T, 8> output;
     output.fill(T(0));
     auto kernel = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::RSqrt>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         kernel = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::RSqrt>;
     }
@@ -111,7 +111,7 @@ TEST(Pointwise2DScalar, RsqrtPreservesIeeeDomainBoundaries) {
     RsqrtDomainBoundaries<float, false>();
     RsqrtDomainBoundaries<_spe_fp16_, false>();
 }
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DRvv, RsqrtPreservesIeeeDomainBoundaries) {
     RsqrtDomainBoundaries<float, true>();
     RsqrtDomainBoundaries<_spe_fp16_, true>();
@@ -184,7 +184,7 @@ template <typename I, typename O, spe_unary_op op, bool RVV = false> void Quanti
         config.precision_mode               = 1;
         auto legacy                         = &scalar::spe_unary_quantize<I, O, op>;
         auto candidate                      = &ext::scalar::spe_unary_2d_quantize<I, O, op>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
             legacy    = &mlir::speir::spekernel::rvv::spe_unary_quantize<I, O, op>;
             candidate = &ext::rvv::spe_unary_2d_quantize<I, O, op>;
@@ -233,7 +233,7 @@ template <typename I, typename O, bool RVV = false> void CastLegacyRows() {
     }
     auto legacy    = &scalar::spe_cast<I, O>;
     auto candidate = &ext::scalar::spe_cast_2d<I, O>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         legacy    = &mlir::speir::spekernel::rvv::spe_cast<I, O>;
         candidate = &ext::rvv::spe_cast_2d<I, O>;
@@ -260,7 +260,7 @@ template <typename I, typename O, bool RVV = false> void QuantizeOnnxRows() {
         input[i]          = static_cast<I>(value);
     }
     auto candidate = &ext::scalar::spe_quantize_2d<I, O>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         candidate = &ext::rvv::spe_quantize_2d<I, O>;
     }
@@ -302,7 +302,7 @@ template <typename I, typename O, bool RVV = false> void DequantizeLegacyRows() 
     std::array<int64_t, 1> ss = { sizeof(float) }, zs = { sizeof(I) };
     auto                   candidate = &ext::scalar::spe_dequantize_2d<I, O>;
     auto                   legacy    = &scalar::spe_dequantize<I, O>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         candidate = &ext::rvv::spe_dequantize_2d<I, O>;
         legacy    = &mlir::speir::spekernel::rvv::spe_dequantize<I, O>;
@@ -330,25 +330,24 @@ template <typename I, typename O, bool RVV = false> void RequantizeLegacyBlock()
             }
         }
         auto candidate = &ext::scalar::spe_requantize_2d<I, O>;
-        auto legacy    = &scalar::spe_memcpy2d_quantize<I>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
             candidate = &ext::rvv::spe_requantize_2d<I, O>;
-            legacy    = &mlir::speir::spekernel::rvv::spe_memcpy2d_quantize<I>;
         }
 #endif
         candidate(input.data(), 3, ip, actual.data(), 5, op, rows, cols, 0.125f, 3, 0.25f, 5);
-        if (rvv && std::is_same_v<I, uint8_t>) {
-            // Old u8 omits columns after VL. An exact dyadic independent oracle
-            // fixes that omission without blessing the old untouched output.
-            for (int64_t r = 0; r < rows; ++r) {
-                for (int64_t c = 0; c < cols; ++c) {
-                    expected[5 + r * op + c] =
-                        static_cast<O>(std::nearbyintf(static_cast<float>(input[3 + r * ip + c]) * 0.5f + 3.5f));
-                }
+        // Both ext::scalar::spe_requantize_2d and ext::rvv::spe_requantize_2d fold
+        // out_zp into the affine bias before rounding (io_scale=0.5, io_zp=3.5, exact
+        // in both fp16 and fp32), whereas upstream spine-kernel spe_memcpy2d_quantize
+        // rounds before adding odd out_zp.
+        const float minimum = static_cast<float>(std::numeric_limits<O>::lowest());
+        const float maximum = static_cast<float>(std::numeric_limits<O>::max());
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t c = 0; c < cols; ++c) {
+                const float value =
+                    std::clamp(static_cast<float>(input[3 + r * ip + c]) * 0.5f + 3.5f, minimum, maximum);
+                expected[5 + r * op + c] = static_cast<O>(std::nearbyintf(value));
             }
-        } else {
-            legacy(input.data(), 3, ip, expected.data(), 5, op, 0.125f, 3, 0.25f, 5, rows, cols);
         }
         for (size_t i = 0; i < actual.size(); ++i) {
             Same(expected[i], actual[i]);
@@ -380,7 +379,7 @@ template <typename I, typename O, spe_binary_op op, bool RVV = false> void Binar
             rhs[i] = static_cast<I>(i % 3 + 1.5f);
         }
         auto candidate = &ext::scalar::spe_binary_2d<I, I, O, op>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
             candidate = &ext::rvv::spe_binary_2d<I, I, O, op>;
         }
@@ -401,7 +400,7 @@ template <typename I, typename O, spe_binary_op op, bool RVV = false> void Binar
             }
             if (shape[1] == shape[3]) {
                 auto legacy = &scalar::spe_binary<I, I, O, op, false>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                 if constexpr (RVV) {
                     legacy = &mlir::speir::spekernel::rvv::spe_binary<I, I, O, op, false>;
                 }
@@ -410,7 +409,7 @@ template <typename I, typename O, spe_binary_op op, bool RVV = false> void Binar
                        shape[3], width);
             } else {
                 auto legacy = &scalar::spe_binary<I, I, O, op, true>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                 if constexpr (RVV) {
                     legacy = &mlir::speir::spekernel::rvv::spe_binary<I, I, O, op, true>;
                 }
@@ -440,7 +439,7 @@ void QuantizedBinaryRows(int64_t cols = 517, int64_t rows = 3) {
             rhs[i] = static_cast<T>(i % 7);
         }
         auto candidate = &ext::scalar::spe_binary_2d_quantize<T, T, T, op>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
             candidate = &ext::rvv::spe_binary_2d_quantize<T, T, T, op>;
         }
@@ -475,7 +474,7 @@ void QuantizedBinaryRows(int64_t cols = 517, int64_t rows = 3) {
             }
             if (shape[1] == shape[3]) {
                 auto legacy = &scalar::spe_binary_quantize<T, T, T, op, false>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                 if constexpr (RVV) {
                     legacy = &mlir::speir::spekernel::rvv::spe_binary_quantize<T, T, T, op, false>;
                 }
@@ -484,7 +483,7 @@ void QuantizedBinaryRows(int64_t cols = 517, int64_t rows = 3) {
                        17, 0.25f, 3, 0.0625f, 5);
             } else {
                 auto legacy = &scalar::spe_binary_quantize<T, T, T, op, true>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                 if constexpr (RVV) {
                     legacy = &mlir::speir::spekernel::rvv::spe_binary_quantize<T, T, T, op, true>;
                 }
@@ -566,1065 +565,359 @@ TEST(Pointwise2DArtifacts, UnsupportedInstancesDoNotFallBackToThePublicABI) {
                  std::invalid_argument);
 }
 
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Relu) {
-    UnaryLegacyRows<float, float, spe_unary_op::Relu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_LeakyRelu) {
-    UnaryLegacyRows<float, float, spe_unary_op::LeakyRelu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Sigmoid) {
-    UnaryLegacyRows<float, float, spe_unary_op::Sigmoid, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_HardSigmoid) {
-    UnaryLegacyRows<float, float, spe_unary_op::HardSigmoid, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Swish) {
-    UnaryLegacyRows<float, float, spe_unary_op::Swish, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_HardSwish) {
-    UnaryLegacyRows<float, float, spe_unary_op::HardSwish, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Elu) {
-    UnaryLegacyRows<float, float, spe_unary_op::Elu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Selu) {
-    UnaryLegacyRows<float, float, spe_unary_op::Selu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_GeluTanh) {
-    UnaryLegacyRows<float, float, spe_unary_op::GeluTanh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_GeluErf) {
-    UnaryLegacyRows<float, float, spe_unary_op::GeluErf, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Exp) {
-    UnaryLegacyRows<float, float, spe_unary_op::Exp, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Sqrt) {
-    UnaryLegacyRows<float, float, spe_unary_op::Sqrt, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Reciprocal) {
-    UnaryLegacyRows<float, float, spe_unary_op::Reciprocal, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_RSqrt) {
-    UnaryLegacyRows<float, float, spe_unary_op::RSqrt, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Abs) {
-    UnaryLegacyRows<float, float, spe_unary_op::Abs, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Neg) {
-    UnaryLegacyRows<float, float, spe_unary_op::Neg, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Log) {
-    UnaryLegacyRows<float, float, spe_unary_op::Log, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Erf) {
-    UnaryLegacyRows<float, float, spe_unary_op::Erf, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Softplus) {
-    UnaryLegacyRows<float, float, spe_unary_op::Softplus, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Softsign) {
-    UnaryLegacyRows<float, float, spe_unary_op::Softsign, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Sin) {
-    UnaryLegacyRows<float, float, spe_unary_op::Sin, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Cos) {
-    UnaryLegacyRows<float, float, spe_unary_op::Cos, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Tan) {
-    UnaryLegacyRows<float, float, spe_unary_op::Tan, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Sinh) {
-    UnaryLegacyRows<float, float, spe_unary_op::Sinh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Cosh) {
-    UnaryLegacyRows<float, float, spe_unary_op::Cosh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Tanh) {
-    UnaryLegacyRows<float, float, spe_unary_op::Tanh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Floor) {
-    UnaryLegacyRows<float, float, spe_unary_op::Floor, false>();
-}
-
-TEST(Pointwise2DScalar, unary_float_float_spe_unary_op_Ceil) {
-    UnaryLegacyRows<float, float, spe_unary_op::Ceil, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_float_spe_unary_op_Exp) {
-    UnaryLegacyRows<_spe_fp16_, float, spe_unary_op::Exp, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Relu) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Relu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_LeakyRelu) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::LeakyRelu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Tanh) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Tanh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Sigmoid) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Sigmoid, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_HardSigmoid) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSigmoid, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Swish) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Swish, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_HardSwish) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSwish, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Elu) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Elu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Selu) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Selu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_GeluTanh) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluTanh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_GeluErf) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluErf, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Exp) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Exp, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Sqrt) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Sqrt, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Reciprocal) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Reciprocal, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_RSqrt) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::RSqrt, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Abs) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Abs, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Neg) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Neg, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Log) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Log, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Erf) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Erf, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Softplus) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Softplus, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Softsign) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Softsign, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Sin) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Sin, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Cos) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Cos, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Tan) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Tan, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Sinh) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Sinh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Cosh) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Cosh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Floor) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Floor, false>();
-}
-
-TEST(Pointwise2DScalar, unary_spe_fp16_spe_fp16_spe_unary_op_Ceil) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Ceil, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_Relu) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Relu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_LeakyRelu) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::LeakyRelu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_Tanh) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Tanh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_Sigmoid) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Sigmoid, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_Clip) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Clip, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_HardSigmoid) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::HardSigmoid, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_Swish) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Swish, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_HardSwish) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::HardSwish, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_Elu) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Elu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_GeluTanh) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::GeluTanh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_GeluErf) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::GeluErf, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_Abs) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Abs, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_int8_t_spe_unary_op_Erf) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Erf, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_Relu) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Relu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_LeakyRelu) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::LeakyRelu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_Tanh) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Tanh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_Sigmoid) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Sigmoid, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_Clip) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Clip, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_HardSigmoid) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::HardSigmoid, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_Swish) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Swish, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_HardSwish) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::HardSwish, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_Elu) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Elu, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_GeluTanh) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::GeluTanh, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_GeluErf) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::GeluErf, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_Abs) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Abs, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_uint8_t_uint8_t_spe_unary_op_Erf) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Erf, false>();
-}
-
-TEST(Pointwise2DScalar, unary_quantize_int8_t_float_spe_unary_op_Exp) {
-    QuantizedUnaryLegacyRows<int8_t, float, spe_unary_op::Exp, false>();
-}
-
-TEST(Pointwise2DScalar, binary_quantize_int8_t_int8_t_int8_t_spe_binary_op_ADD) {
-    QuantizedBinaryRows<int8_t, spe_binary_op::ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_quantize_int8_t_int8_t_int8_t_spe_binary_op_MUL) {
-    QuantizedBinaryRows<int8_t, spe_binary_op::MUL, false>();
-}
-
-TEST(Pointwise2DScalar, binary_quantize_int8_t_int8_t_int8_t_spe_binary_op_PReLU) {
-    QuantizedBinaryRows<int8_t, spe_binary_op::PReLU, false>();
-}
-
-TEST(Pointwise2DScalar, binary_quantize_uint8_t_uint8_t_uint8_t_spe_binary_op_ADD) {
-    QuantizedBinaryRows<uint8_t, spe_binary_op::ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_quantize_uint8_t_uint8_t_uint8_t_spe_binary_op_MUL) {
-    QuantizedBinaryRows<uint8_t, spe_binary_op::MUL, false>();
-}
-
-TEST(Pointwise2DScalar, cast_uint8_t_float) {
-    CastLegacyRows<uint8_t, float, false>();
-}
-
-TEST(Pointwise2DScalar, cast_uint8_t_int32_t) {
-    CastLegacyRows<uint8_t, int32_t, false>();
-}
-
-TEST(Pointwise2DScalar, cast_uint8_t_int64_t) {
-    CastLegacyRows<uint8_t, int64_t, false>();
-}
-
-TEST(Pointwise2DScalar, cast_int32_t_float) {
-    CastLegacyRows<int32_t, float, false>();
-}
-
-TEST(Pointwise2DScalar, cast_int64_t_spe_fp16) {
-    CastLegacyRows<int64_t, _spe_fp16_, false>();
-}
-
-TEST(Pointwise2DScalar, cast_int32_t_uint8_t) {
-    CastLegacyRows<int32_t, uint8_t, false>();
-}
-
-TEST(Pointwise2DScalar, cast_int32_t_int64_t) {
-    CastLegacyRows<int32_t, int64_t, false>();
-}
-
-TEST(Pointwise2DScalar, cast_int64_t_float) {
-    CastLegacyRows<int64_t, float, false>();
-}
-
-TEST(Pointwise2DScalar, cast_int64_t_uint8_t) {
-    CastLegacyRows<int64_t, uint8_t, false>();
-}
-
-TEST(Pointwise2DScalar, cast_int64_t_int32_t) {
-    CastLegacyRows<int64_t, int32_t, false>();
-}
-
-TEST(Pointwise2DScalar, cast_float_spe_fp16) {
-    CastLegacyRows<float, _spe_fp16_, false>();
-}
-
-TEST(Pointwise2DScalar, cast_float_int32_t) {
-    CastLegacyRows<float, int32_t, false>();
-}
-
-TEST(Pointwise2DScalar, cast_float_int64_t) {
-    CastLegacyRows<float, int64_t, false>();
-}
-
-TEST(Pointwise2DScalar, cast_spe_fp16_float) {
-    CastLegacyRows<_spe_fp16_, float, false>();
-}
-
-TEST(Pointwise2DScalar, cast_spe_fp16_int32_t) {
-    CastLegacyRows<_spe_fp16_, int32_t, false>();
-}
-
-TEST(Pointwise2DScalar, cast_spe_fp16_int64_t) {
-    CastLegacyRows<_spe_fp16_, int64_t, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_float_spe_binary_op_ADD) {
-    BinaryLegacyRows<float, float, spe_binary_op::ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_float_spe_binary_op_SUB) {
-    BinaryLegacyRows<float, float, spe_binary_op::SUB, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_float_spe_binary_op_MUL) {
-    BinaryLegacyRows<float, float, spe_binary_op::MUL, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_float_spe_binary_op_DIV) {
-    BinaryLegacyRows<float, float, spe_binary_op::DIV, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_float_spe_binary_op_MUL_ADD) {
-    BinaryLegacyRows<float, float, spe_binary_op::MUL_ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_float_spe_binary_op_POW) {
-    BinaryLegacyRows<float, float, spe_binary_op::POW, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_spe_fp16_spe_binary_op_ADD) {
-    BinaryLegacyRows<float, _spe_fp16_, spe_binary_op::ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_spe_fp16_spe_binary_op_SUB) {
-    BinaryLegacyRows<float, _spe_fp16_, spe_binary_op::SUB, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_spe_fp16_spe_binary_op_MUL) {
-    BinaryLegacyRows<float, _spe_fp16_, spe_binary_op::MUL, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_spe_fp16_spe_binary_op_DIV) {
-    BinaryLegacyRows<float, _spe_fp16_, spe_binary_op::DIV, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_spe_fp16_spe_binary_op_MUL_ADD) {
-    BinaryLegacyRows<float, _spe_fp16_, spe_binary_op::MUL_ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_spe_fp16_spe_binary_op_POW) {
-    BinaryLegacyRows<float, _spe_fp16_, spe_binary_op::POW, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_ADD) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_SUB) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::SUB, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_MUL) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::MUL, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_DIV) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::DIV, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_MUL_ADD) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::MUL_ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_POW) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::POW, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_float_spe_binary_op_ADD) {
-    BinaryLegacyRows<_spe_fp16_, float, spe_binary_op::ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_float_spe_binary_op_SUB) {
-    BinaryLegacyRows<_spe_fp16_, float, spe_binary_op::SUB, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_float_spe_binary_op_MUL) {
-    BinaryLegacyRows<_spe_fp16_, float, spe_binary_op::MUL, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_float_spe_binary_op_DIV) {
-    BinaryLegacyRows<_spe_fp16_, float, spe_binary_op::DIV, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_float_spe_binary_op_MUL_ADD) {
-    BinaryLegacyRows<_spe_fp16_, float, spe_binary_op::MUL_ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_float_spe_binary_op_POW) {
-    BinaryLegacyRows<_spe_fp16_, float, spe_binary_op::POW, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int64_t_int64_t_int64_t_spe_binary_op_ADD) {
-    BinaryLegacyRows<int64_t, int64_t, spe_binary_op::ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int64_t_int64_t_int64_t_spe_binary_op_SUB) {
-    BinaryLegacyRows<int64_t, int64_t, spe_binary_op::SUB, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int64_t_int64_t_int64_t_spe_binary_op_MUL) {
-    BinaryLegacyRows<int64_t, int64_t, spe_binary_op::MUL, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int64_t_int64_t_int64_t_spe_binary_op_DIV) {
-    BinaryLegacyRows<int64_t, int64_t, spe_binary_op::DIV, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int64_t_int64_t_int64_t_spe_binary_op_MUL_ADD) {
-    BinaryLegacyRows<int64_t, int64_t, spe_binary_op::MUL_ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int64_t_int64_t_int64_t_spe_binary_op_POW) {
-    BinaryLegacyRows<int64_t, int64_t, spe_binary_op::POW, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int32_t_int32_t_int32_t_spe_binary_op_ADD) {
-    BinaryLegacyRows<int32_t, int32_t, spe_binary_op::ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int32_t_int32_t_int32_t_spe_binary_op_SUB) {
-    BinaryLegacyRows<int32_t, int32_t, spe_binary_op::SUB, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int32_t_int32_t_int32_t_spe_binary_op_MUL) {
-    BinaryLegacyRows<int32_t, int32_t, spe_binary_op::MUL, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int32_t_int32_t_int32_t_spe_binary_op_DIV) {
-    BinaryLegacyRows<int32_t, int32_t, spe_binary_op::DIV, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int32_t_int32_t_int32_t_spe_binary_op_MUL_ADD) {
-    BinaryLegacyRows<int32_t, int32_t, spe_binary_op::MUL_ADD, false>();
-}
-
-TEST(Pointwise2DScalar, binary_int32_t_int32_t_int32_t_spe_binary_op_POW) {
-    BinaryLegacyRows<int32_t, int32_t, spe_binary_op::POW, false>();
-}
-
-TEST(Pointwise2DScalar, binary_float_float_float_spe_binary_op_PReLU) {
-    BinaryLegacyRows<float, float, spe_binary_op::PReLU, false>();
-}
-
-TEST(Pointwise2DScalar, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_PReLU) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::PReLU, false>();
-}
-
-TEST(Pointwise2DScalar, quantize_float_int16_t) {
-    QuantizeOnnxRows<float, int16_t, false>();
-}
-
-TEST(Pointwise2DScalar, quantize_float_int32_t) {
-    QuantizeOnnxRows<float, int32_t, false>();
-}
-
-TEST(Pointwise2DScalar, quantize_float_uint8_t) {
-    QuantizeOnnxRows<float, uint8_t, false>();
-}
-
-TEST(Pointwise2DScalar, quantize_float_int8_t) {
-    QuantizeOnnxRows<float, int8_t, false>();
-}
-
-TEST(Pointwise2DScalar, quantize_spe_fp16_uint8_t) {
-    QuantizeOnnxRows<_spe_fp16_, uint8_t, false>();
-}
-
-TEST(Pointwise2DScalar, quantize_spe_fp16_int8_t) {
-    QuantizeOnnxRows<_spe_fp16_, int8_t, false>();
-}
-
-TEST(Pointwise2DScalar, dequantize_int16_t_float) {
-    DequantizeLegacyRows<int16_t, float, false>();
-}
-
-TEST(Pointwise2DScalar, dequantize_int32_t_float) {
-    DequantizeLegacyRows<int32_t, float, false>();
-}
-
-TEST(Pointwise2DScalar, dequantize_uint8_t_float) {
-    DequantizeLegacyRows<uint8_t, float, false>();
-}
-
-TEST(Pointwise2DScalar, dequantize_int8_t_float) {
-    DequantizeLegacyRows<int8_t, float, false>();
-}
-
-TEST(Pointwise2DScalar, requantize_int8_t_int8_t) {
-    RequantizeLegacyBlock<int8_t, int8_t, false>();
-}
-
-TEST(Pointwise2DScalar, requantize_uint8_t_uint8_t) {
-    RequantizeLegacyBlock<uint8_t, uint8_t, false>();
-}
-
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Relu) {
-    UnaryLegacyRows<float, float, spe_unary_op::Relu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_LeakyRelu) {
-    UnaryLegacyRows<float, float, spe_unary_op::LeakyRelu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Tanh) {
-    UnaryLegacyRows<float, float, spe_unary_op::Tanh, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Sigmoid) {
-    UnaryLegacyRows<float, float, spe_unary_op::Sigmoid, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_HardSigmoid) {
-    UnaryLegacyRows<float, float, spe_unary_op::HardSigmoid, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Swish) {
-    UnaryLegacyRows<float, float, spe_unary_op::Swish, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_HardSwish) {
-    UnaryLegacyRows<float, float, spe_unary_op::HardSwish, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Elu) {
-    UnaryLegacyRows<float, float, spe_unary_op::Elu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Selu) {
-    UnaryLegacyRows<float, float, spe_unary_op::Selu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_GeluTanh) {
-    UnaryLegacyRows<float, float, spe_unary_op::GeluTanh, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_GeluErf) {
-    UnaryLegacyRows<float, float, spe_unary_op::GeluErf, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Exp) {
-    UnaryLegacyRows<float, float, spe_unary_op::Exp, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Sqrt) {
-    UnaryLegacyRows<float, float, spe_unary_op::Sqrt, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Reciprocal) {
-    UnaryLegacyRows<float, float, spe_unary_op::Reciprocal, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_RSqrt) {
-    UnaryLegacyRows<float, float, spe_unary_op::RSqrt, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Abs) {
-    UnaryLegacyRows<float, float, spe_unary_op::Abs, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Neg) {
-    UnaryLegacyRows<float, float, spe_unary_op::Neg, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Log) {
-    UnaryLegacyRows<float, float, spe_unary_op::Log, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Sin) {
-    UnaryLegacyRows<float, float, spe_unary_op::Sin, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Cos) {
-    UnaryLegacyRows<float, float, spe_unary_op::Cos, true>();
-}
-
-TEST(Pointwise2DRvv, unary_float_float_spe_unary_op_Erf) {
-    UnaryLegacyRows<float, float, spe_unary_op::Erf, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_float_spe_unary_op_Exp) {
-    UnaryLegacyRows<_spe_fp16_, float, spe_unary_op::Exp, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Relu) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Relu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_LeakyRelu) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::LeakyRelu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Tanh) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Tanh, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Sigmoid) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Sigmoid, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_HardSigmoid) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSigmoid, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Swish) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Swish, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_HardSwish) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSwish, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Elu) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Elu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Selu) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Selu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_GeluTanh) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluTanh, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_GeluErf) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluErf, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Exp) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Exp, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Sqrt) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Sqrt, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Reciprocal) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Reciprocal, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_RSqrt) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::RSqrt, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Abs) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Abs, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Neg) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Neg, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Log) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Log, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Sin) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Sin, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Cos) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Cos, true>();
-}
-
-TEST(Pointwise2DRvv, unary_spe_fp16_spe_fp16_spe_unary_op_Erf) {
-    UnaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_unary_op::Erf, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_Relu) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Relu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_LeakyRelu) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::LeakyRelu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_Tanh) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Tanh, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_Sigmoid) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Sigmoid, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_Clip) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Clip, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_HardSigmoid) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::HardSigmoid, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_Swish) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Swish, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_HardSwish) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::HardSwish, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_Elu) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::Elu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_GeluTanh) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::GeluTanh, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_int8_t_spe_unary_op_GeluErf) {
-    QuantizedUnaryLegacyRows<int8_t, int8_t, spe_unary_op::GeluErf, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_Relu) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Relu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_LeakyRelu) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::LeakyRelu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_Tanh) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Tanh, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_Sigmoid) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Sigmoid, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_Clip) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Clip, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_HardSigmoid) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::HardSigmoid, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_Swish) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Swish, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_HardSwish) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::HardSwish, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_Elu) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::Elu, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_GeluTanh) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::GeluTanh, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_uint8_t_uint8_t_spe_unary_op_GeluErf) {
-    QuantizedUnaryLegacyRows<uint8_t, uint8_t, spe_unary_op::GeluErf, true>();
-}
-
-TEST(Pointwise2DRvv, unary_quantize_int8_t_float_spe_unary_op_Exp) {
-    QuantizedUnaryLegacyRows<int8_t, float, spe_unary_op::Exp, true>();
-}
-
-TEST(Pointwise2DRvv, binary_quantize_int8_t_int8_t_int8_t_spe_binary_op_PReLU) {
-    QuantizedBinaryRows<int8_t, spe_binary_op::PReLU, true>();
-}
-
-TEST(Pointwise2DRvv, binary_quantize_int8_t_int8_t_int8_t_spe_binary_op_ADD) {
-    QuantizedBinaryRows<int8_t, spe_binary_op::ADD, true>();
-}
-
-TEST(Pointwise2DRvv, binary_quantize_uint8_t_uint8_t_uint8_t_spe_binary_op_ADD) {
-    QuantizedBinaryRows<uint8_t, spe_binary_op::ADD, true>();
-}
-
-TEST(Pointwise2DRvv, binary_quantize_int8_t_int8_t_int8_t_spe_binary_op_MUL) {
-    QuantizedBinaryRows<int8_t, spe_binary_op::MUL, true>();
-}
-
-TEST(Pointwise2DRvv, binary_quantize_uint8_t_uint8_t_uint8_t_spe_binary_op_MUL) {
-    QuantizedBinaryRows<uint8_t, spe_binary_op::MUL, true>();
-}
-
-TEST(Pointwise2DRvv, cast_uint8_t_float) {
-    CastLegacyRows<uint8_t, float, true>();
-}
-
-TEST(Pointwise2DRvv, cast_uint8_t_int32_t) {
-    CastLegacyRows<uint8_t, int32_t, true>();
-}
-
-TEST(Pointwise2DRvv, cast_uint8_t_int64_t) {
-    CastLegacyRows<uint8_t, int64_t, true>();
-}
-
-TEST(Pointwise2DRvv, cast_int32_t_float) {
-    CastLegacyRows<int32_t, float, true>();
-}
-
-TEST(Pointwise2DRvv, cast_int32_t_uint8_t) {
-    CastLegacyRows<int32_t, uint8_t, true>();
-}
-
-TEST(Pointwise2DRvv, cast_int32_t_int64_t) {
-    CastLegacyRows<int32_t, int64_t, true>();
-}
-
-TEST(Pointwise2DRvv, cast_int64_t_float) {
-    CastLegacyRows<int64_t, float, true>();
-}
-
-TEST(Pointwise2DRvv, cast_int64_t_uint8_t) {
-    CastLegacyRows<int64_t, uint8_t, true>();
-}
-
-TEST(Pointwise2DRvv, cast_int64_t_int32_t) {
-    CastLegacyRows<int64_t, int32_t, true>();
-}
-
-TEST(Pointwise2DRvv, cast_float_spe_fp16) {
-    CastLegacyRows<float, _spe_fp16_, true>();
-}
-
-TEST(Pointwise2DRvv, cast_float_int32_t) {
-    CastLegacyRows<float, int32_t, true>();
-}
-
-TEST(Pointwise2DRvv, cast_float_int64_t) {
-    CastLegacyRows<float, int64_t, true>();
-}
-
-TEST(Pointwise2DRvv, cast_spe_fp16_float) {
-    CastLegacyRows<_spe_fp16_, float, true>();
-}
-
-TEST(Pointwise2DRvv, cast_spe_fp16_int32_t) {
-    CastLegacyRows<_spe_fp16_, int32_t, true>();
-}
-
-TEST(Pointwise2DRvv, cast_spe_fp16_int64_t) {
-    CastLegacyRows<_spe_fp16_, int64_t, true>();
-}
-
-TEST(Pointwise2DRvv, binary_float_float_float_spe_binary_op_ADD) {
-    BinaryLegacyRows<float, float, spe_binary_op::ADD, true>();
-}
-
-TEST(Pointwise2DRvv, binary_float_float_float_spe_binary_op_SUB) {
-    BinaryLegacyRows<float, float, spe_binary_op::SUB, true>();
-}
-
-TEST(Pointwise2DRvv, binary_float_float_float_spe_binary_op_MUL) {
-    BinaryLegacyRows<float, float, spe_binary_op::MUL, true>();
-}
-
-TEST(Pointwise2DRvv, binary_float_float_float_spe_binary_op_DIV) {
-    BinaryLegacyRows<float, float, spe_binary_op::DIV, true>();
-}
-
-TEST(Pointwise2DRvv, binary_float_float_float_spe_binary_op_MUL_ADD) {
-    BinaryLegacyRows<float, float, spe_binary_op::MUL_ADD, true>();
-}
-
-TEST(Pointwise2DRvv, binary_float_float_float_spe_binary_op_POW) {
-    BinaryLegacyRows<float, float, spe_binary_op::POW, true>();
-}
-
-TEST(Pointwise2DRvv, binary_float_float_float_spe_binary_op_PReLU) {
-    BinaryLegacyRows<float, float, spe_binary_op::PReLU, true>();
-}
-
-TEST(Pointwise2DRvv, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_ADD) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::ADD, true>();
-}
-
-TEST(Pointwise2DRvv, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_SUB) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::SUB, true>();
-}
-
-TEST(Pointwise2DRvv, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_MUL) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::MUL, true>();
-}
-
-TEST(Pointwise2DRvv, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_DIV) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::DIV, true>();
-}
-
-TEST(Pointwise2DRvv, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_MUL_ADD) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::MUL_ADD, true>();
-}
-
-TEST(Pointwise2DRvv, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_POW) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::POW, true>();
-}
-
-TEST(Pointwise2DRvv, binary_spe_fp16_spe_fp16_spe_fp16_spe_binary_op_PReLU) {
-    BinaryLegacyRows<_spe_fp16_, _spe_fp16_, spe_binary_op::PReLU, true>();
-}
-
-TEST(Pointwise2DRvv, quantize_float_int16_t) {
-    QuantizeOnnxRows<float, int16_t, true>();
-}
-
-TEST(Pointwise2DRvv, quantize_float_int32_t) {
-    QuantizeOnnxRows<float, int32_t, true>();
-}
-
-TEST(Pointwise2DRvv, quantize_float_uint8_t) {
-    QuantizeOnnxRows<float, uint8_t, true>();
-}
-
-TEST(Pointwise2DRvv, quantize_float_int8_t) {
-    QuantizeOnnxRows<float, int8_t, true>();
-}
-
-TEST(Pointwise2DRvv, quantize_spe_fp16_uint8_t) {
-    QuantizeOnnxRows<_spe_fp16_, uint8_t, true>();
-}
-
-TEST(Pointwise2DRvv, quantize_spe_fp16_int8_t) {
-    QuantizeOnnxRows<_spe_fp16_, int8_t, true>();
-}
-
-TEST(Pointwise2DRvv, dequantize_int16_t_float) {
-    DequantizeLegacyRows<int16_t, float, true>();
-}
-
-TEST(Pointwise2DRvv, dequantize_int32_t_float) {
-    DequantizeLegacyRows<int32_t, float, true>();
-}
-
-TEST(Pointwise2DRvv, dequantize_uint8_t_float) {
-    DequantizeLegacyRows<uint8_t, float, true>();
-}
-
-TEST(Pointwise2DRvv, dequantize_int8_t_float) {
-    DequantizeLegacyRows<int8_t, float, true>();
+template <typename T> constexpr int DTypeId() {
+    if constexpr (std::is_same_v<T, float>) {
+        return int(SpeKernelDType::kFloat32);
+    } else if constexpr (std::is_same_v<T, _spe_fp16_>) {
+        return int(SpeKernelDType::kFloat16);
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+        return int(SpeKernelDType::kInt8);
+    } else if constexpr (std::is_same_v<T, uint8_t>) {
+        return int(SpeKernelDType::kUInt8);
+    } else if constexpr (std::is_same_v<T, int16_t>) {
+        return int(SpeKernelDType::kInt16);
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        return int(SpeKernelDType::kInt32);
+    } else if constexpr (std::is_same_v<T, int64_t>) {
+        return int(SpeKernelDType::kInt64);
+    } else {
+        static_assert(std::is_same_v<T, float>, "Unsupported pointwise 2D test dtype");
+    }
+}
+
+template <typename T> constexpr const char * TypeName() {
+    if constexpr (std::is_same_v<T, float>) {
+        return "float";
+    } else if constexpr (std::is_same_v<T, _spe_fp16_>) {
+        return "_spe_fp16_";
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+        return "int8_t";
+    } else if constexpr (std::is_same_v<T, uint8_t>) {
+        return "uint8_t";
+    } else if constexpr (std::is_same_v<T, int16_t>) {
+        return "int16_t";
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        return "int32_t";
+    } else if constexpr (std::is_same_v<T, int64_t>) {
+        return "int64_t";
+    } else {
+        return "unknown";
+    }
+}
+
+const char * UnaryOpName(spe_unary_op op) {
+    switch (op) {
+        case spe_unary_op::Relu:
+            return "Relu";
+        case spe_unary_op::LeakyRelu:
+            return "LeakyRelu";
+        case spe_unary_op::Sigmoid:
+            return "Sigmoid";
+        case spe_unary_op::HardSigmoid:
+            return "HardSigmoid";
+        case spe_unary_op::Swish:
+            return "Swish";
+        case spe_unary_op::HardSwish:
+            return "HardSwish";
+        case spe_unary_op::Elu:
+            return "Elu";
+        case spe_unary_op::Selu:
+            return "Selu";
+        case spe_unary_op::Celu:
+            return "Celu";
+        case spe_unary_op::GeluTanh:
+            return "GeluTanh";
+        case spe_unary_op::GeluErf:
+            return "GeluErf";
+        case spe_unary_op::Exp:
+            return "Exp";
+        case spe_unary_op::Sqrt:
+            return "Sqrt";
+        case spe_unary_op::Reciprocal:
+            return "Reciprocal";
+        case spe_unary_op::RSqrt:
+            return "RSqrt";
+        case spe_unary_op::Abs:
+            return "Abs";
+        case spe_unary_op::Neg:
+            return "Neg";
+        case spe_unary_op::Log:
+            return "Log";
+        case spe_unary_op::Erf:
+            return "Erf";
+        case spe_unary_op::Softplus:
+            return "Softplus";
+        case spe_unary_op::Softsign:
+            return "Softsign";
+        case spe_unary_op::Sin:
+            return "Sin";
+        case spe_unary_op::Cos:
+            return "Cos";
+        case spe_unary_op::Tan:
+            return "Tan";
+        case spe_unary_op::Sinh:
+            return "Sinh";
+        case spe_unary_op::Cosh:
+            return "Cosh";
+        case spe_unary_op::Tanh:
+            return "Tanh";
+        case spe_unary_op::Floor:
+            return "Floor";
+        case spe_unary_op::Ceil:
+            return "Ceil";
+        case spe_unary_op::Clip:
+            return "Clip";
+        default:
+            return "UnknownUnaryOp";
+    }
+}
+
+const char * BinaryOpName(spe_binary_op op) {
+    switch (op) {
+        case spe_binary_op::ADD:
+            return "ADD";
+        case spe_binary_op::SUB:
+            return "SUB";
+        case spe_binary_op::MUL:
+            return "MUL";
+        case spe_binary_op::DIV:
+            return "DIV";
+        case spe_binary_op::MUL_ADD:
+            return "MUL_ADD";
+        case spe_binary_op::POW:
+            return "POW";
+        case spe_binary_op::PReLU:
+            return "PReLU";
+        default:
+            return "UnknownBinaryOp";
+    }
+}
+
+template <typename I, typename O, bool RVV, spe_unary_op... Ops> void RunUnaryOps() {
+    (([&] {
+         SCOPED_TRACE(::testing::Message()
+                      << "unary<" << TypeName<I>() << ", " << TypeName<O>() << ", " << UnaryOpName(Ops) << ">");
+         UnaryLegacyRows<I, O, Ops, RVV>();
+     }()),
+     ...);
+}
+
+template <typename I, typename O, bool RVV, spe_unary_op... Ops> void RunQuantizedUnaryOps() {
+    (([&] {
+         SCOPED_TRACE(::testing::Message() << "unary_quantize<" << TypeName<I>() << ", " << TypeName<O>() << ", "
+                                           << UnaryOpName(Ops) << ">");
+         QuantizedUnaryLegacyRows<I, O, Ops, RVV>();
+     }()),
+     ...);
+}
+
+template <typename I, typename O, bool RVV, spe_binary_op... Ops> void RunBinaryOps() {
+    (([&] {
+         SCOPED_TRACE(::testing::Message()
+                      << "binary<" << TypeName<I>() << ", " << TypeName<O>() << ", " << BinaryOpName(Ops) << ">");
+         BinaryLegacyRows<I, O, Ops, RVV>();
+     }()),
+     ...);
+}
+
+template <typename T, bool RVV, spe_binary_op... Ops> void RunQuantizedBinaryOps() {
+    (([&] {
+         SCOPED_TRACE(::testing::Message() << "binary_quantize<" << TypeName<T>() << ", " << BinaryOpName(Ops) << ">");
+         QuantizedBinaryRows<T, Ops, RVV>();
+     }()),
+     ...);
+}
+
+template <typename I, typename O, bool RVV> void RunCastPair() {
+    SCOPED_TRACE(::testing::Message() << "cast<" << TypeName<I>() << ", " << TypeName<O>() << ">");
+    CastLegacyRows<I, O, RVV>();
+}
+
+template <typename I, typename O, bool RVV> void RunQuantizePair() {
+    SCOPED_TRACE(::testing::Message() << "quantize<" << TypeName<I>() << ", " << TypeName<O>() << ">");
+    QuantizeOnnxRows<I, O, RVV>();
+}
+
+template <typename I, typename O, bool RVV> void RunDequantizePair() {
+    SCOPED_TRACE(::testing::Message() << "dequantize<" << TypeName<I>() << ", " << TypeName<O>() << ">");
+    DequantizeLegacyRows<I, O, RVV>();
+}
+
+template <typename I, typename O, bool RVV> void RunRequantizePair() {
+    SCOPED_TRACE(::testing::Message() << "requantize<" << TypeName<I>() << ", " << TypeName<O>() << ">");
+    RequantizeLegacyBlock<I, O, RVV>();
+}
+
+template <bool RVV> void RunCorePointwiseSmoke() {
+    RunUnaryOps<float, float, RVV, spe_unary_op::Relu, spe_unary_op::Sigmoid, spe_unary_op::Swish,
+                spe_unary_op::GeluErf, spe_unary_op::Exp, spe_unary_op::RSqrt>();
+    RunUnaryOps<_spe_fp16_, _spe_fp16_, RVV, spe_unary_op::Relu, spe_unary_op::GeluErf, spe_unary_op::Exp>();
+    RunUnaryOps<_spe_fp16_, float, RVV, spe_unary_op::Exp>();
+    RunQuantizedUnaryOps<int8_t, int8_t, RVV, spe_unary_op::Relu, spe_unary_op::Sigmoid, spe_unary_op::Swish>();
+    RunQuantizedUnaryOps<uint8_t, uint8_t, RVV, spe_unary_op::Relu, spe_unary_op::Clip>();
+    RunQuantizedUnaryOps<int8_t, float, RVV, spe_unary_op::Exp>();
+    RunBinaryOps<float, float, RVV, spe_binary_op::ADD, spe_binary_op::MUL, spe_binary_op::DIV, spe_binary_op::PReLU>();
+    RunBinaryOps<_spe_fp16_, _spe_fp16_, RVV, spe_binary_op::ADD, spe_binary_op::MUL, spe_binary_op::PReLU>();
+    if constexpr (!RVV) {
+        RunBinaryOps<int32_t, int32_t, false, spe_binary_op::ADD, spe_binary_op::MUL>();
+    }
+    RunQuantizedBinaryOps<int8_t, RVV, spe_binary_op::ADD, spe_binary_op::MUL, spe_binary_op::PReLU>();
+    RunCastPair<float, _spe_fp16_, RVV>();
+    RunCastPair<_spe_fp16_, float, RVV>();
+    RunCastPair<int32_t, float, RVV>();
+    RunQuantizePair<float, int8_t, RVV>();
+    RunDequantizePair<int8_t, float, RVV>();
+    RunRequantizePair<int8_t, int8_t, RVV>();
+}
+
+TEST(Pointwise2DScalar, CoreUnaryBinaryCastAndQdqSmoke) {
+    RunCorePointwiseSmoke<false>();
+}
+
+TEST(Pointwise2DScalar, UnaryFloatMatrix_Full) {
+    RunUnaryOps<float, float, false, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Sigmoid,
+                spe_unary_op::HardSigmoid, spe_unary_op::Swish, spe_unary_op::HardSwish, spe_unary_op::Elu,
+                spe_unary_op::Selu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf, spe_unary_op::Exp,
+                spe_unary_op::Sqrt, spe_unary_op::Reciprocal, spe_unary_op::RSqrt, spe_unary_op::Abs, spe_unary_op::Neg,
+                spe_unary_op::Log, spe_unary_op::Erf, spe_unary_op::Softplus, spe_unary_op::Softsign, spe_unary_op::Sin,
+                spe_unary_op::Cos, spe_unary_op::Tan, spe_unary_op::Sinh, spe_unary_op::Cosh, spe_unary_op::Tanh,
+                spe_unary_op::Floor, spe_unary_op::Ceil>();
+    RunUnaryOps<_spe_fp16_, float, false, spe_unary_op::Exp>();
+    RunUnaryOps<_spe_fp16_, _spe_fp16_, false, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                spe_unary_op::Sigmoid, spe_unary_op::HardSigmoid, spe_unary_op::Swish, spe_unary_op::HardSwish,
+                spe_unary_op::Elu, spe_unary_op::Selu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf, spe_unary_op::Exp,
+                spe_unary_op::Sqrt, spe_unary_op::Reciprocal, spe_unary_op::RSqrt, spe_unary_op::Abs, spe_unary_op::Neg,
+                spe_unary_op::Log, spe_unary_op::Erf, spe_unary_op::Softplus, spe_unary_op::Softsign, spe_unary_op::Sin,
+                spe_unary_op::Cos, spe_unary_op::Tan, spe_unary_op::Sinh, spe_unary_op::Cosh, spe_unary_op::Floor,
+                spe_unary_op::Ceil>();
+}
+
+TEST(Pointwise2DScalar, UnaryQuantizedMatrix_Full) {
+    RunQuantizedUnaryOps<int8_t, int8_t, false, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                         spe_unary_op::Sigmoid, spe_unary_op::Clip, spe_unary_op::HardSigmoid, spe_unary_op::Swish,
+                         spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf,
+                         spe_unary_op::Abs, spe_unary_op::Erf>();
+    RunQuantizedUnaryOps<uint8_t, uint8_t, false, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                         spe_unary_op::Sigmoid, spe_unary_op::Clip, spe_unary_op::HardSigmoid, spe_unary_op::Swish,
+                         spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf,
+                         spe_unary_op::Abs, spe_unary_op::Erf>();
+    RunQuantizedUnaryOps<int8_t, float, false, spe_unary_op::Exp>();
+}
+
+TEST(Pointwise2DScalar, BinaryMatrix_Full) {
+    RunBinaryOps<float, float, false, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL, spe_binary_op::DIV,
+                 spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU>();
+    RunBinaryOps<float, _spe_fp16_, false, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
+                 spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW>();
+    RunBinaryOps<_spe_fp16_, _spe_fp16_, false, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
+                 spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU>();
+    RunBinaryOps<_spe_fp16_, float, false, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
+                 spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW>();
+    RunBinaryOps<int64_t, int64_t, false, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
+                 spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW>();
+    RunBinaryOps<int32_t, int32_t, false, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
+                 spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW>();
+    RunQuantizedBinaryOps<int8_t, false, spe_binary_op::ADD, spe_binary_op::MUL, spe_binary_op::PReLU>();
+    RunQuantizedBinaryOps<uint8_t, false, spe_binary_op::ADD, spe_binary_op::MUL>();
+}
+
+TEST(Pointwise2DScalar, CastAndQdqMatrix_Full) {
+    RunCastPair<uint8_t, float, false>();
+    RunCastPair<uint8_t, int32_t, false>();
+    RunCastPair<uint8_t, int64_t, false>();
+    RunCastPair<int32_t, float, false>();
+    RunCastPair<int64_t, _spe_fp16_, false>();
+    RunCastPair<int32_t, uint8_t, false>();
+    RunCastPair<int32_t, int64_t, false>();
+    RunCastPair<int64_t, float, false>();
+    RunCastPair<int64_t, uint8_t, false>();
+    RunCastPair<int64_t, int32_t, false>();
+    RunCastPair<float, _spe_fp16_, false>();
+    RunCastPair<float, int32_t, false>();
+    RunCastPair<float, int64_t, false>();
+    RunCastPair<_spe_fp16_, float, false>();
+    RunCastPair<_spe_fp16_, int32_t, false>();
+    RunCastPair<_spe_fp16_, int64_t, false>();
+    RunQuantizePair<float, int16_t, false>();
+    RunQuantizePair<float, int32_t, false>();
+    RunQuantizePair<float, uint8_t, false>();
+    RunQuantizePair<float, int8_t, false>();
+    RunQuantizePair<_spe_fp16_, uint8_t, false>();
+    RunQuantizePair<_spe_fp16_, int8_t, false>();
+    RunDequantizePair<int16_t, float, false>();
+    RunDequantizePair<int32_t, float, false>();
+    RunDequantizePair<uint8_t, float, false>();
+    RunDequantizePair<int8_t, float, false>();
+    RunRequantizePair<int8_t, int8_t, false>();
+    RunRequantizePair<uint8_t, uint8_t, false>();
+}
+
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+TEST(Pointwise2DRvv, CoreUnaryBinaryCastAndQdqSmoke) {
+    RunCorePointwiseSmoke<true>();
+}
+
+TEST(Pointwise2DRvv, UnaryFloatMatrix_Full) {
+    RunUnaryOps<float, float, true, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                spe_unary_op::Sigmoid, spe_unary_op::HardSigmoid, spe_unary_op::Swish, spe_unary_op::HardSwish,
+                spe_unary_op::Elu, spe_unary_op::Selu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf, spe_unary_op::Exp,
+                spe_unary_op::Sqrt, spe_unary_op::Reciprocal, spe_unary_op::RSqrt, spe_unary_op::Abs, spe_unary_op::Neg,
+                spe_unary_op::Log, spe_unary_op::Sin, spe_unary_op::Cos, spe_unary_op::Erf>();
+    RunUnaryOps<_spe_fp16_, float, true, spe_unary_op::Exp>();
+    RunUnaryOps<_spe_fp16_, _spe_fp16_, true, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                spe_unary_op::Sigmoid, spe_unary_op::HardSigmoid, spe_unary_op::Swish, spe_unary_op::HardSwish,
+                spe_unary_op::Elu, spe_unary_op::Selu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf, spe_unary_op::Exp,
+                spe_unary_op::Sqrt, spe_unary_op::Reciprocal, spe_unary_op::RSqrt, spe_unary_op::Abs, spe_unary_op::Neg,
+                spe_unary_op::Log, spe_unary_op::Sin, spe_unary_op::Cos, spe_unary_op::Erf>();
+}
+
+TEST(Pointwise2DRvv, UnaryQuantizedMatrix_Full) {
+    RunQuantizedUnaryOps<int8_t, int8_t, true, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                         spe_unary_op::Sigmoid, spe_unary_op::Clip, spe_unary_op::HardSigmoid, spe_unary_op::Swish,
+                         spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf>();
+    RunQuantizedUnaryOps<uint8_t, uint8_t, true, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                         spe_unary_op::Sigmoid, spe_unary_op::Clip, spe_unary_op::HardSigmoid, spe_unary_op::Swish,
+                         spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf>();
+    RunQuantizedUnaryOps<int8_t, float, true, spe_unary_op::Exp>();
+}
+
+TEST(Pointwise2DRvv, BinaryMatrix_Full) {
+    RunBinaryOps<float, float, true, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL, spe_binary_op::DIV,
+                 spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU>();
+    RunBinaryOps<_spe_fp16_, _spe_fp16_, true, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
+                 spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU>();
+    RunQuantizedBinaryOps<int8_t, true, spe_binary_op::PReLU, spe_binary_op::ADD, spe_binary_op::MUL>();
+    RunQuantizedBinaryOps<uint8_t, true, spe_binary_op::ADD, spe_binary_op::MUL>();
+}
+
+TEST(Pointwise2DRvv, CastAndQdqMatrix_Full) {
+    RunCastPair<uint8_t, float, true>();
+    RunCastPair<uint8_t, int32_t, true>();
+    RunCastPair<uint8_t, int64_t, true>();
+    RunCastPair<int32_t, float, true>();
+    RunCastPair<int32_t, uint8_t, true>();
+    RunCastPair<int32_t, int64_t, true>();
+    RunCastPair<int64_t, float, true>();
+    RunCastPair<int64_t, uint8_t, true>();
+    RunCastPair<int64_t, int32_t, true>();
+    RunCastPair<float, _spe_fp16_, true>();
+    RunCastPair<float, int32_t, true>();
+    RunCastPair<float, int64_t, true>();
+    RunCastPair<_spe_fp16_, float, true>();
+    RunCastPair<_spe_fp16_, int32_t, true>();
+    RunCastPair<_spe_fp16_, int64_t, true>();
+    RunQuantizePair<float, int16_t, true>();
+    RunQuantizePair<float, int32_t, true>();
+    RunQuantizePair<float, uint8_t, true>();
+    RunQuantizePair<float, int8_t, true>();
+    RunQuantizePair<_spe_fp16_, uint8_t, true>();
+    RunQuantizePair<_spe_fp16_, int8_t, true>();
+    RunDequantizePair<int16_t, float, true>();
+    RunDequantizePair<int32_t, float, true>();
+    RunDequantizePair<uint8_t, float, true>();
+    RunDequantizePair<int8_t, float, true>();
+    RunRequantizePair<int8_t, int8_t, true>();
+    RunRequantizePair<uint8_t, uint8_t, true>();
 }
 
 // Distinct signed row data makes reading a previous row or an ungenerated lane
@@ -1672,17 +965,9 @@ TEST(Pointwise2DRvv, DequantizeS8RowBatchTailAndEligibilityBoundaries) {
     CheckDequantizeS8RowBatch(3, capacity + 3, 5);      // original full-VL + tail loop
     CheckDequantizeS8RowBatch(3, capacity / 3, 0);      // dense output stays dense
 }
-
-TEST(Pointwise2DRvv, requantize_int8_t_int8_t) {
-    RequantizeLegacyBlock<int8_t, int8_t, true>();
-}
-
-TEST(Pointwise2DRvv, requantize_uint8_t_uint8_t) {
-    RequantizeLegacyBlock<uint8_t, uint8_t, true>();
-}
 #endif
 
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DRvv, MixedMultiplyCoversVectorVectorAndBothScalarDirections) {
     std::array<float, 20>      a, b;
     std::array<_spe_fp16_, 20> out;
@@ -1773,7 +1058,7 @@ TEST(Pointwise2DBooleanCast, ScalarPreservesNonzeroSemanticsAndRowGaps) {
     CheckFloatBooleanCastRows<_spe_fp16_, &ext::scalar::spe_cast_2d<_spe_fp16_, bool>>();
 }
 
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DBooleanCast, RvvPreservesNonzeroSemanticsAndVectorTails) {
     SpineArchInfoDef arch{};
     arch.fields.core_ext_info.fields.rvv = 1;
@@ -1793,1045 +1078,240 @@ TEST(Pointwise2DBooleanCast, RvvPreservesNonzeroSemanticsAndVectorTails) {
 }
 #endif
 
-TEST(Pointwise2DArtifacts, EveryRegisteredInstanceLinksToItsDeclaredScope) {
-    ExportedArtifact<&ext::scalar::spe_dequantize_2d<uint8_t, _spe_fp16_>>(
-        SelectSpeDequantize2DNs(0, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kFloat16)), SpeKernelArch::kScalar);
+template <typename I, typename O, spe_unary_op... Ops> void ExportScalarUnary(uint64_t arch) {
+    (ExportedArtifact<&ext::scalar::spe_unary_2d<I, O, Ops>>(
+         SelectSpeUnary2DNs(arch, DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kScalar),
+     ...);
+}
 
+template <typename I, typename O, spe_unary_op... Ops> void ExportScalarQuantizedUnary(uint64_t arch) {
+    (ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<I, O, Ops>>(
+         SelectSpeUnary2DQuantizeNs(arch, DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kScalar),
+     ...);
+}
+
+template <typename I, typename O, spe_binary_op... Ops> void ExportScalarBinary(uint64_t arch) {
+    (ExportedArtifact<&ext::scalar::spe_binary_2d<I, I, O, Ops>>(
+         SelectSpeBinary2DNs(arch, DTypeId<I>(), DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kScalar),
+     ...);
+}
+
+template <typename T, spe_binary_op... Ops> void ExportScalarQuantizedBinary(uint64_t arch) {
+    (ExportedArtifact<&ext::scalar::spe_binary_2d_quantize<T, T, T, Ops>>(
+         SelectSpeBinary2DQuantizeNs(arch, DTypeId<T>(), DTypeId<T>(), DTypeId<T>(), int(Ops)), SpeKernelArch::kScalar),
+     ...);
+}
+
+template <typename I, typename O> void ExportScalarCast(uint64_t arch) {
+    ExportedArtifact<&ext::scalar::spe_cast_2d<I, O>>(SelectSpeCast2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                      SpeKernelArch::kScalar);
+}
+
+template <typename I, typename O> void ExportScalarQuantize(uint64_t arch) {
+    ExportedArtifact<&ext::scalar::spe_quantize_2d<I, O>>(SelectSpeQuantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                          SpeKernelArch::kScalar);
+}
+
+template <typename I, typename O> void ExportScalarDequantize(uint64_t arch) {
+    ExportedArtifact<&ext::scalar::spe_dequantize_2d<I, O>>(SelectSpeDequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                            SpeKernelArch::kScalar);
+}
+
+template <typename I, typename O> void ExportScalarRequantize(uint64_t arch) {
+    ExportedArtifact<&ext::scalar::spe_requantize_2d<I, O>>(SelectSpeRequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                            SpeKernelArch::kScalar);
+}
+
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
+template <typename I, typename O, spe_unary_op... Ops> void ExportRvvUnary(uint64_t arch) {
+    (ExportedArtifact<&ext::rvv::spe_unary_2d<I, O, Ops>>(
+         SelectSpeUnary2DNs(arch, DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kRvv),
+     ...);
+}
+
+template <typename I, typename O, spe_unary_op... Ops> void ExportRvvQuantizedUnary(uint64_t arch) {
+    (ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<I, O, Ops>>(
+         SelectSpeUnary2DQuantizeNs(arch, DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kRvv),
+     ...);
+}
+
+template <typename I, typename O, spe_binary_op... Ops> void ExportRvvBinary(uint64_t arch) {
+    (ExportedArtifact<&ext::rvv::spe_binary_2d<I, I, O, Ops>>(
+         SelectSpeBinary2DNs(arch, DTypeId<I>(), DTypeId<I>(), DTypeId<O>(), int(Ops)), SpeKernelArch::kRvv),
+     ...);
+}
+
+template <typename T, spe_binary_op... Ops> void ExportRvvQuantizedBinary(uint64_t arch) {
+    (ExportedArtifact<&ext::rvv::spe_binary_2d_quantize<T, T, T, Ops>>(
+         SelectSpeBinary2DQuantizeNs(arch, DTypeId<T>(), DTypeId<T>(), DTypeId<T>(), int(Ops)), SpeKernelArch::kRvv),
+     ...);
+}
+
+template <typename I, typename O> void ExportRvvCast(uint64_t arch) {
+    ExportedArtifact<&ext::rvv::spe_cast_2d<I, O>>(SelectSpeCast2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                   SpeKernelArch::kRvv);
+}
+
+template <typename I, typename O> void ExportRvvQuantize(uint64_t arch) {
+    ExportedArtifact<&ext::rvv::spe_quantize_2d<I, O>>(SelectSpeQuantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                       SpeKernelArch::kRvv);
+}
+
+template <typename I, typename O> void ExportRvvDequantize(uint64_t arch) {
+    ExportedArtifact<&ext::rvv::spe_dequantize_2d<I, O>>(SelectSpeDequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                         SpeKernelArch::kRvv);
+}
+
+template <typename I, typename O> void ExportRvvRequantize(uint64_t arch) {
+    ExportedArtifact<&ext::rvv::spe_requantize_2d<I, O>>(SelectSpeRequantize2DNs(arch, DTypeId<I>(), DTypeId<O>()),
+                                                         SpeKernelArch::kRvv);
+}
+#endif
+
+TEST(Pointwise2DArtifacts, EveryRegisteredInstanceLinksToItsDeclaredScope) {
     constexpr uint64_t scalar_arch = 0;
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Relu>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Relu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::LeakyRelu>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::LeakyRelu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Sigmoid>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Sigmoid)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::HardSigmoid>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::HardSigmoid)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Swish>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Swish)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::HardSwish>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::HardSwish)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Elu>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Elu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Selu>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Selu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Celu>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Celu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::GeluTanh>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::GeluTanh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::GeluErf>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::GeluErf)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Exp>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Exp)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Sqrt>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Sqrt)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Reciprocal>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Reciprocal)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::RSqrt>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::RSqrt)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Abs>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Abs)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Neg>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Neg)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Log>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Log)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Erf>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Erf)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Softplus>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Softplus)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Softsign>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Softsign)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Sin>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Sin)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Cos>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Cos)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Tan>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Tan)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Sinh>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Sinh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Cosh>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Cosh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Tanh>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Tanh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Floor>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Floor)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<float, float, spe_unary_op::Ceil>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Ceil)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, float, spe_unary_op::Exp>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Exp)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Relu>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Relu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::LeakyRelu>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::LeakyRelu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Tanh>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Tanh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sigmoid>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Sigmoid)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSigmoid>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::HardSigmoid)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Swish>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Swish)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSwish>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::HardSwish)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Elu>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Elu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Selu>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Selu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Celu>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Celu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluTanh>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::GeluTanh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluErf>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::GeluErf)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Exp>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Exp)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sqrt>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Sqrt)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Reciprocal>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Reciprocal)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::RSqrt>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::RSqrt)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Abs>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Abs)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Neg>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Neg)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Log>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Log)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Erf>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Erf)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Softplus>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Softplus)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Softsign>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Softsign)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sin>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Sin)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Cos>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Cos)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Tan>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Tan)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sinh>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Sinh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Cosh>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Cosh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Floor>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Floor)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Ceil>>(
-        SelectSpeUnary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Ceil)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Relu>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Relu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::LeakyRelu>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::LeakyRelu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Tanh>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Tanh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Sigmoid)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Clip>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Clip)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::HardSigmoid>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::HardSigmoid)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Swish)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::HardSwish>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::HardSwish)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Elu>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Elu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluTanh>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::GeluTanh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluErf>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::GeluErf)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Abs>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Abs)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Erf>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Erf)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Relu>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Relu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::LeakyRelu>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::LeakyRelu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Tanh>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Tanh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Sigmoid>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Sigmoid)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Clip>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Clip)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::HardSigmoid>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::HardSigmoid)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Swish>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Swish)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::HardSwish>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::HardSwish)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Elu>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Elu)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::GeluTanh>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::GeluTanh)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::GeluErf>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::GeluErf)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Abs>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Abs)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Erf>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Erf)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_unary_2d_quantize<int8_t, float, spe_unary_op::Exp>>(
-        SelectSpeUnary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kFloat32),
-                                   int(spe_unary_op::Exp)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD>>(
-        SelectSpeBinary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                    int(SpeKernelDType::kInt8), int(spe_binary_op::ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL>>(
-        SelectSpeBinary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                    int(SpeKernelDType::kInt8), int(spe_binary_op::MUL)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::PReLU>>(
-        SelectSpeBinary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                    int(SpeKernelDType::kInt8), int(spe_binary_op::PReLU)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d_quantize<uint8_t, uint8_t, uint8_t, spe_binary_op::ADD>>(
-        SelectSpeBinary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                    int(SpeKernelDType::kUInt8), int(spe_binary_op::ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d_quantize<uint8_t, uint8_t, uint8_t, spe_binary_op::MUL>>(
-        SelectSpeBinary2DQuantizeNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                    int(SpeKernelDType::kUInt8), int(spe_binary_op::MUL)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int8_t, int32_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt32)),
-        SpeKernelArch::kScalar);
+    ExportScalarDequantize<uint8_t, _spe_fp16_>(scalar_arch);
+    ExportScalarUnary<
+        float, float, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Sigmoid, spe_unary_op::HardSigmoid,
+        spe_unary_op::Swish, spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::Selu, spe_unary_op::Celu,
+        spe_unary_op::GeluTanh, spe_unary_op::GeluErf, spe_unary_op::Exp, spe_unary_op::Sqrt, spe_unary_op::Reciprocal,
+        spe_unary_op::RSqrt, spe_unary_op::Abs, spe_unary_op::Neg, spe_unary_op::Log, spe_unary_op::Erf,
+        spe_unary_op::Softplus, spe_unary_op::Softsign, spe_unary_op::Sin, spe_unary_op::Cos, spe_unary_op::Tan,
+        spe_unary_op::Sinh, spe_unary_op::Cosh, spe_unary_op::Tanh, spe_unary_op::Floor, spe_unary_op::Ceil>(
+        scalar_arch);
+    ExportScalarUnary<_spe_fp16_, float, spe_unary_op::Exp>(scalar_arch);
+    ExportScalarUnary<
+        _spe_fp16_, _spe_fp16_, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh, spe_unary_op::Sigmoid,
+        spe_unary_op::HardSigmoid, spe_unary_op::Swish, spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::Selu,
+        spe_unary_op::Celu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf, spe_unary_op::Exp, spe_unary_op::Sqrt,
+        spe_unary_op::Reciprocal, spe_unary_op::RSqrt, spe_unary_op::Abs, spe_unary_op::Neg, spe_unary_op::Log,
+        spe_unary_op::Erf, spe_unary_op::Softplus, spe_unary_op::Softsign, spe_unary_op::Sin, spe_unary_op::Cos,
+        spe_unary_op::Tan, spe_unary_op::Sinh, spe_unary_op::Cosh, spe_unary_op::Floor, spe_unary_op::Ceil>(
+        scalar_arch);
+    ExportScalarQuantizedUnary<int8_t, int8_t, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                               spe_unary_op::Sigmoid, spe_unary_op::Clip, spe_unary_op::HardSigmoid,
+                               spe_unary_op::Swish, spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::GeluTanh,
+                               spe_unary_op::GeluErf, spe_unary_op::Abs, spe_unary_op::Erf>(scalar_arch);
+    ExportScalarQuantizedUnary<uint8_t, uint8_t, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                               spe_unary_op::Sigmoid, spe_unary_op::Clip, spe_unary_op::HardSigmoid,
+                               spe_unary_op::Swish, spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::GeluTanh,
+                               spe_unary_op::GeluErf, spe_unary_op::Abs, spe_unary_op::Erf>(scalar_arch);
+    ExportScalarQuantizedUnary<int8_t, float, spe_unary_op::Exp>(scalar_arch);
+    ExportScalarQuantizedBinary<int8_t, spe_binary_op::ADD, spe_binary_op::MUL, spe_binary_op::PReLU>(scalar_arch);
+    ExportScalarQuantizedBinary<uint8_t, spe_binary_op::ADD, spe_binary_op::MUL>(scalar_arch);
+    ExportScalarCast<int8_t, int32_t>(scalar_arch);
     {
         std::array<int8_t, 4>  in{ -128, -1, 0, 127 };
         std::array<int32_t, 4> out{};
         ext::scalar::spe_cast_2d<int8_t, int32_t>(in.data(), 0, 4, out.data(), 0, 16, 1, 4);
         EXPECT_EQ(out, (std::array<int32_t, 4>{ -128, -1, 0, 127 }));
     }
-    ExportedArtifact<&ext::scalar::spe_cast_2d<uint8_t, float>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<uint8_t, _spe_fp16_>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kFloat16)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<uint8_t, int32_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kInt32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<uint8_t, int64_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kInt64)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int32_t, float>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int32_t, _spe_fp16_>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kFloat16)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int64_t, _spe_fp16_>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kFloat16)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int32_t, uint8_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kUInt8)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int32_t, int64_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kInt64)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int64_t, float>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int64_t, uint8_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kUInt8)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<int64_t, int32_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kInt32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<float, _spe_fp16_>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat16)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<float, int32_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kInt32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<float, int64_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kInt64)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<_spe_fp16_, float>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<_spe_fp16_, int32_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kInt32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_cast_2d<_spe_fp16_, int64_t>>(
-        SelectSpeCast2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kInt64)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::SUB>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::SUB)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::MUL>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::MUL)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::DIV>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::DIV)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::MUL_ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::MUL_ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::POW>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::POW)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::SUB>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::SUB)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::MUL>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::MUL)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::DIV>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::DIV)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::MUL_ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::MUL_ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::POW>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::POW)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::SUB>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::SUB)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::MUL>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::MUL)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::DIV>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::DIV)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::MUL_ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::MUL_ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::POW>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::POW)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::SUB>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::SUB)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::MUL>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::MUL)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::DIV>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::DIV)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::MUL_ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::MUL_ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, float, spe_binary_op::POW>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::POW)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kInt64),
-                            int(SpeKernelDType::kInt64), int(spe_binary_op::ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::SUB>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kInt64),
-                            int(SpeKernelDType::kInt64), int(spe_binary_op::SUB)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::MUL>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kInt64),
-                            int(SpeKernelDType::kInt64), int(spe_binary_op::MUL)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::DIV>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kInt64),
-                            int(SpeKernelDType::kInt64), int(spe_binary_op::DIV)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::MUL_ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kInt64),
-                            int(SpeKernelDType::kInt64), int(spe_binary_op::MUL_ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int64_t, int64_t, int64_t, spe_binary_op::POW>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kInt64),
-                            int(SpeKernelDType::kInt64), int(spe_binary_op::POW)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kInt32),
-                            int(SpeKernelDType::kInt32), int(spe_binary_op::ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::SUB>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kInt32),
-                            int(SpeKernelDType::kInt32), int(spe_binary_op::SUB)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::MUL>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kInt32),
-                            int(SpeKernelDType::kInt32), int(spe_binary_op::MUL)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::DIV>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kInt32),
-                            int(SpeKernelDType::kInt32), int(spe_binary_op::DIV)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::MUL_ADD>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kInt32),
-                            int(SpeKernelDType::kInt32), int(spe_binary_op::MUL_ADD)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<int32_t, int32_t, int32_t, spe_binary_op::POW>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kInt32),
-                            int(SpeKernelDType::kInt32), int(spe_binary_op::POW)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<float, float, float, spe_binary_op::PReLU>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::PReLU)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::PReLU>>(
-        SelectSpeBinary2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::PReLU)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_quantize_2d<float, int16_t>>(
-        SelectSpeQuantize2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kInt16)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_quantize_2d<float, int32_t>>(
-        SelectSpeQuantize2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kInt32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_quantize_2d<float, uint8_t>>(
-        SelectSpeQuantize2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kUInt8)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_quantize_2d<float, int8_t>>(
-        SelectSpeQuantize2DNs(scalar_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kInt8)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_quantize_2d<_spe_fp16_, uint8_t>>(
-        SelectSpeQuantize2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kUInt8)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_quantize_2d<_spe_fp16_, int8_t>>(
-        SelectSpeQuantize2DNs(scalar_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kInt8)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_dequantize_2d<int16_t, float>>(
-        SelectSpeDequantize2DNs(scalar_arch, int(SpeKernelDType::kInt16), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_dequantize_2d<int32_t, float>>(
-        SelectSpeDequantize2DNs(scalar_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_dequantize_2d<uint8_t, float>>(
-        SelectSpeDequantize2DNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_dequantize_2d<int8_t, float>>(
-        SelectSpeDequantize2DNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_requantize_2d<int8_t, int8_t>>(
-        SelectSpeRequantize2DNs(scalar_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8)),
-        SpeKernelArch::kScalar);
-    ExportedArtifact<&ext::scalar::spe_requantize_2d<uint8_t, uint8_t>>(
-        SelectSpeRequantize2DNs(scalar_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8)),
-        SpeKernelArch::kScalar);
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+    ExportScalarCast<uint8_t, float>(scalar_arch);
+    ExportScalarCast<uint8_t, _spe_fp16_>(scalar_arch);
+    ExportScalarCast<uint8_t, int32_t>(scalar_arch);
+    ExportScalarCast<uint8_t, int64_t>(scalar_arch);
+    ExportScalarCast<int32_t, float>(scalar_arch);
+    ExportScalarCast<int32_t, _spe_fp16_>(scalar_arch);
+    ExportScalarCast<int64_t, _spe_fp16_>(scalar_arch);
+    ExportScalarCast<int32_t, uint8_t>(scalar_arch);
+    ExportScalarCast<int32_t, int64_t>(scalar_arch);
+    ExportScalarCast<int64_t, float>(scalar_arch);
+    ExportScalarCast<int64_t, uint8_t>(scalar_arch);
+    ExportScalarCast<int64_t, int32_t>(scalar_arch);
+    ExportScalarCast<float, _spe_fp16_>(scalar_arch);
+    ExportScalarCast<float, int32_t>(scalar_arch);
+    ExportScalarCast<float, int64_t>(scalar_arch);
+    ExportScalarCast<_spe_fp16_, float>(scalar_arch);
+    ExportScalarCast<_spe_fp16_, int32_t>(scalar_arch);
+    ExportScalarCast<_spe_fp16_, int64_t>(scalar_arch);
+    ExportScalarBinary<float, float, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL, spe_binary_op::DIV,
+                       spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU>(scalar_arch);
+    ExportScalarBinary<float, _spe_fp16_, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
+                       spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW>(scalar_arch);
+    ExportScalarBinary<_spe_fp16_, _spe_fp16_, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
+                       spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU>(
+        scalar_arch);
+    ExportScalarBinary<_spe_fp16_, float, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
+                       spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW>(scalar_arch);
+    ExportScalarBinary<int64_t, int64_t, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL, spe_binary_op::DIV,
+                       spe_binary_op::MUL_ADD, spe_binary_op::POW>(scalar_arch);
+    ExportScalarBinary<int32_t, int32_t, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL, spe_binary_op::DIV,
+                       spe_binary_op::MUL_ADD, spe_binary_op::POW>(scalar_arch);
+    ExportScalarQuantize<float, int16_t>(scalar_arch);
+    ExportScalarQuantize<float, int32_t>(scalar_arch);
+    ExportScalarQuantize<float, uint8_t>(scalar_arch);
+    ExportScalarQuantize<float, int8_t>(scalar_arch);
+    ExportScalarQuantize<_spe_fp16_, uint8_t>(scalar_arch);
+    ExportScalarQuantize<_spe_fp16_, int8_t>(scalar_arch);
+    ExportScalarDequantize<int16_t, float>(scalar_arch);
+    ExportScalarDequantize<int32_t, float>(scalar_arch);
+    ExportScalarDequantize<uint8_t, float>(scalar_arch);
+    ExportScalarDequantize<int8_t, float>(scalar_arch);
+    ExportScalarRequantize<int8_t, int8_t>(scalar_arch);
+    ExportScalarRequantize<uint8_t, uint8_t>(scalar_arch);
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     SpineArchInfoDef info{};
     info.fields.core_ext_info.fields.rvv = 1;
     const uint64_t rvv_arch              = info.value;
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Relu>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Relu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::LeakyRelu>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::LeakyRelu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Tanh>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Tanh)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Sigmoid>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Sigmoid)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::HardSigmoid>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::HardSigmoid)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Swish>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Swish)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::HardSwish>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::HardSwish)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Elu>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Elu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Selu>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Selu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::GeluTanh>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::GeluTanh)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::GeluErf>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::GeluErf)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Exp>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Exp)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Sqrt>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Sqrt)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Reciprocal>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Reciprocal)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::RSqrt>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::RSqrt)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Abs>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Abs)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Neg>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Neg)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Log>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Log)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Sin>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Sin)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Cos>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Cos)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<float, float, spe_unary_op::Erf>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Erf)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, float, spe_unary_op::Exp>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat32),
-                           int(spe_unary_op::Exp)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Relu>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Relu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::LeakyRelu>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::LeakyRelu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Tanh>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Tanh)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sigmoid>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Sigmoid)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSigmoid>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::HardSigmoid)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Swish>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Swish)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::HardSwish>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::HardSwish)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Elu>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Elu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Selu>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Selu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluTanh>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::GeluTanh)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::GeluErf>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::GeluErf)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Exp>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Exp)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sqrt>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Sqrt)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Reciprocal>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Reciprocal)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::RSqrt>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::RSqrt)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Abs>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Abs)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Neg>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Neg)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Log>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Log)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Sin>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Sin)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Cos>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Cos)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d<_spe_fp16_, _spe_fp16_, spe_unary_op::Erf>>(
-        SelectSpeUnary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                           int(spe_unary_op::Erf)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Relu>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Relu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::LeakyRelu>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::LeakyRelu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Tanh>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Tanh)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Sigmoid)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Clip>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Clip)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::HardSigmoid>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::HardSigmoid)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Swish>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Swish)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::HardSwish>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::HardSwish)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Elu>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::Elu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluTanh>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::GeluTanh)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::GeluErf>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                   int(spe_unary_op::GeluErf)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Relu>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Relu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::LeakyRelu>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::LeakyRelu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Tanh>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Tanh)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Sigmoid>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Sigmoid)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Clip>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Clip)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::HardSigmoid>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::HardSigmoid)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Swish>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Swish)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::HardSwish>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::HardSwish)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::Elu>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::Elu)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::GeluTanh>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::GeluTanh)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<uint8_t, uint8_t, spe_unary_op::GeluErf>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                   int(spe_unary_op::GeluErf)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_unary_2d_quantize<int8_t, float, spe_unary_op::Exp>>(
-        SelectSpeUnary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kFloat32),
-                                   int(spe_unary_op::Exp)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::PReLU>>(
-        SelectSpeBinary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                    int(SpeKernelDType::kInt8), int(spe_binary_op::PReLU)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::ADD>>(
-        SelectSpeBinary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                    int(SpeKernelDType::kInt8), int(spe_binary_op::ADD)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d_quantize<uint8_t, uint8_t, uint8_t, spe_binary_op::ADD>>(
-        SelectSpeBinary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                    int(SpeKernelDType::kUInt8), int(spe_binary_op::ADD)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d_quantize<int8_t, int8_t, int8_t, spe_binary_op::MUL>>(
-        SelectSpeBinary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8),
-                                    int(SpeKernelDType::kInt8), int(spe_binary_op::MUL)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d_quantize<uint8_t, uint8_t, uint8_t, spe_binary_op::MUL>>(
-        SelectSpeBinary2DQuantizeNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8),
-                                    int(SpeKernelDType::kUInt8), int(spe_binary_op::MUL)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<uint8_t, float>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kFloat32)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<uint8_t, _spe_fp16_>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kFloat16)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<int8_t, int32_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt32)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<uint8_t, int32_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kInt32)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<uint8_t, int64_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kInt64)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<int32_t, float>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kFloat32)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<int32_t, _spe_fp16_>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kFloat16)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<int32_t, uint8_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kUInt8)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<int32_t, int64_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kInt64)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<int64_t, float>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kFloat32)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<int64_t, uint8_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kUInt8)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<int64_t, int32_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kInt64), int(SpeKernelDType::kInt32)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<float, _spe_fp16_>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat16)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<float, int32_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kInt32)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<float, int64_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kInt64)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<_spe_fp16_, float>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat32)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<_spe_fp16_, int32_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kInt32)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_cast_2d<_spe_fp16_, int64_t>>(
-        SelectSpeCast2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kInt64)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::ADD>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::ADD)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::SUB>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::SUB)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::MUL>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::MUL)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::DIV>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::DIV)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::MUL_ADD>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::MUL_ADD)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::POW>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::POW)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, float, spe_binary_op::PReLU>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat32), int(spe_binary_op::PReLU)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::ADD>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::ADD)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::SUB>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::SUB)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::MUL>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::MUL)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::DIV>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::DIV)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::MUL_ADD>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::MUL_ADD)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::POW>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::POW)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<_spe_fp16_, _spe_fp16_, _spe_fp16_, spe_binary_op::PReLU>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kFloat16),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::PReLU)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_binary_2d<float, float, _spe_fp16_, spe_binary_op::MUL>>(
-        SelectSpeBinary2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kFloat32),
-                            int(SpeKernelDType::kFloat16), int(spe_binary_op::MUL)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_quantize_2d<float, int16_t>>(
-        SelectSpeQuantize2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kInt16)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_quantize_2d<float, int32_t>>(
-        SelectSpeQuantize2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kInt32)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_quantize_2d<float, uint8_t>>(
-        SelectSpeQuantize2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kUInt8)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_quantize_2d<float, int8_t>>(
-        SelectSpeQuantize2DNs(rvv_arch, int(SpeKernelDType::kFloat32), int(SpeKernelDType::kInt8)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_quantize_2d<_spe_fp16_, uint8_t>>(
-        SelectSpeQuantize2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kUInt8)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_quantize_2d<_spe_fp16_, int8_t>>(
-        SelectSpeQuantize2DNs(rvv_arch, int(SpeKernelDType::kFloat16), int(SpeKernelDType::kInt8)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_dequantize_2d<int16_t, float>>(
-        SelectSpeDequantize2DNs(rvv_arch, int(SpeKernelDType::kInt16), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_dequantize_2d<int32_t, float>>(
-        SelectSpeDequantize2DNs(rvv_arch, int(SpeKernelDType::kInt32), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_dequantize_2d<uint8_t, float>>(
-        SelectSpeDequantize2DNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_dequantize_2d<int8_t, float>>(
-        SelectSpeDequantize2DNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kFloat32)),
-        SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_requantize_2d<int8_t, int8_t>>(
-        SelectSpeRequantize2DNs(rvv_arch, int(SpeKernelDType::kInt8), int(SpeKernelDType::kInt8)), SpeKernelArch::kRvv);
-    ExportedArtifact<&ext::rvv::spe_requantize_2d<uint8_t, uint8_t>>(
-        SelectSpeRequantize2DNs(rvv_arch, int(SpeKernelDType::kUInt8), int(SpeKernelDType::kUInt8)),
-        SpeKernelArch::kRvv);
+    ExportRvvUnary<float, float, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh, spe_unary_op::Sigmoid,
+                   spe_unary_op::HardSigmoid, spe_unary_op::Swish, spe_unary_op::HardSwish, spe_unary_op::Elu,
+                   spe_unary_op::Selu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf, spe_unary_op::Exp,
+                   spe_unary_op::Sqrt, spe_unary_op::Reciprocal, spe_unary_op::RSqrt, spe_unary_op::Abs,
+                   spe_unary_op::Neg, spe_unary_op::Log, spe_unary_op::Sin, spe_unary_op::Cos, spe_unary_op::Erf>(
+        rvv_arch);
+    ExportRvvUnary<_spe_fp16_, float, spe_unary_op::Exp>(rvv_arch);
+    ExportRvvUnary<_spe_fp16_, _spe_fp16_, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                   spe_unary_op::Sigmoid, spe_unary_op::HardSigmoid, spe_unary_op::Swish, spe_unary_op::HardSwish,
+                   spe_unary_op::Elu, spe_unary_op::Selu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf,
+                   spe_unary_op::Exp, spe_unary_op::Sqrt, spe_unary_op::Reciprocal, spe_unary_op::RSqrt,
+                   spe_unary_op::Abs, spe_unary_op::Neg, spe_unary_op::Log, spe_unary_op::Sin, spe_unary_op::Cos,
+                   spe_unary_op::Erf>(rvv_arch);
+    ExportRvvQuantizedUnary<int8_t, int8_t, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                            spe_unary_op::Sigmoid, spe_unary_op::Clip, spe_unary_op::HardSigmoid, spe_unary_op::Swish,
+                            spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf>(
+        rvv_arch);
+    ExportRvvQuantizedUnary<uint8_t, uint8_t, spe_unary_op::Relu, spe_unary_op::LeakyRelu, spe_unary_op::Tanh,
+                            spe_unary_op::Sigmoid, spe_unary_op::Clip, spe_unary_op::HardSigmoid, spe_unary_op::Swish,
+                            spe_unary_op::HardSwish, spe_unary_op::Elu, spe_unary_op::GeluTanh, spe_unary_op::GeluErf>(
+        rvv_arch);
+    ExportRvvQuantizedUnary<int8_t, float, spe_unary_op::Exp>(rvv_arch);
+    ExportRvvQuantizedBinary<int8_t, spe_binary_op::PReLU, spe_binary_op::ADD, spe_binary_op::MUL>(rvv_arch);
+    ExportRvvQuantizedBinary<uint8_t, spe_binary_op::ADD, spe_binary_op::MUL>(rvv_arch);
+    ExportRvvCast<uint8_t, float>(rvv_arch);
+    ExportRvvCast<uint8_t, _spe_fp16_>(rvv_arch);
+    ExportRvvCast<int8_t, int32_t>(rvv_arch);
+    ExportRvvCast<uint8_t, int32_t>(rvv_arch);
+    ExportRvvCast<uint8_t, int64_t>(rvv_arch);
+    ExportRvvCast<int32_t, float>(rvv_arch);
+    ExportRvvCast<int32_t, _spe_fp16_>(rvv_arch);
+    ExportRvvCast<int32_t, uint8_t>(rvv_arch);
+    ExportRvvCast<int32_t, int64_t>(rvv_arch);
+    ExportRvvCast<int64_t, float>(rvv_arch);
+    ExportRvvCast<int64_t, uint8_t>(rvv_arch);
+    ExportRvvCast<int64_t, int32_t>(rvv_arch);
+    ExportRvvCast<float, _spe_fp16_>(rvv_arch);
+    ExportRvvCast<float, int32_t>(rvv_arch);
+    ExportRvvCast<float, int64_t>(rvv_arch);
+    ExportRvvCast<_spe_fp16_, float>(rvv_arch);
+    ExportRvvCast<_spe_fp16_, int32_t>(rvv_arch);
+    ExportRvvCast<_spe_fp16_, int64_t>(rvv_arch);
+    ExportRvvBinary<float, float, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL, spe_binary_op::DIV,
+                    spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU>(rvv_arch);
+    ExportRvvBinary<_spe_fp16_, _spe_fp16_, spe_binary_op::ADD, spe_binary_op::SUB, spe_binary_op::MUL,
+                    spe_binary_op::DIV, spe_binary_op::MUL_ADD, spe_binary_op::POW, spe_binary_op::PReLU>(rvv_arch);
+    ExportRvvBinary<float, _spe_fp16_, spe_binary_op::MUL>(rvv_arch);
+    ExportRvvQuantize<float, int16_t>(rvv_arch);
+    ExportRvvQuantize<float, int32_t>(rvv_arch);
+    ExportRvvQuantize<float, uint8_t>(rvv_arch);
+    ExportRvvQuantize<float, int8_t>(rvv_arch);
+    ExportRvvQuantize<_spe_fp16_, uint8_t>(rvv_arch);
+    ExportRvvQuantize<_spe_fp16_, int8_t>(rvv_arch);
+    ExportRvvDequantize<int16_t, float>(rvv_arch);
+    ExportRvvDequantize<int32_t, float>(rvv_arch);
+    ExportRvvDequantize<uint8_t, float>(rvv_arch);
+    ExportRvvDequantize<int8_t, float>(rvv_arch);
+    ExportRvvRequantize<int8_t, int8_t>(rvv_arch);
+    ExportRvvRequantize<uint8_t, uint8_t>(rvv_arch);
 #endif
 }
 
@@ -2841,7 +1321,7 @@ template <bool RVV> void QuantizeI32SaturatesAfterZeroPoint() {
     for (const int32_t zp : { 1000000001, -1000000001 }) {
         std::array<int32_t, 6> output;
         auto                   candidate = &ext::scalar::spe_quantize_2d<float, int32_t>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
             candidate = &ext::rvv::spe_quantize_2d<float, int32_t>;
         }
@@ -2858,7 +1338,7 @@ template <bool RVV> void QuantizeI32SaturatesAfterZeroPoint() {
 TEST(Pointwise2DScalar, QuantizeI32SaturatesAfterZeroPoint) {
     QuantizeI32SaturatesAfterZeroPoint<false>();
 }
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DRvv, QuantizeI32SaturatesAfterZeroPoint) {
     QuantizeI32SaturatesAfterZeroPoint<true>();
 }
@@ -2877,15 +1357,36 @@ template <bool RVV> void RequantizeExactInPlace() {
         }
         expected       = actual;
         auto candidate = &ext::scalar::spe_requantize_2d<int8_t, int8_t>;
-        auto legacy    = &scalar::spe_memcpy2d_quantize<int8_t>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
             candidate = &ext::rvv::spe_requantize_2d<int8_t, int8_t>;
-            legacy    = &mlir::speir::spekernel::rvv::spe_memcpy2d_quantize<int8_t>;
         }
 #endif
         candidate(actual.data(), 3, pitch, actual.data(), 3, pitch, rows, cols, encoding[0], 3, encoding[1], 5);
-        legacy(expected.data(), 3, pitch, expected.data(), 3, pitch, encoding[0], 3, encoding[1], 5, rows, cols);
+        // Both scalar and RVV ext::spe_requantize_2d fold out_zp into the affine bias
+        // before rounding. RVV processes 4-row blocks in fp16 (saturating NaN from
+        // fp16 overflow to RISC-V canonical INT8_MAX) and remaining tail rows in f32.
+        const float      io_scale      = encoding[0] / encoding[1];
+        const float      io_zp         = 5.0f - 3.0f * io_scale;
+        const _spe_fp16_ scale_f16     = static_cast<_spe_fp16_>(io_scale);
+        const _spe_fp16_ zp_f16        = static_cast<_spe_fp16_>(io_zp);
+        const int64_t    rvv_fp16_rows = RVV ? (rows / 4) * 4 : 0;
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t c = 0; c < cols; ++c) {
+                const size_t idx = 3 + r * pitch + c;
+                if (r < rvv_fp16_rows) {
+                    const float v = std::fma(static_cast<float>(expected[idx]), static_cast<float>(scale_f16),
+                                             static_cast<float>(zp_f16));
+                    expected[idx] = std::isnan(v) ?
+                                        int8_t{ 127 } :
+                                        static_cast<int8_t>(std::nearbyintf(std::clamp(v, -128.0f, 127.0f)));
+                } else {
+                    const float value =
+                        std::clamp(static_cast<float>(expected[idx]) * io_scale + io_zp, -128.0f, 127.0f);
+                    expected[idx] = static_cast<int8_t>(std::nearbyintf(value));
+                }
+            }
+        }
         EXPECT_EQ(actual, expected);
     }
 }
@@ -2893,7 +1394,7 @@ template <bool RVV> void RequantizeExactInPlace() {
 TEST(Pointwise2DScalar, RequantizeAliasPreservesSaturationAndLegacyOverflow) {
     RequantizeExactInPlace<false>();
 }
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DRvv, RequantizeAliasPreservesFourRowTailAndLegacyOverflow) {
     RequantizeExactInPlace<true>();
 }
@@ -2910,7 +1411,7 @@ template <bool RVV> void UnarySaturatedConversionKeepsZeroPoint() {
         config.op             = spe_unary_op::Sigmoid;
         config.precision_mode = 1;
         auto candidate        = &ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
             candidate = &ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Sigmoid>;
         }
@@ -2928,7 +1429,7 @@ template <bool RVV> void UnarySaturatedConversionKeepsZeroPoint() {
 TEST(Pointwise2DScalar, UnarySaturatedConversionKeepsZeroPoint) {
     UnarySaturatedConversionKeepsZeroPoint<false>();
 }
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DRvv, UnarySaturatedConversionKeepsZeroPoint) {
     UnarySaturatedConversionKeepsZeroPoint<true>();
 }
@@ -2936,7 +1437,7 @@ TEST(Pointwise2DRvv, UnarySaturatedConversionKeepsZeroPoint) {
 
 // Fusion must preserve DQ -> F32 Sigmoid -> Q even at output-code
 // boundaries; a one-code unary tolerance can accumulate through SE gates.
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DRvv, SignedSigmoidPreservesExplicitQdqRounding) {
     spe_unary_config config{};
     config.op = spe_unary_op::Sigmoid;
@@ -2980,7 +1481,7 @@ TEST(Pointwise2DRvv, SignedSigmoidPreservesExplicitQdqRounding) {
 }
 #endif
 
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 // Preserve the executing worker's fixed-point rounding mode. Add intentionally
 // inherits vxrm; rearranging rows must neither force a mode nor change tie codes.
 class ScopedVxrm {
@@ -3078,7 +1579,7 @@ TEST(Pointwise2DRvv, AddRowBatchExactAliasesPreserveNeighbouringSlices) {
     }
 }
 
-TEST(Pointwise2DRvv, AddRowBatchAllInputPairsPreserveVxrmAndShiftFallbacks) {
+TEST(Pointwise2DRvv, AddRowBatchAllInputPairsPreserveVxrmAndShiftFallbacks_Full) {
     for (unsigned rounding = 0; rounding < 4; ++rounding) {
         ScopedVxrm mode(rounding);
         // Every signed input pair, including half ties and output saturation.
@@ -3096,7 +1597,7 @@ TEST(Pointwise2DRvv, AddRowBatchAllInputPairsPreserveVxrmAndShiftFallbacks) {
     }
 }
 
-TEST(Pointwise2DRvv, SwishRectangleTablePreservesAllCodesAndPitchGaps) {
+TEST(Pointwise2DRvv, SwishRectangleTablePreservesAllCodesAndPitchGaps_Full) {
     for (const int64_t cols : { 7, 16, 31, 32, 64, 128, 256, 517 }) {
         for (const int64_t rows : { 1, 3, 4, 7, 8, 9, 257 }) {
             for (int encoding = 0; encoding < 3; ++encoding) {
@@ -3150,7 +1651,7 @@ template <typename I, typename O, typename Division, bool RVV> void QuantizeDivi
             return &ext::scalar::spe_quantize_2d<I, O, Division>;
         }
     }();
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         if constexpr (std::is_void_v<Division>) {
             candidate = &ext::rvv::spe_quantize_2d<I, O>;
@@ -3223,7 +1724,7 @@ TEST(Pointwise2DScalar, ExplicitQuantizeDivisionPreservesDeclaredRoundingAndPitc
                                        int(SpeKernelDType::kFloat16)),
                  std::invalid_argument);
 }
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DRvv, ExplicitQuantizeDivisionPreservesDeclaredRoundingAndPitches) {
     ExplicitQuantizeDivisionMatrix<true>();
 }
@@ -3276,7 +1777,7 @@ template <typename I, typename O, bool RVV> void CheckCastPair() {
         }
     }
     auto fn = &ext::scalar::spe_cast_2d<I, O>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_cast_2d<I, O>;
     }
@@ -3339,7 +1840,7 @@ template <typename T, bool RVV> void CheckExtendedAbs() {
         }
     }
     auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::Abs>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::Abs>;
     }
@@ -3378,7 +1879,7 @@ template <typename T, bool RVV> void CheckClip2D(T lo, T hi) {
         }
     }
     auto fn = &ext::scalar::spe_clip_2d<T>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_clip_2d<T>;
     }
@@ -3415,7 +1916,7 @@ template <bool RVV> void CheckLogical2DFamily() {
             }
         }
         auto fn = &ext::scalar::spe_logical_unary_2d<ext::spe_logical_op::Not>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
             fn = &ext::rvv::spe_logical_unary_2d<ext::spe_logical_op::Not>;
         }
@@ -3443,7 +1944,7 @@ template <bool RVV> void CheckLogical2DFamily() {
             EXPECT_EQ(actual, expected);
         }
     };
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         check_bin(&ext::rvv::spe_logical_binary_2d<ext::spe_logical_op::And>, [](bool a, bool b) { return a && b; });
         check_bin(&ext::rvv::spe_logical_binary_2d<ext::spe_logical_op::Or>, [](bool a, bool b) { return a || b; });
@@ -3475,7 +1976,7 @@ template <typename T, bool RVV> void CheckBitwise2DType() {
             }
         }
         auto fn = &ext::scalar::spe_bitwise_unary_2d<T, ext::spe_bitwise_op::Not>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         if constexpr (RVV) {
             fn = &ext::rvv::spe_bitwise_unary_2d<T, ext::spe_bitwise_op::Not>;
         }
@@ -3504,7 +2005,7 @@ template <typename T, bool RVV> void CheckBitwise2DType() {
             EXPECT_EQ(actual, expected);
         }
     };
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         check_bin(&ext::rvv::spe_bitwise_binary_2d<T, ext::spe_bitwise_op::And>, [](U a, U b) { return a & b; });
         check_bin(&ext::rvv::spe_bitwise_binary_2d<T, ext::spe_bitwise_op::Or>, [](U a, U b) { return a | b; });
@@ -3574,7 +2075,7 @@ template <typename T, spe_binary_op op, bool RVV> void CheckGLU2D() {
     };
 
     auto fn = &ext::scalar::spe_binary_2d<T, T, T, op>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_binary_2d<T, T, T, op>;
     }
@@ -3899,7 +2400,7 @@ TEST(Pointwise2DScalar, SwiGLUKernelsAndArtifactSelection) {
     CheckGLU2D<_spe_fp16_, spe_binary_op::Swiglu, false>();
 }
 
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DRvv, ExtendedCastAbsClipLogicalAndBitwiseKernels) {
     CheckAllExtendedPointwise2DKernels<true>();
 }

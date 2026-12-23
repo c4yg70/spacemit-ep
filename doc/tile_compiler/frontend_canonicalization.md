@@ -165,9 +165,8 @@ Default 无需为插零后的特征张量分配空间。
 详见 [Default 执行方式](op_strategy.md#default-convtranspose-execution)。
 
 原生算子的正确性由当前 `spacemit_ep_test_backend_default` 中的 `*OperatorConvTranspose*` 覆盖，使用独立的多维输入与卷积核采样点散射实现作为参考。
-TileCompiler 约定由当前 `spacemit_ep_test_backend_tile_compiler` 中的 `TileCompilerConvTransposeTest.*:ConvTransposeKernelAbiTest.*` 检查。
-`spacemit_ep_test_backend_tile_compiler` 中的 `OptimizerQdqFusion.ConvTransposeNdKeepsWeightAxisAndNativePreparationBoundary` 验证是否选用原生 INT8 实现、如何解释逐轴权重、由谁负责初始化，以及是否显式回退。
-验证时须运行上述当前启用的测试，历史前端或端到端测试目标无法替代它们。
+`spacemit_ep_test_optimizer` 中的 `OptimizerQdq.ConvTransposeAxisOverlapAndQuantizedReductionBoundary` 与 `OptimizerConvMatmul.*` 验证是否选用原生 INT8 实现、如何解释逐轴权重、由谁负责初始化，以及是否显式回退。
+整模型 AOT EPC 端到端验证通过 `test/e2e_models/` 执行。
 
 <a id="full-domain-pooling"></a>
 
@@ -197,7 +196,7 @@ AveragePool 未指定是否计入填充时，采用 ONNX 默认值 `count_includ
 此变换先于 QDQ 绑定运行，此时池化只有一个浮点数据操作数，准备槽和编码槽均为空。绑定保留具体算子类型和固定槽位位置，重复运行前端优化仍得到相同结果。
 这项覆盖证明不适用于向上取整或 SAME 窗口。这些窗口仍按常规流程准备平均池化或最大池化，变换不改变其 kernel ABI、调度、融合规范、TCM 预算或代码生成。
 
-结构验证使用 `spacemit_ep_test_backend_tile_compiler` 中的 `TileCompilerFrontendPoolCanonicalizationTest.*`，数值验证使用 `spacemit_ep_tile_compiler_e2e_test` 中的 `TileCompilerE2EPoolCanonicalizationTest.*`。
+结构验证使用 `spacemit_ep_test_optimizer` 中的 `OptimizerCanonicalization.PoolImportSpecializationAndIdentityRules`，整模型数值验证使用 `test/e2e_models/`。
 
 <a id="layernorm-rewrite-legality"></a>
 
@@ -225,8 +224,8 @@ AveragePool 未指定是否计入填充时，采用 ONNX 默认值 `count_includ
 这次形状变更保留了原先通过透明后缀视图显露的闭合子图，未增加量化策略。
 详见 [LayerNorm QDQ](qdq_representation.md#layernorm-quantization)。
 
-当前优化器测试位于 `test/backend/tile_compiler/optimizer/layernorm_test.cc`（`spacemit_ep_test_backend_tile_compiler --gtest_filter='FrontendLayerNorm*'`）。
-Default 算子正确性测试和当前 Tile 算子的归属及存储测试分别验证运行时与编译器约定。
+当前优化器测试位于 `test/optimizer/canonicalization_test.cc`（`spacemit_ep_test_optimizer --gtest_filter='OptimizerLayerNorm.*'`）。
+Default 算子正确性测试和整模型 E2E 测试分别验证运行时与端到端约定。
 
 ## 张量视图
 
@@ -279,10 +278,7 @@ Default 直接使用这种表示，支持 FP32/FP16，以及采用固定逐张�
 TileCompiler 未启用这一末尾步骤。TileCompiler 的运行时访问映射和 lowering 明确要求使用浮点精度，操作数与结果同秩且批量维度相等。
 共享表示不会扩大该后端对广播或 INT8 的支持范围。
 
-运行 `spacemit_ep_test_backend_tile_compiler` 并指定 `--gtest_filter='TileCompilerFrontendMatmulTransposeTest.*'`，可覆盖秩 2、3、4，已有标志的组合，幂等性，共享及导出的值，以及拒绝批量轴置换等情形。
-`TileCompilerRuntimeMatmulBiasTest.SpecializationUsesLogicalColumnsAndFloatEpilogue` 检查两个标志在 SpineGraph 导入和运行时特化后是否保留。
-`TileCompilerMatmulAccessTest.ConstantWeightTransposeUsesCanonicalFlag` 检查右操作数两种方向下的常量 MatMul 和权重打包算子定义。
-端到端测试 `TileCompilerE2ERuntimeMatmulTest.ColumnTilesPreserveRuntimeBiasAndTranspose` 继续验证最终矩阵标志和打包方向的数值结果。
+运行 `spacemit_ep_test_optimizer` 并指定 `--gtest_filter='OptimizerConvMatmul.*:OptimizerCanonicalization.*'`，覆盖 MatMul 转置、偏置、常量权重准备、视图规范化及初始化闭包等核心前端约定；运行时与数值覆盖由 `spacemit_ep_test_backend_default`（`--gtest_filter='*OperatorMatmul*'`）及 `test/e2e_models/` 提供。
 
 ## 线性运算视图
 
@@ -361,17 +357,12 @@ Split 偏置融合先于视图折叠运行，以便在同一次前端调用中�
 MatMul 折叠前的 DCE 移除已无作用的视图使用关系，同时保留对值仅供内部使用的严格要求。恒等折叠保留已声明的 Reshape 角色，转置组合保留已导出的中间值。
 完整前端运行两次，结构和初始化器绑定必须保持一致。针对目标硬件的行规范化属于 Stage2，紧接在特化之前运行，且只有选定的微块尺寸能证明补齐后的 M 块更少时才会执行。
 
-运行 `spacemit_ep_test_backend_tile_compiler` 并指定 `--gtest_filter='TileCompilerFrontendCanonicalTest.*:TileCompilerMatmulRowsTest.*:TileCompilerMatmulAccessTest.*'`。
-规范化用例覆盖无关维度、相对目标形状、实际轴置换、运行时形状、端口、角色声明、偏置广播、分支顺序与拒绝条件、常量和运行时准备的区别、初始化器绑定不变，以及整个前端的幂等性。
-专项用例 `TileCompilerFrontendCanonicalTest.FlattenedMultiBatch*` 检查三维和四维输入还原后的残差轴角色、B 转置和列偏置，验证前缀改变、偏置广播或声明冲突时会拒绝改写，并检查重复优化的稳定性。
-
-运行 `spacemit_ep_tile_compiler_e2e_test` 并指定 `--gtest_filter='TileCompilerE2EMatmulTest.*'`，以独立数值参考结果验证 FP16/FP32、行跨度与尾块，以及使用 1、2、4、8 个工作线程时的规范线性运算块。
-另有一个带行步幅的二维 Concat 用例，检查初始化复制及重新绑定输入输出后的复用。K3 上必须部署新二进制文件及配套编译工具包。
+运行 `spacemit_ep_test_optimizer` 并指定 `--gtest_filter='OptimizerCanonicalization.*:OptimizerSymbolicShape.*'`，覆盖张量视图规范化、转置组合、CSE、常量准备上提、角色声明与动态形状推导。
+端到端与多工作线程数值验证使用 `test/e2e_models/` 下的 AOT EPC 流程及 `spacemit_ep_test_backend_default`。K3 上必须部署新构建的二进制文件与依赖库。
 整模型性能结论必须遵循另行声明的基准测试流程，单凭结构简化无法得出耗时结论。
 
 多段初始化复制保留单个显式且不可拆分的准备边界。
 EmitC 验证器会检查缓冲区声明，确保依赖这些复制的 Cast 在复制完成后才执行，详见 [bufferization.md](bufferization.md#constant-concat-preparation)。
-运行 `spacemit_ep_test_backend_tile_compiler --gtest_filter='TileCompilerFrontendPreparationTest.*'` 可检查初始化闭包、分配与生命周期、自读以及生产者边界相关的回归。
 
 ## 外部输入的角色约束
 
@@ -386,7 +377,7 @@ EmitC 验证器会检查缓冲区声明，确保依赖这些复制的 Cast 在�
 只有通过上述恒等关系可达的外部操作数才会收到这些局部约束。输出不能决定 K 或输入批量轴的角色，这些轴在受到独立约束前沿用默认值。
 同一外部值所有使用位置的约束按轴合并，非单例轴上的冲突会被拒绝。这样，运行时特征投影可与常量投影汇合，同时保留已有成对位置数据生产者的角色标注。
 普通 Reshape、Transpose 及生产者显式声明的签名仍会阻断传播。
-`spacemit_ep_test_backend_tile_compiler` 中的 `TileCompilerAxisRoleTest.*` 覆盖局部映射、独立轴约束的合并和显式位置角色冲突。
+`spacemit_ep_test_optimizer` 与整模型 AOT EPC（`test/e2e_models/`）分别验证前端规范化及端到端编译结果。
 
 ## 量化单路径 MatMul 偏置
 

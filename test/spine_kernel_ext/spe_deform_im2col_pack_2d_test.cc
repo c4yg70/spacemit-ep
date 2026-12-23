@@ -69,7 +69,7 @@ template <typename T, int MB> void CheckPackedSamples(int64_t channels) {
         }
     };
     check(ext::scalar::spe_deform_im2col_pack_2d<T, MB, KB>);
-#if defined(DEFORM_PACK_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     check(ext::rvv::spe_deform_im2col_pack_2d<T, MB, KB>);
 #endif
 }

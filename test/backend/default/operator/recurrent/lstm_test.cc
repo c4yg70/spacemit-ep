@@ -191,7 +191,7 @@ TEST_P(DefaultDynamicQuantizeLstm, QuantizesBothProjectionsWithOnnxGateEncodings
     ExpectTensorNear(outputs.at("Yc"), kF32, { 1, 2, 1 }, { 0.72334081, 0.35435796 }, tolerance, 0);
 }
 
-INSTANTIATE_TEST_SUITE_P(WeightEncoding, DefaultDynamicQuantizeLstm, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(Fast, DefaultDynamicQuantizeLstm, ::testing::Bool());
 
 // A recurrent scale whose decoded 8-bit values exceed finite FP16 must fall back
 // to FP32 R instead of overflowing to Inf/NaN.
@@ -411,14 +411,16 @@ TEST_P(DefaultLstmWorkerSplit, MatchesSingleWorkerForEveryPartition) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(Partitions,
+INSTANTIATE_TEST_SUITE_P(Fast,
                          DefaultLstmWorkerSplit,
                          ::testing::Values(WorkerSplitCase{ false, 1, 4 },
                                            WorkerSplitCase{ false, 3, 5 },
-                                           WorkerSplitCase{ false, 6, 4 },
                                            WorkerSplitCase{ true, 1, 4 },
-                                           WorkerSplitCase{ true, 3, 5 },
                                            WorkerSplitCase{ true, 6, 4 }));
+
+INSTANTIATE_TEST_SUITE_P(Full,
+                         DefaultLstmWorkerSplit,
+                         ::testing::Values(WorkerSplitCase{ false, 6, 4 }, WorkerSplitCase{ true, 3, 5 }));
 
 std::vector<double> DeterministicPattern(size_t count, size_t salt, double scale) {
     std::vector<double> values(count);
@@ -719,19 +721,23 @@ TEST_P(DefaultLstmPackedGeometry, MatchesReferenceAndSingleWorkerAcrossPackedBlo
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    PackedCases,
+    Fast,
     DefaultLstmPackedGeometry,
     ::testing::Values(PackedGeometryCase{ kF32, 7, 1, 4 },   // H < nb (16), gate_split with idle workers
                       PackedGeometryCase{ kF16, 7, 1, 4 },   // H < nb (32), gate_split with idle workers
-                      PackedGeometryCase{ kF32, 19, 1, 3 },  // non-multiple of nb=16, gate_split
                       PackedGeometryCase{ kF32, 37, 1, 3 },  // 3 blocks across 3 workers, tail=5
-                      PackedGeometryCase{ kF32, 37, 3, 2 },  // batch > 1, non-multiple of nb=16
-                      PackedGeometryCase{ kF16, 37, 1, 3 },  // non-multiple of nb=32, gate_split
                       PackedGeometryCase{ kF16, 37, 3, 2 },  // batch > 1, non-multiple of nb=32
-                      PackedGeometryCase{ kF32, 64, 1, 4 },  // exact nb=16 multiple, gate_split
-                      PackedGeometryCase{ kF16, 64, 1, 4 },  // exact nb=32 multiple, gate_split
-                      PackedGeometryCase{ kF16, 64, 3, 2 }   // exact nb=32 multiple, batch split
+                      PackedGeometryCase{ kF16, 64, 1, 4 }   // exact nb=32 multiple, gate_split
                       ));
+
+INSTANTIATE_TEST_SUITE_P(Full,
+                         DefaultLstmPackedGeometry,
+                         ::testing::Values(PackedGeometryCase{ kF32, 19, 1, 3 },  // non-multiple of nb=16, gate_split
+                                           PackedGeometryCase{ kF32, 37, 3, 2 },  // batch > 1, non-multiple of nb=16
+                                           PackedGeometryCase{ kF16, 37, 1, 3 },  // non-multiple of nb=32, gate_split
+                                           PackedGeometryCase{ kF32, 64, 1, 4 },  // exact nb=16 multiple, gate_split
+                                           PackedGeometryCase{ kF16, 64, 3, 2 }   // exact nb=32 multiple, batch split
+                                           ));
 
 TEST(DefaultLstm, DynamicQuantizeNonMultipleHiddenMatchesSingleWorker) {
     constexpr int64_t kSteps = 4, kInput = 5, kHidden = 37;

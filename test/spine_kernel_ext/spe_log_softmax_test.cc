@@ -25,7 +25,7 @@ template <class T, bool logarithmic = true> std::vector<Implementation> Implemen
     if constexpr (!logarithmic) {
         return {
             { "scalar", ext::scalar::spe_softmax_nc<T>, ext::scalar::spe_softmax_cn<T> }
-#ifdef LOG_SOFTMAX_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
             ,
             { "rvv",    ext::rvv::spe_softmax_nc<T>,    ext::rvv::spe_softmax_cn<T>    }
 #endif
@@ -33,7 +33,7 @@ template <class T, bool logarithmic = true> std::vector<Implementation> Implemen
     }
     return {
         { "scalar", ext::scalar::spe_log_softmax_nc<T>, ext::scalar::spe_log_softmax_cn<T> }
-#ifdef LOG_SOFTMAX_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
         ,
         { "rvv",    ext::rvv::spe_log_softmax_nc<T>,    ext::rvv::spe_log_softmax_cn<T>    }
 #endif
@@ -358,7 +358,7 @@ TEST(SoftmaxWorkspaceTest, ScalarCnCompactInputRespectsOutputPitch) {
 
 TEST(SoftmaxWorkspaceTest, Fp16NcRowBatchAndTailFitSharedCapacity) {
     std::vector<PublicKernel> kernels{ mlir::speir::spekernel::scalar::spe_softmax_nc<_spe_fp16_> };
-#ifdef LOG_SOFTMAX_TEST_RVV
+#ifdef SPACEMIT_SPEKERNEL_TEST_RVV
     kernels.push_back(mlir::speir::spekernel::rvv::spe_softmax_nc<_spe_fp16_>);
 #endif
     for (auto kernel : kernels) {

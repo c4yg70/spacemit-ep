@@ -69,7 +69,7 @@ ONNX 接入范围仍为秩 4 的 FP32/FP16，导入后最近邻可直接搬运 Q
 ## 证据与针对性验证
 
 声明、显式实例、artifact 选择器和 Default 派发使用相同的实例集合。
-`spe_resize_nd_test.cc` 对照独立参考实现，验证 1D/3D 插值的数学结果、带步长视图、裁剪视图、通道尾部以及填充区未被改写。
-`test/backend/default/operator/tensor/resize_test.cc` 通过 SpineGraph 和 Default 执行器验证数值结果。
-`test/backend/tile_compiler/optimizer/resize_test.cc` 验证语义秩选择，以及仅最近邻支持直接传递 QDQ 数据的限制。
+`spe_resize_nd_test.cc`（编入统一目标 `spacemit_ep_test_spine_kernel_ext`）对照独立参考实现，验证 1D/3D 插值的数学结果、带步长视图、裁剪视图、通道尾部以及填充区未被改写。
+`test/backend/default/operator/tensor/indexing_spatial_test.cc` 通过 SpineGraph 和 Default 执行器验证数值结果。
+`test/optimizer/` 验证共享前端符号形状与 QDQ 边界。
 现有 2D 内核测试继续覆盖原 ABI。硬件执行结果另行报告。

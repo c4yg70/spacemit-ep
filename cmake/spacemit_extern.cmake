@@ -25,13 +25,18 @@ onnxruntime_fetchcontent_makeavailable(date)
 set(DATE_SOURCE_DIR ${date_SOURCE_DIR})
 
 # --------------------------------------------------------------------------- #
+set(BUILD_TESTING
+    OFF
+    CACHE BOOL "" FORCE)
 set(ABSL_PROPAGATE_CXX_STD ON)
-set(BUILD_TESTING OFF)
+# SafeInt is header-only here; its upstream CMakeLists.txt unconditionally
+# enables CTest and registers unbuilt SafeIntTest_* targets.
 FetchContent_Declare(
   safeint
   URL ${DEP_URL_safeint}
   URL_HASH SHA1=${DEP_SHA1_safeint}
-  INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
+  SOURCE_SUBDIR _spacemit_header_only INACTIVITY_TIMEOUT
+  ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
 onnxruntime_fetchcontent_makeavailable(safeint)
 FetchContent_GetProperties(safeint)
 add_library(safeint_interface INTERFACE)
@@ -39,8 +44,6 @@ target_include_directories(safeint_interface INTERFACE ${safeint_SOURCE_DIR})
 set(SAFEINT_SOURCE_DIR ${safeint_SOURCE_DIR})
 
 # --------------------------------------------------------------------------- #
-set(ABSL_PROPAGATE_CXX_STD ON)
-set(BUILD_TESTING OFF)
 FetchContent_Declare(
   abseil_cpp
   URL ${DEP_URL_abseil_cpp}

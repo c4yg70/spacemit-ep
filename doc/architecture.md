@@ -320,7 +320,7 @@ Default 更新运行形状时复用已编译的 PIR 和布局关系。
 例如容量为 2 时，`A → B → A → C → C → A → B` 的第三次请求提升 A 的优先级，
 第四次请求淘汰 B，第五次沿用 C，第六次恢复 A，最后一次重新绑定 B。
 `ShapeCacheHits()` 只统计从历史槽恢复的次数，这七次请求的累计值为 `0, 0, 1, 1, 1, 2, 2`。
-[对应的 LRU 用例](../test/backend/default/runtime/default_tensor_layout_test.cc)
+[对应的 LRU 用例](../test/backend/default/runtime/executor_lifecycle_test.cc)
 
 容量大于 1 时，活动计划的张量元数据和 dispatch 分别由稳定的 `BufferRecord` 与 `OperatorItem` 承载。
 切出时 `SaveShape` 移走布局和元素步长，保存 PIR 类型及 `paddings`、`pads`，

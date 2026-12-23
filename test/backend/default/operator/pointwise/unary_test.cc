@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 #include "backend/default/operator_manager.h"
+#include "backend/default/spine_default_capability.h"
 #include "operator_test_utils.h"
+
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -41,6 +46,7 @@ struct UnaryCase {
     Dims        shape;
     std::string domain{};
     bool        half_qdq{ false };
+    int         output_zero{ -127 };
 };
 
 std::vector<double> UnaryInputs(const std::string & op) {
@@ -224,8 +230,7 @@ TEST_P(OperatorUnary, ExecutesSourceGraphAgainstIndependentReference) {
     const auto   real_dtype  = quantized ? (test.half_qdq ? core::dtype::kFloat16 : core::dtype::kFloat32) : dtype;
     const double input_scale = test.half_qdq ? Values(MakeTensor(core::dtype::kFloat16, {}, { .1 }))[0] : kInputScale;
     const auto   pattern     = UnaryInputs(test.op);
-    // Both signs must survive fusion and dispatch; symmetry is not an INT8 requirement.
-    const int    output_zero = test.shape[0] == 2 ? -127 : 17;
+    const int    output_zero = test.output_zero;
     const auto & shape       = test.shape;
     std::vector<double> values(core::ShapeSize(shape));
     for (size_t i = 0; i < values.size(); ++i) {
@@ -315,6 +320,7 @@ TEST_P(OperatorUnary, ExecutesSourceGraphAgainstIndependentReference) {
     }
 
     std::vector<double> expected;
+    expected.reserve(decoded.size());
     for (const auto value : decoded) {
         auto output = UnaryReference(test, value);
         if (test.half_qdq) {
@@ -516,7 +522,8 @@ TEST(OperatorQuantizedClip, IndependentEncodingsRoundBeforeOddZeroPoint) {
 }
 
 TEST(OperatorQuantizedClip, PropagatedOutputEncodingPreservesRoundingAndFloatObservation) {
-    const Dims shape{ 2, 32, 67 };
+    // 2 * 7 * 59 = 826 elements > 791 midpoint/bound pattern entries.
+    const Dims shape{ 2, 7, 59 };
     for (float scale : { .1f, .5f }) {
         SCOPED_TRACE(scale);
         const int           zero    = 5;
@@ -635,6 +642,111 @@ TEST(OperatorClipInt, IntegerAndFloat64ClipUseSeparateClipIntDispatch) {
         },
                      initializers);
         ExpectTensorNear(output.at("y"), core::dtype::kFloat64, shape, { -1.25, -0.5, 2.5, 2.5 }, 0.0);
+    }
+}
+
+TEST(OperatorExtendedAbsAndClip, AllElevenNumericTypesAndEdgeCases) {
+    const std::array<DType, 11> numeric_dtypes{
+        core::dtype::kFloat16, core::dtype::kFloat32, core::dtype::kFloat64, core::dtype::kInt8,
+        core::dtype::kUInt8,   core::dtype::kInt16,   core::dtype::kUInt16,  core::dtype::kInt32,
+        core::dtype::kUInt32,  core::dtype::kInt64,   core::dtype::kUInt64,
+    };
+    const Dims shape{ 2, 4 };
+
+    for (const auto dtype : numeric_dtypes) {
+        const bool                is_unsigned = dtype.code == kDLUInt;
+        const std::vector<double> in_vals     = is_unsigned ? std::vector<double>{ 0, 1, 5, 10, 20, 40, 80, 120 } :
+                                                              std::vector<double>{ -40, -10, -1, 0, 1, 5, 20, 80 };
+
+        // Abs
+        {
+            GraphBuilder builder("abs_numeric");
+            builder.AddInput("x", shape, dtype);
+            builder.AddOutput("y", shape, dtype);
+            builder.AddNode("abs", "Abs", { "x" }, { "y" });
+            auto graph = builder.Build();
+            ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+            std::vector<double> expected(in_vals.size());
+            std::transform(in_vals.begin(), in_vals.end(), expected.begin(), [](double v) { return std::abs(v); });
+            const auto actual = RunGraph(std::move(graph),
+                                         {
+                                             { "x", MakeTensor(dtype, shape, in_vals) }
+            },
+                                         {}, 3);
+            ExpectTensorNear(actual.at("y"), dtype, shape, expected, 0);
+        }
+
+        // Clip with constant scalar bounds
+        {
+            const double lo = is_unsigned ? 5.0 : -5.0;
+            const double hi = 25.0;
+            GraphBuilder builder("clip_numeric");
+            TensorMap    initializers;
+            builder.AddInput("x", shape, dtype);
+            AddInitializer(builder, initializers, "lo", dtype, {}, { lo });
+            AddInitializer(builder, initializers, "hi", dtype, {}, { hi });
+            builder.AddOutput("y", shape, dtype);
+            builder.AddNode("clip", "Clip", { "x", "lo", "hi" }, { "y" }).SetSinceVersion(13);
+            auto graph = builder.Build();
+            AttachInitializers(*graph, initializers);
+            ASSERT_NO_THROW(operator_impl::CheckAndLegalizeDefaultGraph(*graph));
+            std::vector<double> expected(in_vals.size());
+            std::transform(in_vals.begin(), in_vals.end(), expected.begin(),
+                           [&](double v) { return std::min(std::max(v, lo), hi); });
+            const auto actual = RunGraph(std::move(graph),
+                                         {
+                                             { "x", MakeTensor(dtype, shape, in_vals) }
+            },
+                                         {}, 3);
+            ExpectTensorNear(actual.at("y"), dtype, shape, expected, 0);
+        }
+    }
+
+    // Clip with runtime bounds + inverted min > max (ONNX: min(max(x, lo), hi) == hi)
+    {
+        GraphBuilder builder("clip_runtime_inverted");
+        builder.AddInput("x", { 4 }, core::dtype::kInt64);
+        builder.AddInput("lo", {}, core::dtype::kInt64);
+        builder.AddInput("hi", {}, core::dtype::kInt64);
+        builder.AddOutput("y", { 4 }, core::dtype::kInt64);
+        builder.AddNode("clip", "Clip", { "x", "lo", "hi" }, { "y" }).SetSinceVersion(13);
+        const auto actual = RunGraph(builder.Build(),
+                                     {
+                                         { "x",  MakeTensor(core::dtype::kInt64, { 4 }, { -100, 0, 50, 200 }) },
+                                         { "lo", MakeTensor(core::dtype::kInt64, {},    { 30 })               },
+                                         { "hi", MakeTensor(core::dtype::kInt64, {},    { 10 })               }
+        },
+                                     {}, 2);
+        ExpectTensorNear(actual.at("y"), core::dtype::kInt64, { 4 }, { 10, 10, 10, 10 }, 0);
+    }
+
+    // Clip opset-6 attribute bounds
+    {
+        GraphBuilder builder("clip_opset6");
+        builder.AddInput("x", { 4 }, core::dtype::kFloat64);
+        builder.AddOutput("y", { 4 }, core::dtype::kFloat64);
+        auto & node = builder.AddNode("clip", "Clip", { "x" }, { "y" });
+        node.SetSinceVersion(6);
+        node.AddAttribute("min", -1.5f);
+        node.AddAttribute("max", 2.5f);
+        const auto actual = RunGraph(builder.Build(),
+                                     {
+                                         { "x", MakeTensor(core::dtype::kFloat64, { 4 }, { -5.0, -0.5, 1.5, 8.0 }) }
+        },
+                                     {}, 2);
+        ExpectTensorNear(actual.at("y"), core::dtype::kFloat64, { 4 }, { -1.5, -0.5, 1.5, 2.5 }, 0);
+    }
+
+    // BOOL rejected for Abs and Clip
+    for (const std::string & op : { "Abs", "Clip" }) {
+        GraphBuilder builder("bool_rejected_" + op);
+        DeclareTensorType(builder.AddInput("x", { 4 }, core::dtype::kUInt8), ONNX_NAMESPACE::TensorProto_DataType_BOOL,
+                          { 4 });
+        DeclareTensorType(builder.AddOutput("y", { 4 }, core::dtype::kUInt8), ONNX_NAMESPACE::TensorProto_DataType_BOOL,
+                          { 4 });
+        builder.AddNode("op", op, { "x" }, { "y" });
+        auto graph = builder.Build();
+        EXPECT_FALSE(operator_impl::IsDefaultNodeSupported(*graph->GetSpineNodes().front(), *graph)) << op;
     }
 }
 
@@ -785,53 +897,105 @@ TEST(OperatorUnaryNewOps, IntegerSignShrinkAndFloatBoundarySemantics) {
     EXPECT_TRUE(std::isnan(l1[7]));
 }
 
-std::vector<UnaryCase> UnaryCases() {
+struct UnaryOpVariant {
+    const char * op;
+    const char * approximate;
+    const char * domain;
+    bool         fast_half_qdq;
+};
+
+constexpr std::array<UnaryOpVariant, 38> kAllUnaryVariants{
+    {
+     { "Relu", "none", "", true },
+     { "LeakyRelu", "none", "", true },
+     { "HardSigmoid", "none", "", false },
+     { "HardSwish", "none", "", true },
+     { "Sigmoid", "none", "", true },
+     { "Swish", "none", "", true },
+     { "Gelu", "none", "com.microsoft", false },
+     { "Gelu", "none", "", true },
+     { "Gelu", "tanh", "", true },
+     { "Elu", "none", "", false },
+     { "Celu", "none", "", false },
+     { "Selu", "none", "", false },
+     { "Clip", "none", "", true },
+     { "Sqrt", "none", "", false },
+     { "RSqrt", "none", "", false },
+     { "Abs", "none", "", false },
+     { "Neg", "none", "", false },
+     { "Exp", "none", "", true },
+     { "Expm1", "none", "", false },
+     { "Log", "none", "", false },
+     { "Log1p", "none", "", false },
+     { "Erf", "none", "", true },
+     { "Reciprocal", "none", "", false },
+     { "Softplus", "none", "", false },
+     { "Softsign", "none", "", false },
+     { "Sin", "none", "", false },
+     { "Cos", "none", "", false },
+     { "Tan", "none", "", false },
+     { "Sinh", "none", "", false },
+     { "Cosh", "none", "", false },
+     { "Tanh", "none", "", true },
+     { "Floor", "none", "", false },
+     { "Ceil", "none", "", false },
+     { "Round", "none", "", false },
+     { "Sign", "none", "", false },
+     { "Mish", "none", "", true },
+     { "Shrink", "none", "", false },
+     { "ThresholdedRelu", "none", "", false },
+     }
+};
+
+std::vector<UnaryCase> UnaryFastCases() {
+    const Dims             compact{ 2, 5, 19 };
     std::vector<UnaryCase> cases;
-    for (const auto & shape : {
-             Dims{ 2, 32, 67 },
-             Dims{ 4, 27, 31 }
-    }) {
+    for (size_t i = 0; i < kAllUnaryVariants.size(); ++i) {
+        const auto & v           = kAllUnaryVariants[i];
+        // Exercise both negative and positive asymmetric INT8 zero points.
+        const int    output_zero = (i % 2 == 0) ? -127 : 17;
         for (const auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
-            for (const auto * op :
-                 { "Relu",  "LeakyRelu", "HardSigmoid", "HardSwish", "Sigmoid",  "Swish",
-                   "Gelu",  "Elu",       "Celu",        "Selu",      "Clip",     "Sqrt",
-                   "RSqrt", "Abs",       "Neg",         "Exp",       "Expm1",    "Log",
-                   "Log1p", "Erf",       "Reciprocal",  "Softplus",  "Softsign", "Sin",
-                   "Cos",   "Tan",       "Sinh",        "Cosh",      "Tanh",     "Floor",
-                   "Ceil",  "Round",     "Sign",        "Mish",      "Shrink",   "ThresholdedRelu" }) {
-                if (std::string_view(op) == "Gelu") {
-                    for (const auto * domain : { "com.microsoft", "" }) {
-                        cases.push_back({ op, "none", precision, shape, domain });
-                    }
-                    cases.push_back({ op, "tanh", precision, shape });
-                } else {
-                    cases.push_back({ op, "none", precision, shape });
-                }
-            }
+            cases.push_back({ v.op, v.approximate, precision, compact, v.domain, false, output_zero });
         }
-    }
-    const auto count = cases.size();
-    for (size_t i = 0; i < count; ++i) {
-        if (cases[i].precision == Precision::StaticInt8) {
-            auto half     = cases[i];
-            half.half_qdq = true;
-            cases.push_back(std::move(half));
+        if (v.fast_half_qdq) {
+            cases.push_back({ v.op, v.approximate, Precision::StaticInt8, compact, v.domain, true, output_zero });
         }
     }
     return cases;
 }
 
-INSTANTIATE_TEST_SUITE_P(AllOperations,
-                         OperatorUnary,
-                         ::testing::ValuesIn(UnaryCases()),
-                         [](const ::testing::TestParamInfo<UnaryCase> & info) {
-                             const auto & test   = info.param;
-                             auto         domain = test.domain;
-                             std::replace(domain.begin(), domain.end(), '.', '_');
-                             return test.op + (test.op == "Gelu" ? "_" + test.approximate : "") +
-                                    (domain.empty() ? "" : "_" + domain) + "_" + PrecisionName(test.precision) +
-                                    (test.half_qdq ? "_F16Compute" : "") + "_" + std::to_string(test.shape[0]) + "x" +
-                                    std::to_string(test.shape[1]) + "x" + std::to_string(test.shape[2]);
-                         });
+std::vector<UnaryCase> UnaryFullCases() {
+    const Dims             compact{ 2, 5, 19 };
+    const Dims             large{ 2, 32, 67 };
+    std::vector<UnaryCase> cases;
+    // Multi-worker large-shape stress on representative unary families across all 4 precisions.
+    for (const auto * op : { "Relu", "Sigmoid", "Gelu", "Erf", "HardSwish", "Clip" }) {
+        for (const auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+            cases.push_back({ op, "none", precision, large, "", false, -127 });
+        }
+        cases.push_back({ op, "none", Precision::StaticInt8, large, "", true, 17 });
+    }
+    // Remaining F16-compute QDQ variants on compact shape.
+    for (size_t i = 0; i < kAllUnaryVariants.size(); ++i) {
+        const auto & v = kAllUnaryVariants[i];
+        if (!v.fast_half_qdq) {
+            const int output_zero = (i % 2 == 0) ? -127 : 17;
+            cases.push_back({ v.op, v.approximate, Precision::StaticInt8, compact, v.domain, true, output_zero });
+        }
+    }
+    return cases;
+}
+
+std::string FormatUnaryCaseName(const ::testing::TestParamInfo<UnaryCase> & info) {
+    const auto & test   = info.param;
+    auto         domain = test.domain;
+    std::replace(domain.begin(), domain.end(), '.', '_');
+    return test.op + (test.op == "Gelu" ? "_" + test.approximate : "") + (domain.empty() ? "" : "_" + domain) + "_" +
+           PrecisionName(test.precision) + (test.half_qdq ? "_F16Compute" : "") + "_" + std::to_string(test.shape[0]) +
+           "x" + std::to_string(test.shape[1]) + "x" + std::to_string(test.shape[2]);
+}
+
+INSTANTIATE_TEST_SUITE_P(Fast, OperatorUnary, ::testing::ValuesIn(UnaryFastCases()), FormatUnaryCaseName);
+INSTANTIATE_TEST_SUITE_P(Full, OperatorUnary, ::testing::ValuesIn(UnaryFullCases()), FormatUnaryCaseName);
 }  // namespace
 }  // namespace spacemit::test

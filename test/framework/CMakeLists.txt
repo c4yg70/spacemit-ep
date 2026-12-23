@@ -4,13 +4,11 @@
 set(TARGET_FRAMEWORK_TEST_NAME spacemit_ep_test_framework)
 
 spine_add_executable(
-  ${TARGET_FRAMEWORK_TEST_NAME}
-  core_types_test.cc
-  spine_executor_factory_test.cc
-  spine_graph_test_builder_test.cc
-  spine_graph_partitioning_test.cc
-  spine_graph_transformer_test.cc
-  ort_graph_importer_test.cc)
+  ${TARGET_FRAMEWORK_TEST_NAME} core_types_test.cc
+  spine_graph_partitioning_test.cc ort_graph_importer_test.cc)
+
+# Enforce public header namespace isolation on every framework test build.
+add_dependencies(${TARGET_FRAMEWORK_TEST_NAME} spacemit_plugin_header_check)
 
 target_include_directories(
   ${TARGET_FRAMEWORK_TEST_NAME}
@@ -35,7 +33,6 @@ target_link_libraries(
           -Wl,--end-group
           ${SPINE_KERNEL_TARGET}
           GTest::gtest_main
-          GTest::gmock
           ${ONNX_LIB}
           ${ONNXRUNTIME_LIB}
           ${PROTOBUF_LIB}
@@ -49,3 +46,4 @@ if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
 endif()
 
 add_test(NAME framework.spacemit_ep COMMAND ${TARGET_FRAMEWORK_TEST_NAME})
+set_tests_properties(framework.spacemit_ep PROPERTIES LABELS "fast;full")

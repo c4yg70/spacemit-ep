@@ -171,6 +171,64 @@ std::vector<double> Values(const Tensor & tensor) {
     }
 }
 
+int ToOnnxDType(DType dtype) {
+    switch (core::DTypeKey(dtype)) {
+        case core::DTypeKey(core::dtype::kFloat64):
+            return ONNX_NAMESPACE::TensorProto_DataType_DOUBLE;
+        case core::DTypeKey(core::dtype::kFloat32):
+            return ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
+        case core::DTypeKey(core::dtype::kFloat16):
+            return ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
+        case core::DTypeKey(core::dtype::kInt8):
+            return ONNX_NAMESPACE::TensorProto_DataType_INT8;
+        case core::DTypeKey(core::dtype::kUInt8):
+            return ONNX_NAMESPACE::TensorProto_DataType_UINT8;
+        case core::DTypeKey(core::dtype::kInt16):
+            return ONNX_NAMESPACE::TensorProto_DataType_INT16;
+        case core::DTypeKey(core::dtype::kUInt16):
+            return ONNX_NAMESPACE::TensorProto_DataType_UINT16;
+        case core::DTypeKey(core::dtype::kInt32):
+            return ONNX_NAMESPACE::TensorProto_DataType_INT32;
+        case core::DTypeKey(core::dtype::kUInt32):
+            return ONNX_NAMESPACE::TensorProto_DataType_UINT32;
+        case core::DTypeKey(core::dtype::kInt64):
+            return ONNX_NAMESPACE::TensorProto_DataType_INT64;
+        case core::DTypeKey(core::dtype::kUInt64):
+            return ONNX_NAMESPACE::TensorProto_DataType_UINT64;
+        case core::DTypeKey(core::dtype::kBool):
+            return ONNX_NAMESPACE::TensorProto_DataType_BOOL;
+        default:
+            SPINE_THROW_INVALID_ARGUMENT("unsupported operator-test dtype");
+    }
+}
+
+void DeclareTensorType(framework::SpineTensor & tensor, int onnx_elem_type, const Dims & shape) {
+    ONNX_NAMESPACE::TypeProto type;
+    auto *                    tensor_type = type.mutable_tensor_type();
+    tensor_type->set_elem_type(onnx_elem_type);
+    auto * onnx_shape = tensor_type->mutable_shape();
+    for (const auto dim : shape) {
+        auto * extent = onnx_shape->add_dim();
+        if (dim >= 0) {
+            extent->set_dim_value(dim);
+        }
+    }
+    tensor.SetDeclaredType(std::move(type));
+}
+
+void AttachInitializers(framework::SpineGraph & graph, const TensorMap & initializers) {
+    for (const auto & [name, tensor] : initializers) {
+        auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
+        data->set_name(name);
+        data->set_data_type(ToOnnxDType(tensor.dtype));
+        for (auto dim : tensor.shape) {
+            data->add_dims(dim);
+        }
+        data->set_raw_data(tensor.bytes.data(), tensor.bytes.size());
+        graph.AddInitializerData(std::move(data), true);
+    }
+}
+
 void AddInitializer(GraphBuilder &              builder,
                     TensorMap &                 initializers,
                     const std::string &         name,
@@ -201,46 +259,7 @@ std::vector<TensorMap> RunGraphSequence(std::unique_ptr<framework::SpineGraph> g
                                         std::string_view                       expected_dispatch,
                                         int64_t                                dense_accuracy_level,
                                         bool                                   disable_quick_gelu) {
-    for (const auto & [name, tensor] : initializers) {
-        auto data = std::make_shared<ONNX_NAMESPACE::TensorProto>();
-        data->set_name(name);
-        const auto onnx_dtype = [&] {
-            switch (core::DTypeKey(tensor.dtype)) {
-                case core::DTypeKey(core::dtype::kFloat64):
-                    return ONNX_NAMESPACE::TensorProto_DataType_DOUBLE;
-                case core::DTypeKey(core::dtype::kFloat32):
-                    return ONNX_NAMESPACE::TensorProto_DataType_FLOAT;
-                case core::DTypeKey(core::dtype::kFloat16):
-                    return ONNX_NAMESPACE::TensorProto_DataType_FLOAT16;
-                case core::DTypeKey(core::dtype::kInt8):
-                    return ONNX_NAMESPACE::TensorProto_DataType_INT8;
-                case core::DTypeKey(core::dtype::kUInt8):
-                    return ONNX_NAMESPACE::TensorProto_DataType_UINT8;
-                case core::DTypeKey(core::dtype::kInt16):
-                    return ONNX_NAMESPACE::TensorProto_DataType_INT16;
-                case core::DTypeKey(core::dtype::kUInt16):
-                    return ONNX_NAMESPACE::TensorProto_DataType_UINT16;
-                case core::DTypeKey(core::dtype::kInt32):
-                    return ONNX_NAMESPACE::TensorProto_DataType_INT32;
-                case core::DTypeKey(core::dtype::kUInt32):
-                    return ONNX_NAMESPACE::TensorProto_DataType_UINT32;
-                case core::DTypeKey(core::dtype::kInt64):
-                    return ONNX_NAMESPACE::TensorProto_DataType_INT64;
-                case core::DTypeKey(core::dtype::kUInt64):
-                    return ONNX_NAMESPACE::TensorProto_DataType_UINT64;
-                case core::DTypeKey(core::dtype::kBool):
-                    return ONNX_NAMESPACE::TensorProto_DataType_BOOL;
-                default:
-                    SPINE_THROW_INVALID_ARGUMENT("unsupported operator-test initializer dtype");
-            }
-        }();
-        data->set_data_type(onnx_dtype);
-        for (auto dim : tensor.shape) {
-            data->add_dims(dim);
-        }
-        data->set_raw_data(tensor.bytes.data(), tensor.bytes.size());
-        graph->AddInitializerData(std::move(data), true);
-    }
+    AttachInitializers(*graph, initializers);
     backend::SpineExecutorConfiguration configuration;
     configuration.kind                              = backend::SpineImplBackendKind::kDefaultImpl;
     configuration.runtime.num_threads               = workers;

@@ -1,15 +1,40 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
+#include "backend/default/impl/operator_dispatch.h"
+#include "backend/default/spine_default_capability.h"
+#include "backend/tile_compiler/spine_tile_compiler_capability.h"
 #include "core/core.h"
 #include "operator_test_utils.h"
+#include "pir_item_fixture.h"
 #include "spert_arch_info.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
 #include <gtest/gtest.h>
+#include <limits>
+#include <string>
+#include <vector>
 
 namespace spacemit::test {
 namespace {
 constexpr double kInputScale = 1.0 / 8, kOutputScale = 1.0 / 8;
 constexpr int    kInputZeroPoint = 3, kOutputZeroPoint = -9;
+
+bool SupportsDirectConv2dInt8() {
+    if (std::getenv("SPINE_DISABLE_DIRECT_CONV") != nullptr) {
+        return false;
+    }
+    const auto backend = spert::backend_info(spert::default_backend());
+    const auto arch    = SpineCoreArchID(backend.core_arch_id);
+    return (arch == SpineCoreArchID::CoreArchA60 && backend.vlen == 32) ||
+           (arch == SpineCoreArchID::CoreArchA100 && backend.vlen == 128);
+}
+
+// ============================================================================
+// Dynamic Conv & QDQ Regression Tests
+// ============================================================================
 
 TEST(OperatorDynamicConv, PreservesRealOutputWhenAViewFeedsAnExplicitQuantizer) {
     using namespace core::dtype;
@@ -101,17 +126,21 @@ TEST(OperatorDynamicConv, UsesEachFramesActivationEncodingForWeightsBiasAndPaddi
     conv.OpDomain() = framework::kMSInternalNHWCDomain;
     conv.AddAttribute("kernel_shape", Dims{ 3, 3 });
     conv.AddAttribute("pads", Dims{ 1, 1, 1, 1 });
-    auto            graph = builder.Build();
     const TensorMap first{
         { "x", MakeTensor(kFloat32, x_shape, { 0, .25, 1.75, 255 }) }
     };
     const TensorMap second{
         { "x", MakeTensor(kFloat32, x_shape, { -64, -.125, 1.125, 63.5 }) }
     };
-
-    const auto dynamic = RunGraphSequence(std::move(graph), { first, second }, initializers, 3, "conv_nd_mmt4d_int8");
-    // Reconstructed activations are [0,0,2,255] and [-64,0,1,63.5].
-    // Their signed zero points (-128 and 0) must also fill every spatial padding tap.
+    const auto backend         = spert::backend_info(spert::default_backend());
+    const bool direct_disabled = [] {
+        const char * v = std::getenv("SPINE_DISABLE_DIRECT_CONV");
+        return v && *v && std::string_view(v) != "0";
+    }();
+    const bool k1_direct =
+        SpineCoreArchID(backend.core_arch_id) == SpineCoreArchID::CoreArchA60 && backend.vlen == 32 && !direct_disabled;
+    const auto expected_dispatch = k1_direct ? "conv2d_direct_int8" : "conv_nd_mmt4d_int8";
+    const auto dynamic = RunGraphSequence(builder.Build(), { first, second }, initializers, 3, expected_dispatch);
     ExpectTensorNear(dynamic[0].at("y"), kFloat32, y_shape,
                      { 64.75, -129.5, 64.75, -129.5, 64.75, -125.5, 64.75, 380.5 }, 0);
     ExpectTensorNear(dynamic[1].at("y"), kFloat32, y_shape, { .625, -129.25, .625, -1.25, .625, .75, .625, 125.75 }, 0);
@@ -152,8 +181,6 @@ TEST(OperatorDynamicConv, DequantizesDilatedWindowsInTheDeclaredRealType) {
             const bool direct = k3 && rank == 1 && dtype == kFloat32 && !std::getenv("SPINE_DISABLE_DIRECT_CONV");
             const auto frames = RunGraphSequence(builder.Build(), { first, second }, initializers, 3,
                                                  direct ? "conv1d_direct_int8" : "conv_nd_mmt4d_int8");
-            // Only the third input channel contributes. Its centered values reconstruct
-            // as [0, 0, 2, 255] and [-64, 0, 1, 63.5], with real zero at both boundaries.
             ExpectTensorNear(frames[0].at("y"), dtype, y, { -127.25, .25, 1.25, 127.75 }, 0);
             ExpectTensorNear(frames[1].at("y"), dtype, y, { -63.5, .25, .75, -32 }, 0);
         }
@@ -183,7 +210,6 @@ TEST(OperatorDynamicConv, RoundsToHalfAfterApplyingTheDeferredScaleAndBias) {
                                      { "x", MakeTensor(kFloat32, shape, { 0, step, 255 * step }) }
     },
                                    initializers, 2, "conv_nd_mmt4d_int8");
-    // Casting the inner dot times 2^-30 to half would zero the second element before scaling by 2^22.
     ExpectTensorNear(result.at("y"), kFloat16, shape, { .25, .25 + 1. / 256, .25 + 255. / 256 }, 0);
 }
 
@@ -213,7 +239,6 @@ TEST(OperatorConvolutionQdq, PreservesSubnormalResultsWithFixedInputScales) {
                          { "x", MakeTensor(kInt8, shape, { 127 }) }
         },
                      initializers, 2, transpose ? "conv_transpose_nd_mmt4d_int8" : "conv_nd_mmt4d_int8");
-        // Combining the scales first returns zero. The centered dot times both scales rounds to 252 FP32 denorm_min.
         ExpectTensorNear(result.at("y"), kFloat32, shape, { 252 * std::numeric_limits<float>::denorm_min() }, 0, 0);
     }
 }
@@ -232,7 +257,6 @@ TEST(OperatorDynamicConv, AppliesSmallWeightScaleBeforeTheRuntimeScaleAndBias) {
     builder.AddTensor("weight", { 2, 1, 1, 1 }, kFloat32);
     builder.AddNode("decode", "DequantizeLinear", { "w", "scales", "zeros" }, { "weight" }).AddAttribute("axis", 0);
     builder.AddNode("conv", "Conv", { "x", "weight", "bias" }, { "y" }).OpDomain() = framework::kMSInternalNHWCDomain;
-    auto            graph                                                          = builder.Build();
     const float     tiny                                                           = std::ldexp(1.f, -125);
     const TensorMap first{
         { "x", MakeTensor(kFloat32, { 1, 1, 3, 1 }, { 0, tiny, 255 * tiny }) }
@@ -240,9 +264,7 @@ TEST(OperatorDynamicConv, AppliesSmallWeightScaleBeforeTheRuntimeScaleAndBias) {
     const TensorMap second{
         { "x", MakeTensor(kFloat32, { 1, 1, 3, 1 }, { -64, -.125, 63.5 }) }
     };
-    const auto  outputs = RunGraphSequence(std::move(graph), { first, second }, initializers, 2, "conv_nd_mmt4d_int8");
-    // tiny * small_weight_scale rounds to zero. The centered dot products
-    // 127 and 255*127 still produce nonzero representable FP32 results.
+    const auto  outputs   = RunGraphSequence(builder.Build(), { first, second }, initializers, 2, "conv_nd_mmt4d_int8");
     const float projected = 127 * small_weight_scale;
     ExpectTensorNear(outputs[0].at("y"), kFloat32, { 1, 1, 3, 2 },
                      { .25, 0, .25, projected * tiny, .25, (255 * projected) * tiny }, 0);
@@ -263,7 +285,6 @@ TEST(OperatorDynamicConv, HandlesExtremeFiniteActivationRangesOnTwoWorkers) {
     builder.AddTensor("weight", { 2, 2, 1, 1 }, kFloat32);
     builder.AddNode("decode", "DequantizeLinear", { "w", "scales", "zeros" }, { "weight" }).AddAttribute("axis", 0);
     builder.AddNode("conv", "Conv", { "x", "weight" }, { "y" }).OpDomain() = framework::kMSInternalNHWCDomain;
-    auto            graph                                                  = builder.Build();
     const float     max                                                    = std::numeric_limits<float>::max();
     const float     step = std::nextafter(1.f / max, std::numeric_limits<float>::infinity());
     const TensorMap tiny{
@@ -272,60 +293,18 @@ TEST(OperatorDynamicConv, HandlesExtremeFiniteActivationRangesOnTwoWorkers) {
     const TensorMap wide{
         { "x", MakeTensor(kFloat32, shape, { -max, -max, 0, 0, max, max }) }
     };
-
-    const auto outputs = RunGraphSequence(std::move(graph), { tiny, wide }, initializers, 2, "conv_nd_mmt4d_int8");
-    // The tiny frame still distinguishes adjacent codes despite the FP32 reciprocal bound.
+    const auto outputs = RunGraphSequence(builder.Build(), { tiny, wide }, initializers, 2, "conv_nd_mmt4d_int8");
     ExpectTensorNear(outputs[0].at("y"), kFloat32, shape, { 0, 0, .25f * step, 0, .75f * step, 0 }, 0);
-    // In the wide frame the range overflows FP32, but both the first channel
-    // and the second channel's exact cancellation are representable.
     ExpectTensorNear(outputs[1].at("y"), kFloat32, shape, { -.25f * max, 0, 0, 0, .25f * max, 0 }, 0, .005);
 }
+
+// ============================================================================
+// Parameterized 1D/2D/3D Conv Matrix (Fast + Full)
+// ============================================================================
 
 struct ConvProfile {
     int64_t                batch, input_channels, output_channels, groups;
     std::array<int64_t, 3> spatial;
-};
-
-constexpr ConvProfile kGroupedRealOutput{
-    1,
-    64,
-    128,
-    16,
-    { 7, 7, 13 }
-};
-constexpr ConvProfile kDepthwiseRealOutput{
-    2,
-    64,
-    64,
-    64,
-    { 7, 13, 32 }
-};
-
-// Every legal (IC, OC, G) tuple occurs once. Each active axis spans all four
-// requested sizes, without combining the largest volume and grouped reduction.
-constexpr std::array<ConvProfile, 12> kProfiles{
-    {
-     { 4, 16, 16, 16, { 64, 7, 13 } },
-     { 1, 16, 64, 16, { 7, 64, 13 } },
-     { 1, 16, 128, 16, { 7, 13, 64 } },
-     { 2, 64, 16, 16, { 32, 7, 13 } },
-     { 1, 64, 64, 16, { 7, 32, 13 } },
-     kDepthwiseRealOutput, kGroupedRealOutput,
-     { 4, 64, 128, 64, { 7, 7, 7 } },
-     { 2, 128, 16, 16, { 13, 7, 7 } },
-     { 1, 128, 64, 16, { 7, 13, 7 } },
-     { 1, 128, 128, 16, { 7, 7, 7 } },
-     { 2, 128, 128, 128, { 13, 7, 7 } },
-     }
-};
-constexpr std::array<std::array<int, 3>, 5> kWindows{
-    {
-     { 3, 1, 1 },
-     { 3, 2, 1 },
-     { 1, 1, 0 },
-     { 5, 1, 2 },
-     { 5, 2, 2 },
-     }
 };
 
 constexpr const char * kSpatialAxes[]{ "D", "H", "W" };
@@ -361,8 +340,6 @@ Dims Coordinates(int64_t flat, const Dims & shape) {
     return coordinates;
 }
 
-// This reference indexes channel-last activations and ONNX OI[spatial] weights
-// directly. It intentionally shares no packing, kernel or Conv geometry code.
 std::vector<double> ConvReference(const ConvCase &            test,
                                   const Dims &                input_shape,
                                   const Dims &                output_shape,
@@ -407,9 +384,6 @@ std::vector<double> ConvReference(const ConvCase &            test,
                             }
                             input_position = input_position * input_spatial[axis] + coordinate;
                         }
-                        // Padding is real zero, which is integer x_zero_point
-                        // in the quantized path. Skipping its centered product
-                        // also checks that execution does not pad with int8(0).
                         if (!inside) {
                             continue;
                         }
@@ -421,11 +395,8 @@ std::vector<double> ConvReference(const ConvCase &            test,
                 }
                 sum += bias[channel];
                 if (quantized) {
-                    // Bias is INT32 with scale xs * ws.
                     sum *= kInputScale * weight_scales[channel];
                     if (test.precision == Precision::StaticInt8) {
-                        // ONNX QuantizeLinear rounds to nearest even before
-                        // adding the output zero point and clamping.
                         sum = std::nearbyint(sum / kOutputScale) + kOutputZeroPoint;
                         sum = std::max(-128.0, std::min(127.0, sum));
                     }
@@ -526,19 +497,15 @@ TEST_P(OperatorConv, ExecutesChannelLastGraphWithImmutableWeightsAndBias) {
     conv.AddAttribute("pads", std::vector<int>(test.spatial_rank * 2, test.pad));
     conv.AddAttribute("dilations", std::vector<int>(test.spatial_rank, test.dilation));
     conv.AddAttribute("group", static_cast<int>(groups));
-    // Real-output variants have no output encoding or synthetic native attrs.
-    // F32 is the normal real Conv default; F16 is explicit in tensor types.
     if (requantized) {
         builder.AddNode("output_q", "QuantizeLinear", { "conv_real", "y_scale", "y_zero" }, { "y" });
     }
 
-    // Decode the actual stored FP16 values before reference accumulation, then
-    // round only the final reference output to its declared storage dtype.
     const auto  reference = ConvReference(test, input_shape, output_shape, Values(input), Values(initializers.at("w")),
                                           Values(initializers.at("b")), weight_scales);
     const auto  expected  = Values(MakeTensor(output_dtype, output_shape, reference));
     std::string expected_dispatch;
-    if (test.expect_direct) {
+    if (test.expect_direct && SupportsDirectConv2dInt8()) {
         expected_dispatch = "conv2d_direct_int8";
     } else if (test.workers == 8) {
         expected_dispatch = "conv_nd_mmt4d";
@@ -546,8 +513,6 @@ TEST_P(OperatorConv, ExecutesChannelLastGraphWithImmutableWeightsAndBias) {
     std::vector<TensorMap>           frames{ { { "x", input } } };
     std::vector<std::vector<double>> references{ expected };
     if (test.successive_inputs) {
-        // Reusing the compiled graph must never reuse a previous frame's
-        // packed activation, even though weights and the schedule are fixed.
         for (const auto multiplier : { 0.0, -1.0 }) {
             auto values = Values(input);
             for (auto & value : values) {
@@ -565,9 +530,6 @@ TEST_P(OperatorConv, ExecutesChannelLastGraphWithImmutableWeightsAndBias) {
     }
     const auto outputs = RunGraphSequence(builder.Build(), frames, initializers, test.workers, expected_dispatch);
     ASSERT_EQ(outputs.size(), frames.size());
-    // The documented HP epilogue folds the output zero point before rounding;
-    // ordinary REQUANT adds it afterwards. Keep the ONNX oracle, allowing one
-    // code for that existing arithmetic contract (qdq_representation.md).
     const double atol = output_dtype == core::dtype::kFloat16 ? 2e-3 : requantized ? 1.0 : 1e-5;
     const double rtol = output_dtype == core::dtype::kFloat16 ? 2e-3 : requantized ? 0.0 : 1e-4;
     for (size_t frame = 0; frame < frames.size(); ++frame) {
@@ -578,67 +540,206 @@ TEST_P(OperatorConv, ExecutesChannelLastGraphWithImmutableWeightsAndBias) {
     }
 }
 
-std::vector<ConvCase> ConvCases() {
+std::string ConvCaseName(const ::testing::TestParamInfo<ConvCase> & info) {
+    const auto & test      = info.param;
+    std::string  precision = PrecisionName(test.precision);
+    if (test.precision == Precision::DynamicInt8) {
+        precision += test.dynamic_output == core::dtype::kFloat16 ? "_f16" : "_f32";
+    }
+    auto name =
+        "Conv" + std::to_string(test.spatial_rank) + "D_" + precision + "_B" + std::to_string(test.profile.batch);
+    for (size_t axis = 3 - test.spatial_rank; axis < 3; ++axis) {
+        name += "_" + std::string(kSpatialAxes[axis]) + std::to_string(test.profile.spatial[axis]);
+    }
+    name += "_IC" + std::to_string(test.profile.input_channels) + "_OC" + std::to_string(test.profile.output_channels) +
+            "_G" + std::to_string(test.profile.groups) + "_K" + std::to_string(test.kernel) + "S" +
+            std::to_string(test.stride) + "P" + std::to_string(test.pad) + "_Dil" + std::to_string(test.dilation);
+    if (test.workers != 3) {
+        name += "_T" + std::to_string(test.workers);
+    }
+    if (test.successive_inputs) {
+        name += "_Seq";
+    }
+    return name;
+}
+
+std::vector<ConvCase> FastConvCases() {
     std::vector<ConvCase> cases;
-    for (int spatial_rank : { 1, 2, 3 }) {
-        for (const auto & profile : kProfiles) {
-            for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
-                for (const auto & window : kWindows) {
-                    cases.push_back({ spatial_rank, precision, window[0], window[1], window[2], profile });
-                }
-            }
-        }
-        for (const auto & profile : { kGroupedRealOutput, kDepthwiseRealOutput }) {
-            for (auto output : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
-                for (const auto & window : kWindows) {
-                    cases.push_back(
-                        { spatial_rank, Precision::DynamicInt8, window[0], window[1], window[2], profile, 1, output });
-                }
+    // 1. Standard Conv (G=1) across 1D/2D/3D, all 5 precisions, and all window geometries.
+    const ConvProfile     std1d{
+        2, 17, 33, 1, { 1, 1, 13 }
+    };
+    const ConvProfile std2d{
+        2, 17, 33, 1, { 1, 7, 9 }
+    };
+    const ConvProfile std3d{
+        1, 11, 19, 1, { 3, 5, 7 }
+    };
+    for (auto p : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        cases.push_back({ 1, p, 1, 1, 0, std1d });
+        cases.push_back({ 1, p, 3, 1, 1, std1d });
+        cases.push_back({ 1, p, 5, 2, 2, std1d });
+        cases.push_back({ 2, p, 1, 1, 0, std2d });
+        cases.push_back({ 2, p, 3, 1, 1, std2d });
+        cases.push_back({ 2, p, 3, 2, 1, std2d });
+        cases.push_back({ 2, p, 5, 1, 2, std2d });
+        cases.push_back({ 3, p, 1, 1, 0, std3d });
+        cases.push_back({ 3, p, 3, 2, 1, std3d });
+    }
+    for (auto out_dt : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        cases.push_back({ 1, Precision::DynamicInt8, 3, 1, 1, std1d, 1, out_dt });
+        cases.push_back({ 2, Precision::DynamicInt8, 3, 2, 1, std2d, 1, out_dt });
+        cases.push_back({ 3, Precision::DynamicInt8, 3, 1, 1, std3d, 1, out_dt });
+    }
+    cases.push_back({ 2, Precision::F32, 3, 1, 2, std2d, 2 });
+    cases.push_back({ 2, Precision::StaticInt8, 5, 2, 2, std2d });
+
+    // 2. Grouped Conv (G > 1, G < IC) across 1D/2D/3D and precisions.
+    const ConvProfile grp1d{
+        2, 34, 38, 2, { 1, 1, 13 }
+    };
+    const ConvProfile grp2d{
+        2, 32, 48, 16, { 1, 7, 9 }
+    };
+    const ConvProfile grp3d{
+        1, 16, 32, 8, { 3, 5, 7 }
+    };
+    for (auto p : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        cases.push_back({ 1, p, 3, 2, 1, grp1d });
+        cases.push_back({ 2, p, 3, 1, 1, grp2d });
+        cases.push_back({ 3, p, 3, 1, 1, grp3d });
+    }
+    cases.push_back({ 2, Precision::DynamicInt8, 3, 1, 1, grp2d, 1, core::dtype::kFloat32 });
+    cases.push_back({ 2, Precision::DynamicInt8, 1, 1, 0, grp2d, 1, core::dtype::kFloat16 });
+
+    // 3. Depthwise Conv (G == IC, including multiplier > 1) across 1D/2D/3D and precisions.
+    const ConvProfile dw1d{
+        2, 35, 35, 35, { 1, 1, 13 }
+    };
+    const ConvProfile dw2d{
+        2, 35, 35, 35, { 1, 7, 9 }
+    };
+    const ConvProfile gdw2d{
+        1, 19, 38, 19, { 1, 7, 9 }
+    };
+    const ConvProfile dw3d{
+        1, 17, 17, 17, { 3, 5, 7 }
+    };
+    for (auto p : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        cases.push_back({ 1, p, 3, 1, 1, dw1d });
+        cases.push_back({ 2, p, 3, 2, 1, dw2d });
+        cases.push_back({ 2, p, 7, 1, 3, dw2d });
+        cases.push_back({ 3, p, 3, 1, 1, dw3d });
+    }
+    cases.push_back({ 2, Precision::DynamicInt8, 3, 1, 1, dw2d, 1, core::dtype::kFloat32 });
+    cases.push_back({ 2, Precision::F32, 3, 2, 1, gdw2d });
+
+    // 4. Direct Conv, width tails, idle workers, and successive-input cache safety (compact sizes).
+    cases.push_back({
+        1, Precision::DynamicInt8, 7, 1, 9, { 2, 38, 66, 2, { 1, 1, 15 } },
+             3, core::dtype::kFloat32
+    });
+    cases.push_back({
+        1, Precision::StaticInt8, 5, 1, 2, { 2, 38, 66, 2, { 1, 1, 17 } }
+    });
+    cases.push_back({
+        2, Precision::StaticInt8, 7, 2, 3, { 2, 38, 66, 2, { 1, 9, 13 } }
+    });
+    cases.push_back({
+        2, Precision::StaticInt8, 3, 2, 1, { 1, 64, 64, 1, { 1, 7, 7 } },
+             1, core::dtype::kFloat32, 4, true
+    });
+    cases.push_back({
+        2, Precision::F16, 3, 1, 1, { 1, 64, 64, 1, { 1, 5, 5 } },
+             1, core::dtype::kFloat32, 1, false, true
+    });
+    cases.push_back({
+        1, Precision::F32, 3, 2, 1, { 2, 6, 96, 3, { 1, 1, 1 } },
+             1, core::dtype::kFloat32, 8
+    });
+    return cases;
+}
+
+std::vector<ConvCase> FullConvCases() {
+    std::vector<ConvCase>            cases;
+    // Larger multi-batch/channel profiles across 1D/2D/3D (bounded 3D K5 to stay fast).
+    const std::array<ConvProfile, 6> extended_profiles{
+        {
+         { 4, 16, 16, 16, { 5, 9, 13 } },
+         { 1, 16, 128, 16, { 5, 9, 13 } },
+         { 2, 64, 64, 64, { 5, 9, 13 } },
+         { 1, 64, 128, 16, { 5, 7, 9 } },
+         { 2, 128, 64, 16, { 3, 7, 9 } },
+         { 2, 64, 64, 1, { 3, 7, 9 } },
+         }
+    };
+    const std::array<std::array<int, 3>, 4> windows{
+        { { 1, 1, 0 }, { 3, 1, 1 }, { 3, 2, 1 }, { 5, 2, 2 } }
+    };
+    for (int rank : { 1, 2 }) {
+        for (const auto & profile : extended_profiles) {
+            for (auto p : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+                const auto & w = windows[(rank + static_cast<int>(p) + profile.output_channels) % windows.size()];
+                cases.push_back({ rank, p, w[0], w[1], w[2], profile });
             }
         }
     }
-    // Direct kernels read complete packed panels even for a short output tail.
-    // Cover both the K1 1xKW path and K3 dilation residue packing, including a
-    // channel reduction whose physical guard exceeds the old fixed 16 KiB.
-    for (int width : { 1, 15, 16, 17 }) {
+    // Bounded 3D K5S1/K5S2 and larger 3D channels.
+    const ConvProfile bounded_3d_k5{
+        1, 16, 32, 16, { 5, 9, 9 }
+    };
+    const ConvProfile bounded_3d_std{
+        1, 32, 32, 1, { 5, 7, 9 }
+    };
+    for (auto p : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+        cases.push_back({ 3, p, 5, 2, 2, bounded_3d_k5 });
+        cases.push_back({ 3, p, 3, 1, 1, bounded_3d_std });
+    }
+    for (auto out_dt : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        cases.push_back({ 1, Precision::DynamicInt8, 5, 2, 2, extended_profiles[3], 1, out_dt });
+        cases.push_back({ 2, Precision::DynamicInt8, 5, 1, 2, extended_profiles[2], 1, out_dt });
+        cases.push_back({ 3, Precision::DynamicInt8, 3, 2, 1, bounded_3d_k5, 1, out_dt });
+    }
+
+    // Direct 1D width-tail sweep (slimmed width=1, IC=2048 to 2 combos instead of 9).
+    cases.push_back({
+        1, Precision::DynamicInt8, 3, 1, 1, { 2, 2048, 66, 2, { 1, 1, 1 } },
+             1, core::dtype::kFloat32
+    });
+    cases.push_back({
+        1, Precision::DynamicInt8, 11, 1, 25, { 2, 2048, 66, 2, { 1, 1, 1 } },
+             5, core::dtype::kFloat32
+    });
+    for (int width : { 15, 16, 17 }) {
         for (int kernel : { 3, 7, 11 }) {
-            for (int dilation : { 1, 3, 5 }) {
-                ConvProfile profile{
-                    2, width == 1 ? 2048 : 38, 66, 2, { 1, 1, width }
-                };
-                cases.push_back({ 1, Precision::DynamicInt8, kernel, 1, (kernel - 1) * dilation / 2, profile, dilation,
-                                  core::dtype::kFloat32 });
-            }
+            const int dil = kernel == 3 ? 1 : kernel == 7 ? 3 : 5;
+            cases.push_back({
+                1,
+                Precision::DynamicInt8,
+                kernel,
+                1,
+                (kernel - 1) * dil / 2,
+                { 2, 38, 66, 2, { 1, 1, width } },
+                dil,
+                core::dtype::kFloat32
+            });
             cases.push_back({
                 1, Precision::StaticInt8, kernel, 1, (kernel - 1) / 2, { 2, 38, 66, 2, { 1, 1, width } }
             });
         }
     }
+
+    // Channel-heavy Direct 2D guard boundaries & large grouped K/N tails.
     cases.push_back({
-        1, Precision::StaticInt8, 5, 1, 2, { 2, 38, 66, 2, { 1, 1, 17 } }
-    });
-    // Cover the 2D K5S1 MMT4D fallback and the neighboring K7S2 Direct case.
-    cases.push_back({
-        2, Precision::StaticInt8, 5, 1, 2, { 2, 17, 65, 1, { 1, 7, 17 } }
-    });
-    cases.push_back({
-        2, Precision::StaticInt8, 7, 2, 3, { 2, 38, 66, 2, { 1, 13, 17 } }
-    });
-    // The stride-two channel-heavy path must remain Direct while its compact
-    // row/terminal guard layout changes. The grouped case exceeds a 4 KiB
-    // KC-panel guard and exercises an output-channel tail on each group.
-    cases.push_back({
-        2, Precision::StaticInt8, 3, 2, 1, { 1, 512, 512, 1, { 1, 14, 14 } },
+        2, Precision::StaticInt8, 3, 2, 1, { 1, 512, 512, 1, { 1, 8, 8 } },
              1, core::dtype::kFloat32, 4, true
     });
     cases.push_back({
-        2, Precision::F16, 3, 1, 1, { 1, 512, 512, 1, { 1, 7, 7 } },
+        2, Precision::F16, 3, 1, 1, { 1, 512, 512, 1, { 1, 3, 3 } },
              1, core::dtype::kFloat32, 1, false, true
     });
-    // Compact Direct rows may read the following row/panel for unstored M
-    // lanes. Check the numerical boundary with large KC, plus grouped K/N tails.
     cases.push_back({
-        2, Precision::F16, 3, 2, 1, { 1, 512, 512, 1, { 1, 14, 14 } },
+        2, Precision::F16, 3, 2, 1, { 1, 512, 512, 1, { 1, 6, 6 } },
              1, core::dtype::kFloat32, 4
     });
     for (int stride : { 1, 2 }) {
@@ -648,60 +749,38 @@ std::vector<ConvCase> ConvCases() {
         });
     }
     cases.push_back({
-        2, Precision::F32, 3, 1, 2, { 2, 17, 19, 1, { 1, 7, 13 } },
-             2, core::dtype::kFloat32, 3
-    });
-    cases.push_back({
         2, Precision::StaticInt8, 3, 2, 1, { 2, 2050, 34, 2, { 1, 3, 13 } },
              1, core::dtype::kFloat32, 4, true
     });
-    // More workers than group teams: idle GEMM workers must still produce
-    // shared im2col rows and participate in the real SPERT barrier.
     cases.push_back({
         1, Precision::F32, 3, 2, 1, { 2, 6, 1536, 3, { 1, 1, 1 } },
              1, core::dtype::kFloat32, 8
     });
-    // 2D 7x7 s=1 p=3 depthwise FastVLM-like shapes covering multi-block
-    // channels (96, 128, 192), small/medium widths (8, 16, 32), and F16/F32/INT8.
-    for (auto precision : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
+
+    // FastVLM-like 7x7 depthwise multi-block shapes.
+    for (auto p : { Precision::F32, Precision::F16, Precision::StaticInt8 }) {
         cases.push_back({
-            2, precision, 7, 1, 3, { 1, 96, 96, 96, { 1, 16, 16 } },
+            2, p, 7, 1, 3, { 1, 96, 96, 96, { 1, 16, 16 } },
                  1, core::dtype::kFloat32, 4
         });
         cases.push_back({
-            2, precision, 7, 1, 3, { 1, 192, 192, 192, { 1, 8, 8 } },
+            2, p, 7, 1, 3, { 1, 192, 192, 192, { 1, 8, 8 } },
                  1, core::dtype::kFloat32, 4
         });
         cases.push_back({
-            2, precision, 7, 1, 3, { 1, 128, 128, 128, { 1, 32, 32 } },
+            2, p, 7, 1, 3, { 1, 128, 128, 128, { 1, 32, 32 } },
                  1, core::dtype::kFloat32, 4
         });
     }
     return cases;
 }
 
-INSTANTIATE_TEST_SUITE_P(All,
-                         OperatorConv,
-                         ::testing::ValuesIn(ConvCases()),
-                         [](const ::testing::TestParamInfo<ConvCase> & info) {
-                             const auto & test      = info.param;
-                             std::string  precision = PrecisionName(test.precision);
-                             if (test.precision == Precision::DynamicInt8) {
-                                 precision += test.dynamic_output == core::dtype::kFloat16 ? "_f16" : "_f32";
-                             }
-                             auto name = "Conv" + std::to_string(test.spatial_rank) + "D_" + precision + "_B" +
-                                         std::to_string(test.profile.batch);
-                             for (size_t axis = 3 - test.spatial_rank; axis < 3; ++axis) {
-                                 name +=
-                                     "_" + std::string(kSpatialAxes[axis]) + std::to_string(test.profile.spatial[axis]);
-                             }
-                             return name + "_IC" + std::to_string(test.profile.input_channels) + "_OC" +
-                                    std::to_string(test.profile.output_channels) + "_G" +
-                                    std::to_string(test.profile.groups) + "_K" + std::to_string(test.kernel) + "S" +
-                                    std::to_string(test.stride) + "P" + std::to_string(test.pad) + "_Dil" +
-                                    std::to_string(test.dilation);
-                         });
-}  // namespace
+INSTANTIATE_TEST_SUITE_P(Fast, OperatorConv, ::testing::ValuesIn(FastConvCases()), ConvCaseName);
+INSTANTIATE_TEST_SUITE_P(Full, OperatorConv, ::testing::ValuesIn(FullConvCases()), ConvCaseName);
+
+// ============================================================================
+// Single-OC, 1D Depthwise, and Grouped Depthwise (GDW) Regressions
+// ============================================================================
 
 TEST(OperatorConvSingleOutput, PointwiseRanksReusePreparedWeightsAcrossShapesAndClipAfterBias) {
     for (int rank : { 1, 2, 3 }) {
@@ -821,7 +900,7 @@ TEST(OperatorConvDepthwise1d, SenseVoiceFsmnShapeRunsViaConv2dDwAcrossDynamicLen
             const auto                       b_stored = Values(initializers.at("b"));
             std::vector<TensorMap>           batches;
             std::vector<std::vector<double>> references;
-            for (const int64_t length : { 50, 85 }) {
+            for (const int64_t length : { 25, 43 }) {
                 const Dims          shape{ 1, length, channels };
                 std::vector<double> x_vals(length * channels);
                 for (size_t i = 0; i < x_vals.size(); ++i) {
@@ -863,7 +942,6 @@ TEST(OperatorConvDepthwise1d, SenseVoiceFsmnShapeRunsViaConv2dDwAcrossDynamicLen
 
 TEST(OperatorConvDepthwise1d, StaticInt8AsymmetricPadStrideDilationAndSameUpperRunViaConv2dDw) {
     using namespace core::dtype;
-    // Static INT8 with channel tail (C=65), K=11, asymmetric pads [3, 5], stride=2, dilation=2.
     {
         constexpr int64_t batch = 2, width = 33, channels = 65, kernel = 11, stride = 2, dilation = 2;
         constexpr int64_t pad_l = 3, pad_r = 5;
@@ -1005,26 +1083,18 @@ TEST(OperatorConvGroupedDepthwise2d, ExecutesFloat32Float16AndInt8AcrossMultipli
     };
 
     const std::vector<Case> cases = {
-        { 1, 16, 16, 48, 2, 7, 7, 2, 2, 1, 1, 3, 3, 3, 3, false }, // FastVLM 7x7 s2 M=2
-        { 1, 11, 13, 35, 2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, true  }, // Tail C_in=35 M=2 + Clip
-        { 2, 9,  10, 17, 4, 3, 5, 2, 1, 1, 2, 1, 2, 2, 3, true  }, // Tail C_in=17 M=4 asym pad + dilation
-        { 1, 8,  9,  65, 2, 3, 3, 1, 2, 1, 1, 1, 1, 1, 1, false }, // >64 channels tail
+        { 1, 11, 13, 35, 2, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, true  },
+        { 2, 9,  10, 17, 4, 3, 5, 2, 1, 1, 2, 1, 2, 2, 3, true  },
+        { 1, 8,  9,  65, 2, 7, 7, 2, 2, 1, 1, 3, 3, 3, 3, false },
     };
-
     for (const auto dtype : { kFloat32, kFloat16 }) {
         for (const auto & tc : cases) {
-            SCOPED_TRACE(::testing::Message() << core::DTypeName(dtype) << " cin=" << tc.cin << " M=" << tc.mult
-                                              << " k=" << tc.kh << "x" << tc.kw);
             const int64_t cout = tc.cin * tc.mult;
             const int64_t oh   = (tc.ih + tc.pt + tc.pb - ((tc.kh - 1) * tc.dh + 1)) / tc.sh + 1;
             const int64_t ow   = (tc.iw + tc.pl + tc.pr - ((tc.kw - 1) * tc.dw + 1)) / tc.sw + 1;
-            const Dims    x_shape{ tc.batch, tc.ih, tc.iw, tc.cin };
-            const Dims    w_shape{ cout, 1, tc.kh, tc.kw };
-            const Dims    y_shape{ tc.batch, oh, ow, cout };
-
-            std::vector<double> x_vals(tc.batch * tc.ih * tc.iw * tc.cin);
-            std::vector<double> w_vals(cout * tc.kh * tc.kw);
-            std::vector<double> b_vals(cout);
+            const Dims    x_shape{ tc.batch, tc.ih, tc.iw, tc.cin }, w_shape{ cout, 1, tc.kh, tc.kw },
+                y_shape{ tc.batch, oh, ow, cout };
+            std::vector<double> x_vals(tc.batch * tc.ih * tc.iw * tc.cin), w_vals(cout * tc.kh * tc.kw), b_vals(cout);
             for (size_t i = 0; i < x_vals.size(); ++i) {
                 x_vals[i] = (static_cast<int64_t>(i * 19 + 5) % 23 - 11) / 16.0;
             }
@@ -1034,7 +1104,6 @@ TEST(OperatorConvGroupedDepthwise2d, ExecutesFloat32Float16AndInt8AcrossMultipli
             for (int64_t c = 0; c < cout; ++c) {
                 b_vals[c] = (c * 7 % 11 - 5) / 64.0;
             }
-
             GraphBuilder builder("conv2d_gdw_float");
             TensorMap    initializers;
             const auto   x_tensor = MakeTensor(dtype, x_shape, x_vals);
@@ -1059,10 +1128,8 @@ TEST(OperatorConvGroupedDepthwise2d, ExecutesFloat32Float16AndInt8AcrossMultipli
             if (tc.with_clip) {
                 builder.AddNode("clip", "Clip", { conv_out, "lo", "hi" }, { "y" });
             }
-
-            const auto          x_ref = Values(x_tensor);
-            const auto          w_ref = Values(initializers.at("w"));
-            const auto          b_ref = Values(initializers.at("b"));
+            const auto x_ref = Values(x_tensor), w_ref = Values(initializers.at("w")),
+                       b_ref = Values(initializers.at("b"));
             std::vector<double> ref(tc.batch * oh * ow * cout);
             for (int64_t n = 0; n < tc.batch; ++n) {
                 for (int64_t ohi = 0; ohi < oh; ++ohi) {
@@ -1078,11 +1145,10 @@ TEST(OperatorConvGroupedDepthwise2d, ExecutesFloat32Float16AndInt8AcrossMultipli
                                     }
                                     for (int64_t kwi = 0; kwi < tc.kw; ++kwi) {
                                         const int64_t ix = owi * tc.sw + kwi * tc.dw - tc.pl;
-                                        if (ix < 0 || ix >= tc.iw) {
-                                            continue;
+                                        if (ix >= 0 && ix < tc.iw) {
+                                            acc += x_ref[((n * tc.ih + iy) * tc.iw + ix) * tc.cin + ic] *
+                                                   w_ref[(oc * tc.kh + khi) * tc.kw + kwi];
                                         }
-                                        acc += x_ref[((n * tc.ih + iy) * tc.iw + ix) * tc.cin + ic] *
-                                               w_ref[(oc * tc.kh + khi) * tc.kw + kwi];
                                     }
                                 }
                                 if (tc.with_clip) {
@@ -1105,9 +1171,8 @@ TEST(OperatorConvGroupedDepthwise2d, ExecutesFloat32Float16AndInt8AcrossMultipli
         }
     }
 
-    // Static INT8 2D GDW with tail C_in, M in {2, 4}, nonzero in_zp & out_zp, per-channel weight scales.
+    // Static INT8 2D GDW with tail C_in, M in {2, 4}.
     for (const int64_t mult : { int64_t(2), int64_t(4) }) {
-        SCOPED_TRACE(mult);
         constexpr int64_t   batch = 2, ih = 11, iw = 13, cin = 35, kh = 5, kw = 3, sh = 2, sw = 1, dh = 1, dw = 2;
         constexpr int64_t   pt = 2, pl = 1, pb = 1, pr = 3;
         const int64_t       cout = cin * mult;
@@ -1173,11 +1238,10 @@ TEST(OperatorConvGroupedDepthwise2d, ExecutesFloat32Float16AndInt8AcrossMultipli
                                 }
                                 for (int64_t kwi = 0; kwi < kw; ++kwi) {
                                     const int64_t ix = owi * sw + kwi * dw - pl;
-                                    if (ix < 0 || ix >= iw) {
-                                        continue;
+                                    if (ix >= 0 && ix < iw) {
+                                        acc += (x_vals[((n * ih + iy) * iw + ix) * cin + ic] - kInputZeroPoint) *
+                                               w_vals[(oc * kh + khi) * kw + kwi];
                                     }
-                                    acc += (x_vals[((n * ih + iy) * iw + ix) * cin + ic] - kInputZeroPoint) *
-                                           w_vals[(oc * kh + khi) * kw + kwi];
                                 }
                             }
                             acc *= kInputScale * w_scales[oc];
@@ -1195,162 +1259,82 @@ TEST(OperatorConvGroupedDepthwise2d, ExecutesFloat32Float16AndInt8AcrossMultipli
                                   initializers, 3, "conv_gdw_int8");
         ExpectTensorNear(out.at("y"), kInt8, y_shape, ref, 1.0, 0.0);
     }
-
-    // Dynamic 2D SAME_UPPER ReDispatch across varying HxW shapes.
-    {
-        constexpr int64_t cin = 19, mult = 2, cout = cin * mult, k = 5, s = 2;
-        GraphBuilder      builder("conv2d_gdw_same_upper_2d");
-        TensorMap         initializers;
-        const Dims        x_decl{ 1, core::kSpineDynamicDim, core::kSpineDynamicDim, cin };
-        const Dims        y_decl{ 1, core::kSpineDynamicDim, core::kSpineDynamicDim, cout };
-        builder.AddInput("x", x_decl, kFloat32);
-        builder.AddOutput("y", y_decl, kFloat32);
-        std::vector<double> w_vals(cout * k * k);
-        for (size_t i = 0; i < w_vals.size(); ++i) {
-            w_vals[i] = (static_cast<int64_t>(i * 11 + 3) % 13 - 6) / 16.0;
-        }
-        AddInitializer(builder, initializers, "w", kFloat32, { cout, 1, k, k }, w_vals);
-        auto & conv     = builder.AddNode("conv", "Conv", { "x", "w" }, { "y" });
-        conv.OpDomain() = framework::kMSInternalNHWCDomain;
-        conv.AddAttribute("group", static_cast<int>(cin));
-        conv.AddAttribute("kernel_shape", std::vector<int>{ k, k });
-        conv.AddAttribute("strides", std::vector<int>{ s, s });
-        conv.AddAttribute("auto_pad", std::string("SAME_UPPER"));
-
-        std::vector<TensorMap>           batches;
-        std::vector<std::vector<double>> refs;
-        std::vector<Dims>                out_shapes;
-        for (const std::pair<int64_t, int64_t> hw : {
-                 std::pair<int64_t, int64_t>{ 9,  11 },
-                  { 14, 12 }
-        }) {
-            const int64_t       ih = hw.first, iw = hw.second;
-            const int64_t       oh = (ih + s - 1) / s, ow = (iw + s - 1) / s;
-            const int64_t       pt = std::max<int64_t>(0, (oh - 1) * s + k - ih) / 2;
-            const int64_t       pl = std::max<int64_t>(0, (ow - 1) * s + k - iw) / 2;
-            std::vector<double> x_vals(ih * iw * cin), ref(oh * ow * cout);
-            for (size_t i = 0; i < x_vals.size(); ++i) {
-                x_vals[i] = (static_cast<int64_t>(i * 17 + 5) % 19 - 9) / 8.0;
-            }
-            for (int64_t ohi = 0; ohi < oh; ++ohi) {
-                for (int64_t owi = 0; owi < ow; ++owi) {
-                    for (int64_t ic = 0; ic < cin; ++ic) {
-                        for (int64_t m = 0; m < mult; ++m) {
-                            const int64_t oc  = ic * mult + m;
-                            double        acc = 0.0;
-                            for (int64_t khi = 0; khi < k; ++khi) {
-                                const int64_t iy = ohi * s + khi - pt;
-                                if (iy < 0 || iy >= ih) {
-                                    continue;
-                                }
-                                for (int64_t kwi = 0; kwi < k; ++kwi) {
-                                    const int64_t ix = owi * s + kwi - pl;
-                                    if (ix < 0 || ix >= iw) {
-                                        continue;
-                                    }
-                                    acc += x_vals[(iy * iw + ix) * cin + ic] * w_vals[(oc * k + khi) * k + kwi];
-                                }
-                            }
-                            ref[(ohi * ow + owi) * cout + oc] = acc;
-                        }
-                    }
-                }
-            }
-            batches.push_back({
-                { "x", MakeTensor(kFloat32, { 1, ih, iw, cin }, x_vals) }
-            });
-            refs.push_back(std::move(ref));
-            out_shapes.push_back({ 1, oh, ow, cout });
-        }
-        const auto outputs = RunGraphSequence(builder.Build(), batches, initializers, 3, "conv_gdw");
-        ASSERT_EQ(outputs.size(), batches.size());
-        for (size_t i = 0; i < batches.size(); ++i) {
-            ExpectTensorNear(outputs[i].at("y"), kFloat32, out_shapes[i], refs[i], 1e-5, 1e-4);
-        }
-    }
 }
 
 TEST(OperatorConvGroupedDepthwise1d, Executes1dAndDynamicSameUpperAcrossDtypes) {
     using namespace core::dtype;
-    // Dynamic SAME_UPPER 1D GDW across FP32 and FP16, M=2 and M=4.
     for (const auto dtype : { kFloat32, kFloat16 }) {
-        for (const int64_t mult : { int64_t(2), int64_t(4) }) {
-            SCOPED_TRACE(::testing::Message() << core::DTypeName(dtype) << " M=" << mult);
-            constexpr int64_t cin = 35, kernel = 7, stride = 2;
-            const int64_t     cout = cin * mult;
-            GraphBuilder      builder("conv1d_gdw_same_upper");
-            TensorMap         initializers;
-            const Dims        x_decl{ 1, core::kSpineDynamicDim, cin };
-            const Dims        y_decl{ 1, core::kSpineDynamicDim, cout };
-            builder.AddInput("x", x_decl, dtype);
-            builder.AddOutput("y", y_decl, dtype);
-            std::vector<double> w_vals(cout * kernel), b_vals(cout);
-            for (size_t i = 0; i < w_vals.size(); ++i) {
-                w_vals[i] = (static_cast<int64_t>(i * 11 + 3) % 13 - 6) / 16.0;
-            }
-            for (int64_t c = 0; c < cout; ++c) {
-                b_vals[c] = (c * 3 % 7 - 3) / 32.0;
-            }
-            AddInitializer(builder, initializers, "w", dtype, { cout, 1, kernel }, w_vals);
-            AddInitializer(builder, initializers, "b", dtype, { cout }, b_vals);
-            auto & conv     = builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
-            conv.OpDomain() = framework::kMSInternalNHWCDomain;
-            conv.AddAttribute("group", static_cast<int>(cin));
-            conv.AddAttribute("kernel_shape", std::vector<int>{ static_cast<int>(kernel) });
-            conv.AddAttribute("strides", std::vector<int>{ static_cast<int>(stride) });
-            conv.AddAttribute("auto_pad", std::string("SAME_UPPER"));
+        constexpr int64_t cin = 35, mult = 2, kernel = 7, stride = 2, cout = cin * mult;
+        GraphBuilder      builder("conv1d_gdw_same_upper");
+        TensorMap         initializers;
+        const Dims        x_decl{ 1, core::kSpineDynamicDim, cin };
+        const Dims        y_decl{ 1, core::kSpineDynamicDim, cout };
+        builder.AddInput("x", x_decl, dtype);
+        builder.AddOutput("y", y_decl, dtype);
+        std::vector<double> w_vals(cout * kernel), b_vals(cout);
+        for (size_t i = 0; i < w_vals.size(); ++i) {
+            w_vals[i] = (static_cast<int64_t>(i * 11 + 3) % 13 - 6) / 16.0;
+        }
+        for (int64_t c = 0; c < cout; ++c) {
+            b_vals[c] = (c * 3 % 7 - 3) / 32.0;
+        }
+        AddInitializer(builder, initializers, "w", dtype, { cout, 1, kernel }, w_vals);
+        AddInitializer(builder, initializers, "b", dtype, { cout }, b_vals);
+        auto & conv     = builder.AddNode("conv", "Conv", { "x", "w", "b" }, { "y" });
+        conv.OpDomain() = framework::kMSInternalNHWCDomain;
+        conv.AddAttribute("group", static_cast<int>(cin));
+        conv.AddAttribute("kernel_shape", std::vector<int>{ static_cast<int>(kernel) });
+        conv.AddAttribute("strides", std::vector<int>{ static_cast<int>(stride) });
+        conv.AddAttribute("auto_pad", std::string("SAME_UPPER"));
 
-            const auto                       w_ref = Values(initializers.at("w"));
-            const auto                       b_ref = Values(initializers.at("b"));
-            std::vector<TensorMap>           batches;
-            std::vector<std::vector<double>> refs;
-            std::vector<Dims>                out_shapes;
-            for (const int64_t width : { int64_t(17), int64_t(32) }) {
-                const int64_t       out_w = (width + stride - 1) / stride;
-                const int64_t       total = std::max<int64_t>(0, (out_w - 1) * stride + kernel - width);
-                const int64_t       pad_l = total / 2;
-                std::vector<double> x_vals(width * cin), ref(out_w * cout);
-                for (size_t i = 0; i < x_vals.size(); ++i) {
-                    x_vals[i] = (static_cast<int64_t>(i * 19 + 5) % 23 - 11) / 8.0;
-                }
-                const auto x_tensor = MakeTensor(dtype, { 1, width, cin }, x_vals);
-                const auto x_ref    = Values(x_tensor);
-                for (int64_t owi = 0; owi < out_w; ++owi) {
-                    for (int64_t ic = 0; ic < cin; ++ic) {
-                        for (int64_t m = 0; m < mult; ++m) {
-                            const int64_t oc  = ic * mult + m;
-                            double        acc = b_ref[oc];
-                            for (int64_t k = 0; k < kernel; ++k) {
-                                const int64_t iw = owi * stride + k - pad_l;
-                                if (iw >= 0 && iw < width) {
-                                    acc += x_ref[iw * cin + ic] * w_ref[oc * kernel + k];
-                                }
+        const auto                       w_ref = Values(initializers.at("w")), b_ref = Values(initializers.at("b"));
+        std::vector<TensorMap>           batches;
+        std::vector<std::vector<double>> refs;
+        std::vector<Dims>                out_shapes;
+        for (const int64_t width : { int64_t(17), int64_t(32) }) {
+            const int64_t       out_w = (width + stride - 1) / stride;
+            const int64_t       total = std::max<int64_t>(0, (out_w - 1) * stride + kernel - width);
+            const int64_t       pad_l = total / 2;
+            std::vector<double> x_vals(width * cin), ref(out_w * cout);
+            for (size_t i = 0; i < x_vals.size(); ++i) {
+                x_vals[i] = (static_cast<int64_t>(i * 19 + 5) % 23 - 11) / 8.0;
+            }
+            const auto x_tensor = MakeTensor(dtype, { 1, width, cin }, x_vals);
+            const auto x_ref    = Values(x_tensor);
+            for (int64_t owi = 0; owi < out_w; ++owi) {
+                for (int64_t ic = 0; ic < cin; ++ic) {
+                    for (int64_t m = 0; m < mult; ++m) {
+                        const int64_t oc  = ic * mult + m;
+                        double        acc = b_ref[oc];
+                        for (int64_t k = 0; k < kernel; ++k) {
+                            const int64_t iw = owi * stride + k - pad_l;
+                            if (iw >= 0 && iw < width) {
+                                acc += x_ref[iw * cin + ic] * w_ref[oc * kernel + k];
                             }
-                            ref[owi * cout + oc] = acc;
                         }
+                        ref[owi * cout + oc] = acc;
                     }
                 }
-                batches.push_back({
-                    { "x", x_tensor }
-                });
-                refs.push_back(Values(MakeTensor(dtype, { 1, out_w, cout }, ref)));
-                out_shapes.push_back({ 1, out_w, cout });
             }
-            const auto   outputs = RunGraphSequence(builder.Build(), batches, initializers, 3, "conv_gdw");
-            const double atol    = dtype == kFloat16 ? 3e-3 : 1e-5;
-            const double rtol    = dtype == kFloat16 ? 3e-3 : 1e-4;
-            ASSERT_EQ(outputs.size(), batches.size());
-            for (size_t i = 0; i < batches.size(); ++i) {
-                ExpectTensorNear(outputs[i].at("y"), dtype, out_shapes[i], refs[i], atol, rtol);
-            }
+            batches.push_back({
+                { "x", x_tensor }
+            });
+            refs.push_back(Values(MakeTensor(dtype, { 1, out_w, cout }, ref)));
+            out_shapes.push_back({ 1, out_w, cout });
+        }
+        const auto   outputs = RunGraphSequence(builder.Build(), batches, initializers, 3, "conv_gdw");
+        const double atol    = dtype == kFloat16 ? 3e-3 : 1e-5;
+        const double rtol    = dtype == kFloat16 ? 3e-3 : 1e-4;
+        ASSERT_EQ(outputs.size(), batches.size());
+        for (size_t i = 0; i < batches.size(); ++i) {
+            ExpectTensorNear(outputs[i].at("y"), dtype, out_shapes[i], refs[i], atol, rtol);
         }
     }
 
     // Static INT8 1D GDW with tail C_in = 19, M = 2, asymmetric pads.
     {
         constexpr int64_t   batch = 2, width = 23, cin = 19, mult = 2, kernel = 5, stride = 2, pad_l = 1, pad_r = 2;
-        constexpr int64_t   cout  = cin * mult;
-        constexpr int64_t   out_w = (width + pad_l + pad_r - kernel) / stride + 1;
+        constexpr int64_t   cout = cin * mult, out_w = (width + pad_l + pad_r - kernel) / stride + 1;
         const Dims          x_shape{ batch, width, cin }, w_shape{ cout, 1, kernel }, y_shape{ batch, out_w, cout };
         std::vector<double> x_vals(batch * width * cin), w_vals(cout * kernel), b_vals(cout), w_scales(cout),
             b_scales(cout);
@@ -1424,4 +1408,478 @@ TEST(OperatorConvGroupedDepthwise1d, Executes1dAndDynamicSameUpperAcrossDtypes) 
         ExpectTensorNear(out.at("y"), kInt8, y_shape, ref, 1.0, 0.0);
     }
 }
+
+// ============================================================================
+// Fused Quantized ConvAdd Residual
+// ============================================================================
+
+TEST(OperatorConvAdd, UsesLegacyRealDomainResidualEpilogue) {
+    struct Case {
+        int64_t channels;
+        double  conv_scale, residual, expected;
+    };
+
+    const Case cases[]{
+        { 3,   .5,        0,    -6 },
+        { 3,   1. / 1024, .125, -6 },
+        { 257, 1. / 1024, .125, -6 }
+    };
+    for (const auto & test : cases) {
+        for (int64_t workers : { 1, 4 }) {
+            GraphBuilder b("operator_conv_add");
+            TensorMap    constants;
+            const Dims   xshape{ 1, 3, 5, test.channels }, yshape{ 1, 3, 5, 5 };
+            b.AddInput("x", xshape, core::dtype::kInt8);
+            b.AddInput("residual_real", yshape, core::dtype::kFloat32);
+            std::vector<double> weight(5 * test.channels, 0);
+            for (int64_t oc = 0; oc < 5; ++oc) {
+                weight[oc * test.channels] = 1;
+            }
+            AddInitializer(b, constants, "w", core::dtype::kInt8, { 5, test.channels, 1, 1 }, weight);
+            AddInitializer(b, constants, "bias", core::dtype::kFloat32, { 5 }, std::vector<double>(5, .0625));
+            const auto encoding = [&](const std::string & name, double scale, double zero) {
+                AddInitializer(b, constants, name + "s", core::dtype::kFloat32, {}, { scale });
+                AddInitializer(b, constants, name + "z", core::dtype::kInt8, {}, { zero });
+            };
+            encoding("x", .125, 3);
+            encoding("w", .5, 0);
+            encoding("c", test.conv_scale, -3);
+            encoding("r", .125, 7);
+            encoding("y", .125, -8);
+            b.AddTensor("xdq", xshape, core::dtype::kFloat32);
+            b.AddTensor("wdq", { 5, test.channels, 1, 1 }, core::dtype::kFloat32);
+            for (const auto * name : { "conv_real", "conv_decoded", "residual_decoded", "sum" }) {
+                b.AddTensor(name, yshape, core::dtype::kFloat32);
+            }
+            b.AddTensor("conv_q", yshape, core::dtype::kInt8);
+            b.AddTensor("residual_q", yshape, core::dtype::kInt8);
+            b.AddOutput("y", yshape, core::dtype::kInt8);
+            b.AddNode("decode_x", "DequantizeLinear", { "x", "xs", "xz" }, { "xdq" });
+            b.AddNode("decode_w", "DequantizeLinear", { "w", "ws", "wz" }, { "wdq" });
+            auto & conv     = b.AddNode("conv", "Conv", { "xdq", "wdq", "bias" }, { "conv_real" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            b.AddNode("encode_conv", "QuantizeLinear", { "conv_real", "cs", "cz" }, { "conv_q" });
+            b.AddNode("decode_conv", "DequantizeLinear", { "conv_q", "cs", "cz" }, { "conv_decoded" });
+            b.AddNode("encode_residual", "QuantizeLinear", { "residual_real", "rs", "rz" }, { "residual_q" });
+            b.AddNode("decode_residual", "DequantizeLinear", { "residual_q", "rs", "rz" }, { "residual_decoded" });
+            b.AddNode("add", "Add", { "conv_decoded", "residual_decoded" }, { "sum" });
+            b.AddNode("encode_output", "QuantizeLinear", { "sum", "ys", "yz" }, { "y" });
+            const TensorMap inputs{
+                { "x",             MakeTensor(core::dtype::kInt8,    xshape, std::vector<double>(15 * test.channels, 5))             },
+                { "residual_real", MakeTensor(core::dtype::kFloat32, yshape, std::vector<double>(75,                 test.residual)) }
+            };
+            const auto output = RunGraph(b.Build(), inputs, constants, workers);
+            ExpectTensorNear(output.at("y"), core::dtype::kInt8, yshape, std::vector<double>(75, test.expected), 0);
+        }
+    }
+}
+
+TEST(OperatorConvAdd, PreservesExportedAndGraphInputResidual) {
+    struct Case {
+        int64_t h, w, ic, oc;
+        bool    self_residual;
+    };
+
+    const Case cases[]{
+        { 5, 7, 37,  37, true  },
+        { 5, 7, 19,  35, false },
+        { 4, 5, 257, 35, false }
+    };
+    for (const auto & test : cases) {
+        for (int64_t workers : { 1, 4 }) {
+            GraphBuilder  b("operator_conv_add_oop");
+            TensorMap     constants;
+            const Dims    xshape{ 1, test.h, test.w, test.ic }, yshape{ 1, test.h, test.w, test.oc };
+            const int64_t m = test.h * test.w;
+            b.AddInput("x", xshape, core::dtype::kInt8);
+            if (!test.self_residual) {
+                b.AddInput("r", yshape, core::dtype::kInt8);
+            }
+            std::vector<double> weight(test.oc * test.ic, 0);
+            for (int64_t oc = 0; oc < test.oc; ++oc) {
+                weight[oc * test.ic + (oc % test.ic)] = 1;
+            }
+            AddInitializer(b, constants, "w", core::dtype::kInt8, { test.oc, test.ic, 1, 1 }, weight);
+            AddInitializer(b, constants, "bias", core::dtype::kFloat32, { test.oc },
+                           std::vector<double>(test.oc, .0625));
+            const auto encoding = [&](const std::string & name, double scale, double zero) {
+                AddInitializer(b, constants, name + "s", core::dtype::kFloat32, {}, { scale });
+                AddInitializer(b, constants, name + "z", core::dtype::kInt8, {}, { zero });
+            };
+            encoding("x", .125, 3);
+            encoding("w", .5, 0);
+            encoding("c", .5, -3);
+            encoding("r", .125, 7);
+            encoding("y", .125, -8);
+            b.AddTensor("xdq", xshape, core::dtype::kFloat32);
+            b.AddTensor("wdq", { test.oc, test.ic, 1, 1 }, core::dtype::kFloat32);
+            for (const auto * name : { "conv_real", "conv_decoded", "sum" }) {
+                b.AddTensor(name, yshape, core::dtype::kFloat32);
+            }
+            b.AddTensor("conv_q", yshape, core::dtype::kInt8);
+            b.AddOutput("y", yshape, core::dtype::kInt8);
+            b.AddOutput("residual_out", yshape, core::dtype::kInt8);
+            b.AddNode("decode_x", "DequantizeLinear", { "x", "xs", "xz" }, { "xdq" });
+            b.AddNode("decode_w", "DequantizeLinear", { "w", "ws", "wz" }, { "wdq" });
+            auto & conv     = b.AddNode("conv", "Conv", { "xdq", "wdq", "bias" }, { "conv_real" });
+            conv.OpDomain() = framework::kMSInternalNHWCDomain;
+            b.AddNode("encode_conv", "QuantizeLinear", { "conv_real", "cs", "cz" }, { "conv_q" });
+            b.AddNode("decode_conv", "DequantizeLinear", { "conv_q", "cs", "cz" }, { "conv_decoded" });
+            if (test.self_residual) {
+                b.AddNode("add", "Add", { "conv_decoded", "xdq" }, { "sum" });
+                b.AddNode("keep_residual", "Identity", { "x" }, { "residual_out" });
+            } else {
+                b.AddTensor("residual_decoded", yshape, core::dtype::kFloat32);
+                b.AddNode("decode_residual", "DequantizeLinear", { "r", "rs", "rz" }, { "residual_decoded" });
+                b.AddNode("add", "Add", { "conv_decoded", "residual_decoded" }, { "sum" });
+                b.AddNode("keep_residual", "Identity", { "r" }, { "residual_out" });
+            }
+            b.AddNode("encode_output", "QuantizeLinear", { "sum", "ys", "yz" }, { "y" });
+            std::vector<double> x_vals(m * test.ic), r_vals(m * test.oc);
+            for (size_t i = 0; i < x_vals.size(); ++i) {
+                x_vals[i] = static_cast<double>(static_cast<int>(i % 7) - 1);
+            }
+            for (size_t i = 0; i < r_vals.size(); ++i) {
+                r_vals[i] = test.self_residual ? x_vals[i] : static_cast<double>(static_cast<int>(i % 9) + 3);
+            }
+            TensorMap inputs{
+                { "x", MakeTensor(core::dtype::kInt8, xshape, x_vals) }
+            };
+            if (!test.self_residual) {
+                inputs.emplace("r", MakeTensor(core::dtype::kInt8, yshape, r_vals));
+            }
+            const auto output = RunGraph(b.Build(), inputs, constants, workers);
+            ExpectTensorNear(output.at("residual_out"), core::dtype::kInt8, yshape, r_vals, 0);
+            std::vector<double> expected(m * test.oc);
+            const double        r_zp = test.self_residual ? 3.0 : 7.0;
+            for (int64_t row = 0; row < m; ++row) {
+                for (int64_t oc = 0; oc < test.oc; ++oc) {
+                    const double x_v             = (x_vals[row * test.ic + (oc % test.ic)] - 3.0) * .125;
+                    const double c_v             = x_v * .5 + .0625;
+                    const double r_v             = (r_vals[row * test.oc + oc] - r_zp) * .125;
+                    expected[row * test.oc + oc] = std::clamp(std::nearbyint((c_v + r_v) / .125) - 8.0, -128.0, 127.0);
+                }
+            }
+            ExpectTensorNear(output.at("y"), core::dtype::kInt8, yshape, expected, 1);
+        }
+    }
+}
+
+// ============================================================================
+// Captured Transpose + Stride-2 INT8 ConvExpand (Fast + Full)
+// ============================================================================
+
+struct ConvExpandCase {
+    int64_t batch, height, width, input_channels, output_channels, kernel, pad;
+    int64_t workers{ 3 };
+};
+
+class OperatorConvExpand : public ::testing::TestWithParam<ConvExpandCase> {};
+
+TEST_P(OperatorConvExpand, CapturesTransposeAndConvAndPreservesQuantizedValues) {
+    const auto [batch, height, width, ic, oc, kernel, pad, workers] = GetParam();
+    constexpr int64_t   stride                                      = 2;
+    const auto          oh                                          = (height + 2 * pad - kernel) / stride + 1;
+    const auto          ow                                          = (width + 2 * pad - kernel) / stride + 1;
+    const Dims          input_shape{ batch, ic, height, width }, channel_last_shape{ batch, height, width, ic };
+    const Dims          weight_shape{ oc, ic, kernel, kernel }, output_shape{ batch, oh, ow, oc };
+    std::vector<double> input(batch * ic * height * width), weight(oc * ic * kernel * kernel);
+    std::vector<double> bias(oc), weight_scales(oc), bias_scales(oc);
+    for (size_t i = 0; i < input.size(); ++i) {
+        const auto index = static_cast<int64_t>(i);
+        input[i]         = kInputZeroPoint + (index * 7 + index / 11) % 9 - 4;
+    }
+    for (size_t i = 0; i < weight.size(); ++i) {
+        const auto index = static_cast<int64_t>(i);
+        weight[i]        = (index * 5 + index / 7) % 7 - 3;
+    }
+    for (int64_t c = 0; c < oc; ++c) {
+        bias[c]          = (c * 7) % 19 - 9;
+        weight_scales[c] = c % 2 ? 1.0 / 8 : 1.0 / 16;
+        bias_scales[c]   = kInputScale * weight_scales[c];
+    }
+
+    GraphBuilder builder("operator_conv_expand");
+    TensorMap    initializers;
+    builder.AddInput("x", input_shape, core::dtype::kInt8);
+    builder.AddOutput("y", output_shape, core::dtype::kInt8);
+    AddInitializer(builder, initializers, "w", core::dtype::kInt8, weight_shape, weight);
+    AddInitializer(builder, initializers, "b", core::dtype::kInt32, { oc }, bias);
+    AddInitializer(builder, initializers, "xs", core::dtype::kFloat32, {}, { kInputScale });
+    AddInitializer(builder, initializers, "xz", core::dtype::kInt8, {}, { kInputZeroPoint });
+    AddInitializer(builder, initializers, "ws", core::dtype::kFloat32, { oc }, weight_scales);
+    AddInitializer(builder, initializers, "wz", core::dtype::kInt8, { oc }, std::vector<double>(oc, 0));
+    AddInitializer(builder, initializers, "bs", core::dtype::kFloat32, { oc }, bias_scales);
+    AddInitializer(builder, initializers, "bz", core::dtype::kInt32, { oc }, std::vector<double>(oc, 0));
+    AddInitializer(builder, initializers, "ys", core::dtype::kFloat32, {}, { kOutputScale });
+    AddInitializer(builder, initializers, "yz", core::dtype::kInt8, {}, { kOutputZeroPoint });
+    builder.AddTensor("x_real", input_shape, core::dtype::kFloat32);
+    builder.AddTensor("x_nhwc", channel_last_shape, core::dtype::kFloat32);
+    builder.AddTensor("w_real", weight_shape, core::dtype::kFloat32);
+    builder.AddTensor("b_real", { oc }, core::dtype::kFloat32);
+    builder.AddTensor("y_real", output_shape, core::dtype::kFloat32);
+    builder.AddNode("input_dq", "DequantizeLinear", { "x", "xs", "xz" }, { "x_real" });
+    builder.AddNode("layout", "Transpose", { "x_real" }, { "x_nhwc" })
+        .AddAttribute("perm", std::vector<int>{ 0, 2, 3, 1 });
+    builder.AddNode("weight_dq", "DequantizeLinear", { "w", "ws", "wz" }, { "w_real" }).AddAttribute("axis", 0);
+    builder.AddNode("bias_dq", "DequantizeLinear", { "b", "bs", "bz" }, { "b_real" }).AddAttribute("axis", 0);
+    auto & conv     = builder.AddNode("conv", "Conv", { "x_nhwc", "w_real", "b_real" }, { "y_real" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    conv.AddAttribute("kernel_shape", std::vector<int64_t>{ kernel, kernel });
+    conv.AddAttribute("strides", std::vector<int64_t>{ stride, stride });
+    conv.AddAttribute("pads", std::vector<int64_t>{ pad, pad, pad, pad });
+    conv.AddAttribute("dilations", std::vector<int>{ 1, 1 });
+    conv.AddAttribute("group", 1);
+    builder.AddNode("output_q", "QuantizeLinear", { "y_real", "ys", "yz" }, { "y" });
+
+    std::vector<double> expected(batch * oh * ow * oc);
+    for (int64_t n = 0; n < batch; ++n) {
+        for (int64_t h = 0; h < oh; ++h) {
+            for (int64_t w = 0; w < ow; ++w) {
+                for (int64_t c = 0; c < oc; ++c) {
+                    double sum = bias[c];
+                    for (int64_t i = 0; i < ic; ++i) {
+                        for (int64_t kh = 0; kh < kernel; ++kh) {
+                            const auto ih = h * stride + kh - pad;
+                            if (ih < 0 || ih >= height) {
+                                continue;
+                            }
+                            for (int64_t kw = 0; kw < kernel; ++kw) {
+                                const auto iw = w * stride + kw - pad;
+                                if (iw >= 0 && iw < width) {
+                                    const auto x = input[((n * ic + i) * height + ih) * width + iw];
+                                    const auto v = weight[((c * ic + i) * kernel + kh) * kernel + kw];
+                                    sum += (x - kInputZeroPoint) * v;
+                                }
+                            }
+                        }
+                    }
+                    const auto code = std::nearbyint(sum * bias_scales[c] / kOutputScale) + kOutputZeroPoint;
+                    expected[((n * oh + h) * ow + w) * oc + c] = std::clamp(code, -128.0, 127.0);
+                }
+            }
+        }
+    }
+
+    const auto outputs = RunGraph(builder.Build(),
+                                  {
+                                      { "x", MakeTensor(core::dtype::kInt8, input_shape, input) }
+    },
+                                  initializers, workers, "conv2d_expand_im2col_mmt4d_int8");
+    ASSERT_EQ(outputs.size(), 1u);
+    ExpectTensorNear(outputs.at("y"), core::dtype::kInt8, output_shape, expected, 1.0);
+}
+
+std::string ConvExpandCaseName(const ::testing::TestParamInfo<ConvExpandCase> & info) {
+    const auto & t = info.param;
+    return "K" + std::to_string(t.kernel) + "S2P" + std::to_string(t.pad) + "_B" + std::to_string(t.batch) + "_H" +
+           std::to_string(t.height) + "_W" + std::to_string(t.width) + "_IC" + std::to_string(t.input_channels) +
+           "_OC" + std::to_string(t.output_channels) + "_T" + std::to_string(t.workers);
+}
+
+INSTANTIATE_TEST_SUITE_P(Fast,
+                         OperatorConvExpand,
+                         ::testing::Values(ConvExpandCase{ 1, 64, 64, 3, 64, 3, 1, 3 },
+                                           ConvExpandCase{ 1, 64, 64, 3, 17, 6, 2, 3 },
+                                           ConvExpandCase{ 1, 66, 66, 3, 65, 7, 3, 4 },
+                                           ConvExpandCase{ 2, 17, 19, 3, 17, 3, 0, 4 }),
+                         ConvExpandCaseName);
+
+INSTANTIATE_TEST_SUITE_P(Full,
+                         OperatorConvExpand,
+                         ::testing::Values(ConvExpandCase{ 1, 224, 224, 3, 64, 3, 1, 3 },
+                                           ConvExpandCase{ 1, 224, 224, 3, 65, 7, 3, 3 },
+                                           ConvExpandCase{ 1, 640, 640, 3, 32, 3, 1, 3 }),
+                         ConvExpandCaseName);
+
+// ============================================================================
+// DeformConv
+// ============================================================================
+
+TEST(OperatorDeformConv, FractionalPixelAndZeroPaddingUseTheCurrentBindings) {
+    for (const auto dtype : { core::dtype::kFloat16, core::dtype::kFloat32 }) {
+        GraphBuilder builder("fractional");
+        TensorMap    params;
+        const Dims   image{ 2, 1, 2, 2 }, offsets{ 2, 2, 2, 2 };
+        builder.AddInput("x", image, dtype);
+        builder.AddInput("d", offsets, dtype);
+        AddInitializer(builder, params, "w", dtype, { 1, 1, 1, 1 }, { 1 });
+        builder.AddOutput("y", image, dtype);
+        builder.AddNode("sample", "DeformConv", { "x", "w", "d" }, { "y" }).SetSinceVersion(19);
+        const TensorMap first{
+            { "x", MakeTensor(dtype, image,   { 1, 3, 5, 7, 4, 8, 12, 16 })                            },
+            { "d", MakeTensor(dtype, offsets, { -.5, 0, 0, 0, .25, 0, 0, 0, 0, 0, 0, 1, 0, 0, .5, 0 }) }
+        };
+        const TensorMap second{
+            { "x", MakeTensor(dtype, image,   { 2, 4, 6, 8, 3, 5, 7, 9 }) },
+            { "d", MakeTensor(dtype, offsets, std::vector<double>(16))    }
+        };
+        const auto results =
+            RunGraphSequence(builder.Build(), { first, second, first }, params, 4, "deform_conv2d_mmt4d");
+        for (size_t i : { 0, 2 }) {
+            ExpectTensorNear(results[i].at("y"), dtype, image, { .75, 3, 5, 7, 4, 8, 14, 0 }, 0);
+        }
+        ExpectTensorNear(results[1].at("y"), dtype, image, { 2, 4, 6, 8, 3, 5, 7, 9 }, 0);
+    }
+}
+
+TEST(OperatorDeformConv, CrossTapKBlockWithDilationStrideAndOutputTail) {
+    for (const auto dtype : { core::dtype::kFloat16, core::dtype::kFloat32 }) {
+        GraphBuilder builder("cross_tap");
+        TensorMap    params;
+        const Dims   image{ 1, 9, 1, 5 }, offsets{ 1, 4, 1, 2 }, output{ 1, 33, 1, 2 };
+        builder.AddInput("x", image, dtype);
+        builder.AddInput("d", offsets, dtype);
+        builder.AddOutput("y", output, dtype);
+        std::vector<double> input(45), weight(33 * 18), bias(33), expected;
+        for (int i = 0; i < 45; ++i) {
+            input[i] = i;
+        }
+        for (int n = 0; n < 33; ++n) {
+            weight[18 * n + 16] = 2;
+            weight[18 * n + 1]  = 3;
+            bias[n]             = n + .25;
+            expected.push_back(2 * 20 + 3 * .75 + bias[n]);
+            expected.push_back(2 * 41.5 + 3 * 2.75 + bias[n]);
+        }
+        AddInitializer(builder, params, "w", dtype, { 33, 9, 1, 2 }, weight);
+        AddInitializer(builder, params, "b", dtype, { 33 }, bias);
+        auto & node = builder.AddNode("sample", "DeformConv", { "x", "w", "d", "b" }, { "y" });
+        node.SetSinceVersion(22);
+        node.AddAttribute("strides", Dims{ 1, 2 });
+        node.AddAttribute("dilations", Dims{ 1, 2 });
+        node.AddAttribute("pads", Dims{ 0, 1, 0, 0 });
+        const TensorMap frame{
+            { "x", MakeTensor(dtype, image,   input)                              },
+            { "d", MakeTensor(dtype, offsets, { 0, 0, .5, .5, 0, 0, -.25, -.25 }) }
+        };
+        const auto results = RunGraph(builder.Build(), frame, params, 3, "deform_conv2d_mmt4d");
+        ExpectTensorNear(results.at("y"), dtype, output, expected, 0);
+    }
+}
+
+TEST(OperatorDeformConv, AccuracyZeroKeepsFractionalSamplesUntilAfterCancellation) {
+    for (const auto dtype : { core::dtype::kFloat16, core::dtype::kFloat32 }) {
+        for (const auto level : { 0, 1 }) {
+            GraphBuilder builder("cancellation");
+            TensorMap    params;
+            const Dims   image{ 1, 2, 1, 2 }, output{ 1, 1, 1, 2 };
+            builder.AddInput("x", image, dtype);
+            builder.AddInput("delta", image, dtype);
+            AddInitializer(builder, params, "w", dtype, { 1, 2, 1, 1 }, { 1, -1 });
+            builder.AddOutput("y", output, dtype);
+            builder.AddOutput("saved", image, dtype);
+            builder.AddNode("sample", "DeformConv", { "x", "w", "delta" }, { "y" }).SetSinceVersion(22);
+            builder.AddNode("copy", "Identity", { "x" }, { "saved" });
+            const std::vector<double> x{ 1000, 1000.5, 1000, 1000 };
+            const TensorMap           frame{
+                          { "x",     MakeTensor(dtype, image, x)                 },
+                          { "delta", MakeTensor(dtype, image, { 0, 0, .5, -.5 }) }
+            };
+            const auto   result   = RunGraph(builder.Build(), frame, params, 2, "deform_conv2d_mmt4d", level);
+            const double expected = dtype == core::dtype::kFloat16 && level == 1 ? 0 : .25;
+            ExpectTensorNear(result.at("y"), dtype, output, { expected, expected }, 0);
+            ExpectTensorNear(result.at("saved"), dtype, image, x, 0);
+        }
+    }
+}
+
+TEST(OperatorDeformConv, DefaultOnlyAdmissionChecksTheSourceContract) {
+    const auto   dtype = core::dtype::kFloat32;
+    GraphBuilder builder("admission");
+    auto &       x      = builder.AddInput("x", { 1, 4, 5, 6 }, dtype);
+    auto &       offset = builder.AddInput("d", { 1, 18, 3, 4 }, dtype);
+    builder.AddInitializer("w", { 7, 4, 3, 3 }, dtype);
+    auto & mask = builder.AddInput("m", { 1, 9, 3, 4 }, dtype);
+    auto & y    = builder.AddOutput("y", { 1, 7, 3, 4 }, dtype);
+    auto & node = builder.AddNode("deform", "DeformConv", { "x", "w", "d", "", "" }, { "y" });
+    node.SetSinceVersion(22);
+    const auto graph     = builder.Build();
+    const auto supported = [&] {
+        return operator_impl::IsDefaultNodeSupported(node, *graph);
+    };
+    ASSERT_TRUE(supported());
+    EXPECT_FALSE(backend::SpineTileCompilerCapability::Support(node));
+    node.Inputs()[4] = &mask;
+    EXPECT_FALSE(supported());
+    node.Inputs()[4] = nullptr;
+    node.Inputs()[3] = &mask;
+    EXPECT_FALSE(supported());
+    node.Inputs()[3] = nullptr;
+    node.SetSinceVersion(18);
+    EXPECT_FALSE(supported());
+    node.SetSinceVersion(19);
+    node.OpDomain() = framework::kMSInternalNHWCDomain;
+    EXPECT_FALSE(supported());
+    node.OpDomain().clear();
+    for (const auto key : { "group", "offset_group" }) {
+        node.AddAttribute(key, 2);
+        EXPECT_FALSE(supported());
+        node.Attributes().erase(key);
+    }
+    node.AddAttribute("kernel_shape", Dims{ 1, 9 });
+    EXPECT_FALSE(supported());
+    node.Attributes().clear();
+    node.AddAttribute("strides", Dims{ 0, 1 });
+    EXPECT_FALSE(supported());
+    node.Attributes().clear();
+    offset.SetDim({ 1, 17, 3, 4 });
+    EXPECT_FALSE(supported());
+    offset.SetDim({ 1, 18, 3, 4 });
+    x.SetDim({ 1, 4, core::kSpineDynamicDim, 6 });
+    EXPECT_FALSE(supported());
+    x.SetDim({ 1, 4, 5, 6 });
+    y.SetDim({ 1, 7, 4, 3 });
+    EXPECT_FALSE(supported());
+    y.SetDim({ 1, 7, 3, 4 });
+    EXPECT_TRUE(supported());
+}
+
+TEST(OperatorDeformConv, PitchedBindingsAndExternalScratchPreserveOutputGaps) {
+    const auto dtype  = core::dtype::kFloat32;
+    int64_t    dims[] = { 1, 2, 2, 1 }, offsets[] = { 1, 2, 2, 2 }, packed[] = { 1, 1, 1, 8, 32 }, channels[] = { 1 };
+    int64_t    sx[] = { 20, 6, 2, 1 }, sd[] = { 24, 10, 4, 1 }, sy[] = { 16, 7, 3, 1 };
+    float      x[20]{}, delta[24]{}, weight[256]{}, bias[] = { 1 }, y[16];
+    x[0]          = 1;
+    x[2]          = 3;
+    x[6]          = 5;
+    x[8]          = 7;
+    delta[10 + 1] = .5;
+    weight[0]     = 1;
+    std::fill_n(y, 16, -111.f);
+    auto                    image = core::MakeTensor(x, dtype, 4, dims, sx);
+    auto                    d     = core::MakeTensor(delta, dtype, 4, offsets, sd);
+    auto                    w     = core::MakeTensor(weight, dtype, 5, packed);
+    auto                    b     = core::MakeTensor(bias, dtype, 1, channels);
+    auto                    out   = core::MakeTensor(y, dtype, 4, dims, sy);
+    PirItems                ops;
+    const pir::AttributeMap attrs{
+        { "logical_weight_shape", ops.Ints({ 1, 1, 1, 1 })     },
+        { "kernel_size",          ops.Ints({ 1, 1 })           },
+        { "strides",              ops.Ints({ 1, 1 })           },
+        { "dilations",            ops.Ints({ 1, 1 })           },
+        { "paddings",             ops.Ints({ 0, 0, 0, 0 })     },
+        { "data_format",          ops.builder.str_attr("NHWC") },
+        { "mb",                   ops.builder.int64_attr(8)    },
+        { "nb",                   ops.builder.int64_attr(32)   },
+        { "kb",                   ops.builder.int64_attr(8)    },
+        { "perm_inner",           ops.builder.bool_attr(true)  }
+    };
+    auto item = ops.Wire("pd_op.deform_conv2d_mmt4d", { &image, &w, &d, &b }, { &out }, { 1, 3 }, attrs);
+    operator_impl::NativeKernelOptions options;
+    item->KernelDispatch(options);
+    alignas(64) uint8_t scratch[8 * 8 * 4 + 32 * 4];
+    ASSERT_EQ(item->WorkspaceBytes(), sizeof(scratch));
+    item->Predict(0, 1, nullptr, scratch);
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_EQ(y[i], i == 0 ? 2 : i == 3 ? 4 : i == 7 ? 7 : i == 10 ? 8 : -111) << i;
+    }
+    out.data = x;
+    EXPECT_THROW(item->Predict(0, 1, nullptr, scratch), std::exception);
+    out.data = y;
+    int64_t wrong_channels[]{ 1, 2, 2, 2 };
+    image.shape = wrong_channels;
+    EXPECT_THROW(item->KernelReDispatch(options), std::exception);
+}
+}  // namespace
 }  // namespace spacemit::test

@@ -197,7 +197,7 @@ rank 是否可变取决于算子语义。worker 数和共享内存预算属于�
 [公共 DLPack 定义](../include/spacemit_ep_core.h) ·
 [字节布局转换](../src/backend/default/impl/native_kernel_utils.h) ·
 [Default 布局计划](architecture.md#default-执行与内存规划) ·
-[带 pitch 的执行器用例](../test/backend/default/runtime/default_tensor_layout_test.cc)
+[带 pitch 的执行器用例](../test/backend/default/runtime/pitched_layout_contract_test.cc)
 
 ### 常量准备和每次调用的临时存储
 
@@ -251,7 +251,7 @@ Reduce 的单列只有一个结果，判断连续性只需看输入的 N 方向�
 IME2 `m16n32k16` 的 INT8 REQUANT 在单个 K 块、有 bias、输出零点为零并采用完整 INT8 截断范围时可走单面板特化。
 B 的零点非零时，特化也必须应用 `rows_sum` 行补偿。验证时让两行的和不同，连续跨过 `kb` 两侧并覆盖 K 为零。
 [MMT4D v2](okf-helper/references/nn.md#mmt4d-v2) · [Pack v2](okf-helper/references/transform.md#pack-v2) ·
-[跨 K 块的非对称量化测试](../test/backend/default/runtime/default_tensor_layout_test.cc)
+[跨 K 块的非对称量化测试](../test/backend/default/runtime/pitched_layout_contract_test.cc)
 
 ### Default DeformConv
 
@@ -263,7 +263,7 @@ B 的零点非零时，特化也必须应用 `rows_sum` 行补偿。验证时让
 生成一个 A 块，使用原有 MMT4D 消费所有输出通道。输入、偏移图与输出分别使用自身字节间距。
 跨行不连续时拆分输出。每线程预留一个对齐 A 块，若输出通道有尾块则另留补齐后的 FP32 bias 空间。
 优先使用本核足够大的对齐暂存，否则使用线程独占的外部空间。算子内部无跨线程同步。
-见[派发实现](../src/backend/default/impl/spine_compute_deform_conv2d_impl.cc)及[测试](../test/backend/default/operator/convolution/deform_conv_test.cc)。
+见[派发实现](../src/backend/default/impl/spine_compute_deform_conv2d_impl.cc)及[测试](../test/backend/default/operator/convolution/conv_test.cc)。
 
 ### 与 TileCompiler 共享整算子
 
@@ -304,7 +304,7 @@ worker 应按互斥的逻辑输出范围工作。完整归约域、输出尾块�
 执行器只在相邻执行层之间同步。同层的下一个 Item 可以在其他 worker 完成当前 Item 前开始，
 因此算子间的数据依赖须由 PIR 输入输出明确表达。单 worker 的常量准备路径使用可独立运行的计算逻辑。
 [执行器工作区](../src/backend/default/spine_default_graph_executor.cc) ·
-[执行分层与工作区测试](../test/backend/default/runtime/default_tensor_layout_test.cc)
+[执行分层与工作区测试](../test/backend/default/runtime/executor_lifecycle_test.cc)
 
 ### 量化与数值契约
 
@@ -389,15 +389,15 @@ PIR 算子定义。共享前端、内核 ABI 或编译策略变化同时更新�
 | 要证明的行为 | 推荐用例 |
 | --- | --- |
 | 数值语义与类型 | 在 `test/backend/default/operator/<family>/` 从 ONNX 语义构造图，经 Default 执行器比较独立参考。检查结果 dtype、shape 和内容。 |
-| 准入和拒绝条件 | 用 `capability/` 验证 domain、opset、属性、dtype、shape 及静态控制输入。涉及 ORT 准入时，用最小 ONNX 用例确认实际分区。 |
+| 准入和拒绝条件 | 在对应 `test/backend/default/operator/<family>/` 算子测试中验证 domain、opset、属性、dtype、shape 及静态控制输入；涉及 ORT 准入时，在 `test/framework/` 用最小 ONNX 用例确认实际分区。 |
 | 运行状态复用 | 用 `RunGraphSequence` 在同一执行器上换地址、内容或形状。覆盖同签名重绑，以及受支持的形状 A → B → A。断言每次的输出值和元数据。 |
 | 内存布局与工作区 | 在 `runtime/` 按风险验证独立的输入/输出 pitch、padding、尾块、视图存活期或 worker scratch。用哨兵或实际 reader 检查未写区域。 |
-| 共享前端或 TileCompiler | 在 TileCompiler 的 `optimizer/` 从源图验证共享 Pass 的形状、匹配条件和产物，需要时选对应的 lowering 或模型用例。 |
-| 内核实现 | 选择对应的 scalar 或目标 ISA 测试，用 dtype、尾部、对齐和工作区相关组合覆盖本次内核变化。 |
+| 共享前端或优化器 | 在 `test/optimizer/` 从源图验证共享 Pass 的形状、匹配条件和产物；整模型编译和数值验证走 `test/e2e_models/`。 |
+| 内核实现 | 在统一的 `spacemit_ep_test_spine_kernel_ext` 中用 `--gtest_filter` 选择对应 scalar/RVV/IME2 测试，覆盖 dtype、尾部、对齐和工作区组合。 |
 
 [测试目录与目标](testing/README.md) ·
 [Default 测试工具](../test/backend/default/operator/operator_test_utils.h) ·
-[共享 Pass 用例](../test/backend/tile_compiler/optimizer/)
+[共享 Pass 用例](../test/optimizer/)
 
 直接测试调度时，先声明 [`PirItems`](../test/backend/default/operator/pir_item_fixture.h)，再用 `Wire` 创建 Item。
 夹具拥有 Program，测试持有各 `DLTensor`，用同一描述符连接生产者和消费者。

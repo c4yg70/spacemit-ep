@@ -20,6 +20,7 @@
 #include "spe_kernel_cxx.h"
 #include "spe_kernel_def.h"
 #include "spe_kernel_ext.h"
+#include "spert_arch_info.h"
 
 namespace {
 
@@ -351,15 +352,28 @@ TEST(SpePackPadTest, RvvInt8DirectFeatureMatchesScalarOnWorker) {
         stream, mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 16, 16>, { 17, 64 });
 }
 
-#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME2)
+#if defined(SPACEMIT_SPEKERNEL_TEST_IME2)
+bool HasRuntimeIme2Vlen128() {
+    const auto       backend = spert::backend_info(spert::default_backend());
+    SpineArchInfoDef arch{};
+    SpineCoreInfo::GetSpineCoreArchInfo(arch, static_cast<SpineCoreArchID>(backend.core_arch_id));
+    return backend.vlen == 128 && arch.fields.core_ext_info.fields.ime >= 2;
+}
+
 // Exercise the wide packer's spatial and channel tails with a single padding element.
 TEST(SpePackPadTest, Ime2DirectFeatureWideChannelPaddingMatchesScalarOnWorker) {
+    if (!HasRuntimeIme2Vlen128()) {
+        GTEST_SKIP() << "Requires runtime IME2 and VLEN=128";
+    }
     spert::Stream stream{ 1 };
     CheckDirectFeatureOnWorker<_spe_fp16_, 16, 8>(
         stream, mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<_spe_fp16_, 16, 8>, { 64, 72, 128 });
 }
 
 TEST(SpePackPadTest, Ime2Int8DirectFeatureM16K16MatchesScalarOnWorker) {
+    if (!HasRuntimeIme2Vlen128()) {
+        GTEST_SKIP() << "Requires runtime IME2 and VLEN=128";
+    }
     spert::Stream stream{ 1 };
     CheckDirectFeatureOnWorker<int8_t, 16, 16>(
         stream, mlir::speir::spekernel_ext::ime2::spe_conv2d_direct_pack<int8_t, 16, 16>, { 3, 16, 17, 64, 72, 128 });
@@ -368,7 +382,10 @@ TEST(SpePackPadTest, Ime2Int8DirectFeatureM16K16MatchesScalarOnWorker) {
 // Compact rows may be read across a row boundary only by invalid output
 // lanes. An initialized extra row protects the final load; PROT_NONE after
 // that allocation catches any underestimated physical read footprint.
-TEST(SpePackPadTest, Ime2CompactDirectRowsKeepValidOutputsIndependentOfGuard) {
+TEST(SpePackPadTest, Ime2CompactDirectRowsKeepValidOutputsIndependentOfGuard_Full) {
+    if (!HasRuntimeIme2Vlen128()) {
+        GTEST_SKIP() << "Requires runtime IME2 and VLEN=128";
+    }
     spert::Stream stream{ 1 };
     const size_t  page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     for (const int64_t stride : { 1, 2 }) {
@@ -453,6 +470,9 @@ TEST(SpePackPadTest, Ime2CompactDirectRowsKeepValidOutputsIndependentOfGuard) {
 }
 
 TEST(SpePackPadTest, Ime2DirectFeatureUsesPackSlideAndPack) {
+    if (!HasRuntimeIme2Vlen128()) {
+        GTEST_SKIP() << "Requires runtime IME2 and VLEN=128";
+    }
     std::vector<_spe_fp16_> input(1 * 20 * 3, static_cast<_spe_fp16_>(0.0f));
     for (int64_t wi = 0; wi < 20; ++wi) {
         for (int64_t ci = 0; ci < 3; ++ci) {
@@ -480,6 +500,9 @@ TEST(SpePackPadTest, Ime2DirectFeatureUsesPackSlideAndPack) {
 }
 
 TEST(SpePackPadTest, Ime2DirectFeatureUsesPackForInteriorAndRightTail) {
+    if (!HasRuntimeIme2Vlen128()) {
+        GTEST_SKIP() << "Requires runtime IME2 and VLEN=128";
+    }
     constexpr int64_t       iw = 20;
     constexpr int64_t       ic = 3;
     std::vector<_spe_fp16_> input(iw * ic, static_cast<_spe_fp16_>(0.0f));

@@ -14,7 +14,7 @@ namespace {
 
 template <typename T, typename Check> void WithKernels(Check check) {
     check(mlir::speir::spekernel_ext::scalar::spe_layernorm_nc<T>);
-#if defined(SPINE_KERNEL_EXT_LAYERNORM_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     check(mlir::speir::spekernel_ext::rvv::spe_layernorm_nc<T>);
 #endif
 }

@@ -133,7 +133,7 @@ template <typename T, spe_nary_op op> T RefExtremum(T a, T b) {
 
 template <typename T, bool RVV> void RunRoundTest() {
     auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::Round>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::Round>;
     }
@@ -206,7 +206,7 @@ template <typename T, bool RVV> void RunRoundTest() {
 
 template <typename T, bool RVV> void RunSignTest() {
     auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::Sign>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::Sign>;
     }
@@ -267,7 +267,7 @@ template <typename T, bool RVV> void RunSignTest() {
 
 template <typename T, bool RVV> void RunThresholdedReluTest() {
     auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::ThresholdedRelu>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::ThresholdedRelu>;
     }
@@ -318,7 +318,7 @@ template <typename T, bool RVV> void RunThresholdedReluTest() {
 
 template <typename T, bool RVV> void RunShrinkTest() {
     auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::Shrink>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::Shrink>;
     }
@@ -378,7 +378,7 @@ template <typename T, bool RVV> void RunShrinkTest() {
 
 template <typename T, bool RVV> void RunMishTest() {
     auto fn = &ext::scalar::spe_unary_2d<T, T, spe_unary_op::Mish>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_unary_2d<T, T, spe_unary_op::Mish>;
     }
@@ -433,7 +433,7 @@ template <typename T, bool RVV> void RunMishTest() {
 
 template <typename T, spe_binary_op op, bool RVV> void RunIntModTest() {
     auto fn = &ext::scalar::spe_binary_2d<T, T, T, op>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_binary_2d<T, T, T, op>;
     }
@@ -526,7 +526,7 @@ template <typename T, spe_binary_op op, bool RVV> void RunIntModTest() {
 
 template <typename U, ext::spe_bitwise_op op, bool RVV> void RunBitShiftTest() {
     auto fn = &ext::scalar::spe_bitwise_binary_2d<U, op>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_bitwise_binary_2d<U, op>;
     }
@@ -594,7 +594,7 @@ template <typename U, ext::spe_bitwise_op op, bool RVV> void RunBitShiftTest() {
 
 template <typename T, spe_nary_op op, bool RVV> void RunNaryTest() {
     auto fn = &ext::scalar::spe_nary_2d<T, op>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_nary_2d<T, op>;
     }
@@ -722,7 +722,7 @@ template <typename T, spe_nary_op op, bool RVV> void RunNaryTest() {
 
 template <typename T, spe_nary_op op, bool RVV> void RunFloatExtremumNanAndSignedZeroTest() {
     auto fn = &ext::scalar::spe_nary_2d<T, op>;
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if constexpr (RVV) {
         fn = &ext::rvv::spe_nary_2d<T, op>;
     }
@@ -1079,7 +1079,7 @@ TEST(Pointwise2DScalar, NaryKernels) {
     }
 }
 
-#if defined(SPINE_KERNEL_EXT_POINTWISE_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 TEST(Pointwise2DRvv, NewUnaryKernels) {
     SpineArchInfoDef rvv_arch{};
     rvv_arch.fields.core_ext_info.fields.rvv = 1;

@@ -65,7 +65,7 @@ template <typename T> void RunMvCase(int64_t k, int64_t m, bool with_bias) {
             vec.data(), weight.data(), with_bias ? bias.data() : nullptr, actual.data(), k, m, nullptr);
     });
     ExpectNear(expected, actual);
-#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME2)
+#if defined(SPACEMIT_SPEKERNEL_TEST_IME2)
     if constexpr (std::is_same_v<T, _spe_fp16_>) {
         // The ime2 kernel takes the vfwmadot path on VLEN=1024 workers and
         // the widening-FMA fallback elsewhere; both must match the scalar
@@ -109,7 +109,7 @@ template <typename T> void RunMvClipCase(int64_t k, int64_t m) {
             vec.data(), weight.data(), bias.data(), actual.data(), k, m, &params);
     });
     ExpectNear(expected, actual);
-#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME2)
+#if defined(SPACEMIT_SPEKERNEL_TEST_IME2)
     if constexpr (std::is_same_v<T, _spe_fp16_>) {
         LaunchAndSync(stream, [&](spert::Context *) {
             mlir::speir::spekernel_ext::ime2::spe_mv<T, 1, 1, EPILOGUE_TYPE_MINMAXCLIP, false>(
@@ -178,7 +178,7 @@ TEST(SpeMvRvvTest, F16Ime2CoversRowGroupsAndChunkTails) {
     RunMvCase<_spe_fp16_>(259, 8, false);
 }
 
-#if defined(SPINE_KERNEL_ARTIFACTS_HAS_IME2)
+#if defined(SPACEMIT_SPEKERNEL_TEST_IME2)
 // The nb=32/kb=8 packed layout: weights arrive as [nc][kc][32][8] with both
 // tails zero-padded. These shapes pin the row-block loop (m=33 spans one
 // full block plus a one-row tail block, m=40 an eight-row tail) and the

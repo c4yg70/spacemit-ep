@@ -8,7 +8,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <vector>
-#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
 #include "core/core.h"
 #endif
 namespace {
@@ -16,7 +16,7 @@ namespace ext  = mlir::speir::spekernel_ext;
 using Epilogue = mlir::speir::spekernel::spe_epilogue_params_t<float>;
 
 template <typename F> void RunKernel(F fn) {
-#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     spert::Stream stream{ 1 };
     ASSERT_TRUE(stream.valid());
     auto future = stream.launch(spert::Grid{ 1 }, [&](spert::Context *) { fn(); });
@@ -102,7 +102,7 @@ template <int NB, int KH, int KW, int SH, int SW, int DH, int DW> void CheckGeom
                 };
                 check(ext::scalar::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
                                                     EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
-#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                 check(ext::rvv::spe_conv2d_dw_nc<int8_t, NB, KH, KW, SH, SW, DH, DW,
                                                  EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
 #endif
@@ -115,7 +115,7 @@ TEST(QuantizedDepthwiseTest, K3S1D1PackedTailPaddingAndRequantization) {
     CheckGeometry<16, 3, 3, 1, 1, 1, 1>();
     CheckGeometry<32, 3, 3, 1, 1, 1, 1>();
     CheckGeometry<64, 3, 3, 1, 1, 1, 1>();
-#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if (spert::backend_info(spert::default_backend()).vlen >= 64) {
         CheckGeometry<128, 3, 3, 1, 1, 1, 1>();
     }
@@ -129,22 +129,22 @@ TEST(QuantizedDepthwiseTest, K3S2D1PackedTailPaddingAndRequantization) {
     CheckGeometry<64, 3, 3, 2, 2, 1, 1>();
 }
 
-TEST(QuantizedDepthwiseTest, K5S1D1PackedTailPaddingAndRequantization) {
+TEST(QuantizedDepthwiseTest, K5S1D1PackedTailPaddingAndRequantization_Full) {
     CheckGeometry<32, 5, 5, 1, 1, 1, 1>();
     CheckGeometry<64, 5, 5, 1, 1, 1, 1>();
 }
 
-TEST(QuantizedDepthwiseTest, K5S2D1PackedTailPaddingAndRequantization) {
+TEST(QuantizedDepthwiseTest, K5S2D1PackedTailPaddingAndRequantization_Full) {
     CheckGeometry<32, 5, 5, 2, 2, 1, 1>();
     CheckGeometry<64, 5, 5, 2, 2, 1, 1>();
 }
 
-TEST(QuantizedDepthwiseTest, K7S1D1PackedTailPaddingAndRequantization) {
+TEST(QuantizedDepthwiseTest, K7S1D1PackedTailPaddingAndRequantization_Full) {
     CheckGeometry<32, 7, 7, 1, 1, 1, 1>();
     CheckGeometry<64, 7, 7, 1, 1, 1, 1>();
 }
 
-TEST(QuantizedDepthwiseTest, K7S1P3SmallWidthsZeroVsNonZeroPadAndTails) {
+TEST(QuantizedDepthwiseTest, K7S1P3SmallWidthsZeroVsNonZeroPadAndTails_Full) {
     // Discriminating 7x7 s=1 p=3 INT8 coverage across small/medium widths,
     // full top/bottom/left/right borders, tail channels, and nullptr vs
     // non-null all-zero vs non-zero pad vectors.
@@ -200,7 +200,7 @@ TEST(QuantizedDepthwiseTest, K7S1P3SmallWidthsZeroVsNonZeroPadAndTails) {
                 ext::scalar::spe_conv2d_dw_nc<int8_t, 64, 7, 7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
                     rows.data(), weights.data(), expected.data() + 1, row_count, begin, end, pitch, cin, oh, ow,
                     out_row_pitch, out_pitch, &epi, pad_ptr);
-#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
                 RunKernel([&] {
                     ext::rvv::spe_conv2d_dw_nc<int8_t, 64, 7, 7, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>(
                         rows.data(), weights.data(), actual.data() + 1, row_count, begin, end, pitch, cin, oh, ow,
@@ -293,7 +293,7 @@ void CheckCommonGeometry(int kh, int kw, int sh, int sw, int dh, int dw, int oh,
                 EXPECT_EQ(expected, actual);
             };
             check(ext::scalar::spe_conv2d_dw_nc_common<int8_t, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
-#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
             check(ext::rvv::spe_conv2d_dw_nc_common<int8_t, NB, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
 #endif
         }
@@ -307,7 +307,7 @@ TEST(QuantizedDepthwiseTest, CommonArbitraryDilationAndAsymmetricGeometry) {
     // Large ASPP dilation where no output column has all 3 taps in bounds.
     CheckCommonGeometry<64>(3, 3, 1, 1, 18, 18, 4, 32, 18, 18);
     CheckCommonGeometry<32>(3, 5, 2, 1, 3, 2, 3, 11, 3, 4);
-#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
     if (spert::backend_info(spert::default_backend()).vlen >= 64) {
         CheckCommonGeometry<128>(3, 3, 1, 1, 18, 18, 2, 32, 18, 18);
     }
@@ -351,7 +351,7 @@ TEST(QuantizedDepthwiseTest, HalfTiesNonfiniteBiasAndWideCorrection) {
             }
         };
         check(ext::scalar::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
-#if defined(SPINE_KERNEL_EXT_QUANTIZED_DW_TEST_RVV)
+#if defined(SPACEMIT_SPEKERNEL_TEST_RVV)
         check(ext::rvv::spe_conv2d_dw_nc<int8_t, 32, 3, 3, 1, 1, 1, 1, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>);
 #endif
     }

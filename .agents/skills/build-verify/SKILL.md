@@ -20,26 +20,24 @@ bash scripts/build.sh x86_64 Debug          # 产物在 build/x86_64/Debug/
 `--release` 才关闭测试与 benchmark。如需使用本地 ORT SDK，可额外设置 `ONNXRUNTIME_INSTALL_DIR`。先确认构建成功，再跑测试。
 
 ## 2. 单元测试
-测试二进制在 `build/<arch>/<build_type>/test/`（例如 `build/x86_64/Debug/test/`）。主要目标：
+测试二进制在 `build/<arch>/<build_type>/test/`（例如 `build/x86_64/Release/test/`）。主要目标：
 
 | 二进制 | 覆盖 |
 |---|---|
-| `spacemit_ep_test_framework` | `test/framework/`：core types、图构造、EP 分区、ORT importer 与 executor factory |
-| `spacemit_ep_test_backend_default` | `test/backend/default/`：准入、runtime、按类型分组的 operator 数值测试 |
-| `spacemit_ep_test_backend_tile_compiler` | `test/backend/tile_compiler/`：编译器、算子 lowering 和优化器 |
-| `spacemit_ep_test_contrib_ops` | `test/contrib_ops/`：Attention/Rotary workspace 与直接调用正确性 |
-| `spacemit_spekernel_ext_*_unit_test` | `test/spine_kernel_ext/`：标量与 RVV/IME 正确性，保留原架构开关 |
-| `spacemit_ep_micro_bench_test` | `test/benchmark/`：micro benchmark |
-| `spacemit_contrib*_perf_test` | `test/benchmark/contrib_ops/`：whole operator 正确性门禁与时延，命令见该目录 README |
-| `spacemit_spekernel_ext*_perf_test` | `test/benchmark/spine_kernel_ext/`：RVV/IME kernel 时延 |
+| `spacemit_ep_test_framework` | `test/framework/` + `test/plugin/`：核心类型、EP 分区、ORT 导入与公共头文件隔离检查 |
+| `spacemit_ep_test_optimizer` | `test/optimizer/`：共享 PIR 前端优化器、QDQ/模式融合、规范化与符号形状 |
+| `spacemit_ep_test_backend_default` | `test/backend/default/`：运行时内存规划、形状缓存、行距契约与算子族纯 C++ 独立参考数值测试 |
+| `spacemit_ep_test_contrib_ops` | `test/contrib_ops/`：Attention/Rotary/GridSample 工作区规划、准备与数值计算 |
+| `spacemit_ep_test_spine_kernel_ext` | `test/spine_kernel_ext/`：统一单二进制覆盖标量、RVV 与 IME2 正确性（运行时检测 IME2/VLEN） |
+| `test/e2e_models/run_e2e_tests.py` | `test/e2e_models/`：策展真实 ONNX 模型的 AOT EPC + 独立 runner + Default EP 端到端验证 |
+| `spacemit_contrib*_perf_test` | `test/benchmark/contrib_ops/`：整算子正确性门禁与时延，命令见该目录 README |
+| `spacemit_spekernel_ext*_perf_test` | `test/benchmark/spine_kernel_ext/`：RVV/IME2 kernel 时延 |
 
 - 二进制在 build 根下对应的源码相对路径，例如 `test/backend/default/spacemit_ep_test_backend_default`。
+- CTest 按分层组织：`ctest -L fast` 跑快速集（`--gtest_filter='-Full/*:*_Full'`），`ctest -L full` 跑完整集（含 `Full/*:*_Full`）；开启 `-DSPACEMIT_EP_ENABLE_E2E_TESTS=ON` 后可用 `ctest -L e2e` 运行整模型端到端集。
 - 用 `--gtest_filter='<selection>'` 只运行相关用例；分类、CTest 名称和构建示例见 `doc/testing/README.md`。
-- CTest 的 TileCompiler 组只跑原先启用的 compiler / optimizer 覆盖；算子 lowering 用 `--gtest_filter` 单独选。
 - 汇总结果：`--gtest_output=json:<dir>/<name>.json`，再运行
   `python3 scripts/check_gtest_results.py <dir>`（退出码 0 = 全通过，可发现 crash 造成的缺失 JSON）。
-- `test/unit_test/`、`test/plugin/` 和旧 mixed-executor TileCompiler e2e 与 latency harness 仅保留源码。
-  源码保留或构建成功均不表示这些旧测试、整模型数值或硬件通过。
 - 测试和 benchmark 分别由 `SPACEMIT_EP_BUILD_TESTS` / `SPACEMIT_EP_BUILD_BENCHMARKS` 控制，
   入口统一在 `test/CMakeLists.txt`，生产库目录不再注册测试。
 
@@ -109,8 +107,7 @@ DEVICE_CXX / DEVICE_MARCH 可用 `SPACEMIT_EP_TILE_COMPILER_DEVICE_CXX` /
 ## 5. AOT EPC 模式（整模型验证）
 
 整模型先用 `epc_cli` 导出 bundle，再将 bundle、runner 和匹配的 EPC/core 运行库部署到
-目标环境。用真实数据与参考做数值验收，通过后按预定口径测性能。旧 mixed-executor e2e
-harness 当前不参与编译。整模型 JIT 或既有原生 ONNX CI 的结果不能替代 EPC bundle 验收。
+目标环境。用真实数据与参考做数值验收，通过后按预定口径测性能；日常策展回归可直接复用 `test/e2e_models/run_e2e_tests.py`。整模型 JIT 或既有原生 ONNX CI 的结果不能替代 EPC bundle 验收。
 
 主项目始终产出独立运行时 `libspacemit_epc_runtime.so`、`onnxruntime_ep_spacemit` 共享库和 CINN 编译器。
 EP 与 EPC wheel 保留各自 Python 构建选项。

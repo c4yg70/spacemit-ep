@@ -112,6 +112,8 @@ TEST(RuntimeMemoryPlan, SingleArenaReusesAcrossFormerBlockBoundaryAndRetainsHigh
     EXPECT_EQ(plan.Capacity(), 2 * group + 64);
     EXPECT_EQ(plan.Data(), retained);
     EXPECT_TRUE(plan.Overlaps(static_cast<const uint8_t *>(retained) + group, 64));
+    EXPECT_FALSE(plan.Overlaps(static_cast<const uint8_t *>(retained) + 2 * group + 64, 1));
+    EXPECT_FALSE(plan.Overlaps(retained, 0));
 }
 
 TEST(RuntimeMemoryPlan, ReplaysOffsetsOnCurrentStorageAndDescriptors) {
