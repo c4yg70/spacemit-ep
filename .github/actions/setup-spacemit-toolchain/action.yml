@@ -1,0 +1,48 @@
+name: Set up SpacemiT toolchain
+description: Cache and verify a Linux x86_64 host toolchain for RISC-V cross compilation
+inputs:
+  libc:
+    description: Target C library (glibc for Linux or musl for OpenHarmony)
+    required: true
+  release:
+    description: Release tag in spacemit-com/toolchain
+    required: true
+  sha256:
+    description: SHA-256 of the release archive
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Cache the toolchain archive
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/spacemit-${{ inputs.libc }}.tar.xz
+        key: spacemit-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ inputs.libc }}-${{ inputs.release }}-${{ inputs.sha256 }}
+
+    - name: Verify and extract the toolchain
+      shell: bash
+      env:
+        LIBC: ${{ inputs.libc }}
+        RELEASE: ${{ inputs.release }}
+        SHA256: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        case "$LIBC" in
+          glibc) variable=RISCV_ROOT_PATH; compiler=riscv64-unknown-linux-gnu-g++ ;;
+          musl) variable=RISCV_OHOS_ROOT_PATH; compiler=clang++ ;;
+          *) echo "Unsupported target libc $LIBC" >&2; exit 1 ;;
+        esac
+        root="$RUNNER_TEMP/spacemit-$LIBC"
+        archive="$root.tar.xz"
+        if [[ ! -f "$archive" ]]; then
+          file="spacemit-toolchain-linux-$LIBC-x86_64-$RELEASE.tar.xz"
+          curl --fail --location --retry 3 --retry-all-errors --output "$archive" \
+            "https://github.com/spacemit-com/toolchain/releases/download/$RELEASE/$file"
+        fi
+        echo "$SHA256  $archive" | sha256sum --check -
+        mkdir -p "$root"
+        tar -xJf "$archive" --strip-components=1 -C "$root"
+        "$root/bin/$compiler" --version
+        test -d "$root/sysroot"
+        echo "$variable=$root" >> "$GITHUB_ENV"

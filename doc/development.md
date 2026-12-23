@@ -20,7 +20,20 @@
 
 - CMake 3.30 或更高版本，支持 C++17 的 GCC 或 Clang。
 - ONNX Runtime SDK 的默认版本为 `1.31.1+spacemit.a0`，可通过 `ONNXRUNTIME_INSTALL_DIR` 覆盖。
-- 使用包含匹配编译器和 sysroot 的 SpacemiT RISC-V 交叉工具链，例如 `spacemit-toolchain-linux-glibc-x86_64-v1.1.2`。
+- 使用包含匹配编译器和 sysroot 的 SpacemiT RISC-V 交叉工具链。GitHub CI 默认使用 [Linux glibc 1.2.4](https://github.com/spacemit-com/toolchain/releases/tag/v1.2.4) 和 [OpenHarmony musl oh-20260630](https://github.com/spacemit-com/toolchain/releases/tag/oh-20260630)。
+
+### GitHub 构建检查
+
+向 `main` 提交 PR 或推送提交时，[Build EP](../.github/workflows/build.yml) 会并行构建
+`x86_64`、`riscv64` 和 `riscv64.ohos`。也可在 GitHub Actions 中手动运行。
+各任务只初始化 `thirdparty/spine-kernel`，通过 `scripts/build.sh` 的 `Release --release`
+模式从公开上游获取依赖，检查安装后的 EP、EPC 运行库、编译工具和 Python wheel。
+x86_64 任务还会检查两套 RISC-V 设备核心库。构建失败时可下载对应平台的日志，保留 7 天。
+
+[工具链安装步骤](../.github/actions/setup-spacemit-toolchain/action.yml) 按宿主平台、目标 libc、
+发布版本和 SHA-256 缓存压缩包。命中缓存后仍会在解压前检查 SHA-256。
+升级工具链时，在工作流中同时更新对应的 `release` 和 `sha256`。
+本地构建仍通过 `RISCV_ROOT_PATH` 和 `RISCV_OHOS_ROOT_PATH` 指定已有工具链。
 
 ### 构建
 
