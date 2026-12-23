@@ -6,6 +6,14 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      test_tier:
+        description: Unit test tier to run after build (fast or full)
+        type: choice
+        default: full
+        options:
+          - fast
+          - full
 
 permissions:
   contents: read
@@ -41,5 +49,184 @@ jobs:
           persist-credentials: false
 
       - uses: ./.github/actions/build-ep
+        id: sdk
         with:
           platform: ${{ matrix.platform }}
+          build-tests: ${{ matrix.platform != 'riscv64.ohos' }}
+
+      - name: Package unit test artifacts
+        if: matrix.platform != 'riscv64.ohos'
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BUILD_DIR: ${{ steps.sdk.outputs.build-dir }}
+          INSTALL_DIR: ${{ steps.sdk.outputs.install-dir }}
+        run: >-
+          bash scripts/package_unit_tests.sh
+          "$PLATFORM" "$BUILD_DIR" "$INSTALL_DIR" "$RUNNER_TEMP/unit-test-pkg"
+
+      - name: Upload unit test artifacts
+        if: matrix.platform != 'riscv64.ohos'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-tests-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/unit-test-pkg/unit-tests-${{ matrix.platform }}.tar.gz
+            ${{ runner.temp }}/unit-test-pkg/unit-tests-${{ matrix.platform }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  test-x86_64:
+    name: Unit Tests (x86_64)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Download x86_64 unit test bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unit-tests-x86_64
+          path: pkg
+
+      - name: Verify archive and run x86_64 unit tests
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TIER: ${{ inputs.test_tier }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$DISPATCH_TIER" ]]; then
+            tier="$DISPATCH_TIER"
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            tier="fast"
+          else
+            tier="full"
+          fi
+          echo "Selected unit test tier: $tier"
+
+          (cd pkg && sha256sum --check unit-tests-x86_64.tar.gz.sha256)
+          mkdir -p bundle results/x86_64 results/x86_64-k1
+          tar -xzf pkg/unit-tests-x86_64.tar.gz -C bundle
+
+          bash bundle/scripts/run_unit_tests.sh "$PWD/bundle" "$tier" "$PWD/results/x86_64"
+          SPERT_BACKEND=spacemit-k1 bash bundle/scripts/run_unit_tests.sh \
+            "$PWD/bundle" fast "$PWD/results/x86_64-k1"
+
+      - name: Upload x86_64 GTest JSON results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-test-results-x86_64
+          path: results
+          if-no-files-found: ignore
+          retention-days: 7
+
+  test-k3:
+    name: Unit Tests (K3 riscv64)
+    needs: build
+    runs-on: [self-hosted, linux, riscv64, spacemit-k3]
+    timeout-minutes: 20
+    permissions:
+      actions: read
+    steps:
+      - name: Download riscv64 build artifact and run K3 unit tests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TIER: ${{ inputs.test_tier }}
+          ARTIFACT_NAME: unit-tests-riscv64
+        run: |
+          set -euo pipefail
+
+          # Fail fast before downloading anything if the runner is not a K3 board.
+          arch="$(uname -m)"
+          echo "Architecture: $arch"
+          if [[ "$arch" != "riscv64" ]]; then
+            echo "ERROR: expected riscv64 runner, got $arch" >&2
+            exit 1
+          fi
+          if [[ ! -r /proc/device-tree/compatible ]]; then
+            echo "ERROR: /proc/device-tree/compatible is missing or unreadable" >&2
+            exit 1
+          fi
+          compatible="$(tr '\0' '\n' < /proc/device-tree/compatible)"
+          if ! grep -Eq '^spacemit,k3(-|$)' <<< "$compatible" ||
+             grep -Eq '^spacemit,k1(-|$)' <<< "$compatible"; then
+            echo "ERROR: expected a SpacemiT K3 device tree" >&2
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$DISPATCH_TIER" ]]; then
+            tier="$DISPATCH_TIER"
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            tier="fast"
+          else
+            tier="full"
+          fi
+          echo "Selected unit test tier: $tier"
+
+          mkdir -p "${RUNNER_TEMP:-/tmp}"
+          workdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/ep-k3-ut.XXXXXX")"
+          cleanup() {
+            rm -rf "$workdir"
+          }
+          trap cleanup EXIT
+          mkdir -p "$workdir/pkg" "$workdir/bundle" "$workdir/results"
+
+          # Keep the token out of process arguments and scrub it before extracting
+          # or running any downloaded binaries.
+          curl_cfg="$workdir/.curl-auth.cfg"
+          (
+            umask 077
+            printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' \
+              "$GH_TOKEN" > "$curl_cfg"
+          )
+
+          # Download the unit-test artifact via GitHub REST API without requiring
+          # Node.js / JavaScript actions on the riscv64 self-hosted runner.
+          artifact_id=""
+          for attempt in 1 2 3; do
+            artifact_json="$(curl --fail --silent --show-error --retry 3 --retry-all-errors \
+              --proto =https --connect-timeout 30 --max-time 60 \
+              --config "$curl_cfg" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=${ARTIFACT_NAME}&per_page=100")"
+            artifact_id="$(python3 -c 'import json, sys; arts = [a for a in json.load(sys.stdin).get("artifacts", []) if not a.get("expired")]; print(max(arts, key=lambda a: a["id"])["id"] if arts else "")' <<< "$artifact_json")"
+            if [[ -n "$artifact_id" ]]; then
+              break
+            fi
+            echo "Artifact $ARTIFACT_NAME not yet visible (attempt $attempt/3); waiting..."
+            sleep 5
+          done
+          if [[ -z "$artifact_id" ]]; then
+            echo "ERROR: could not find artifact $ARTIFACT_NAME for run $GITHUB_RUN_ID" >&2
+            exit 1
+          fi
+
+          # Two-step redirect: never forward Authorization header to the signed blob URL.
+          redirect_info="$(curl --silent --show-error --retry 3 --retry-all-errors \
+            --proto =https --connect-timeout 30 --max-time 60 \
+            --config "$curl_cfg" \
+            --output /dev/null --write-out '%{http_code}\n%{redirect_url}\n' \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip")"
+          rm -f "$curl_cfg"
+          unset GH_TOKEN
+
+          http_code="$(sed -n '1p' <<< "$redirect_info")"
+          download_url="$(sed -n '2p' <<< "$redirect_info")"
+          if [[ "$http_code" != "302" || "$download_url" != https://* ]]; then
+            echo "ERROR: expected 302 HTTPS redirect for artifact $artifact_id, got HTTP $http_code" >&2
+            exit 1
+          fi
+
+          curl --fail --silent --show-error --retry 3 --retry-all-errors \
+            --proto =https --connect-timeout 30 --max-time 300 \
+            --output "$workdir/artifact.zip" "$download_url"
+          python3 -m zipfile -e "$workdir/artifact.zip" "$workdir/pkg"
+          (cd "$workdir/pkg" && sha256sum --check unit-tests-riscv64.tar.gz.sha256)
+          tar -xzf "$workdir/pkg/unit-tests-riscv64.tar.gz" -C "$workdir/bundle"
+
+          bash "$workdir/bundle/scripts/run_unit_tests.sh" \
+            --verify-k3 "$workdir/bundle" "$tier" "$workdir/results"

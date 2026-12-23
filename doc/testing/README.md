@@ -82,6 +82,8 @@ build/x86_64/Release/test/spine_kernel_ext/spacemit_ep_test_spine_kernel_ext --g
 二进制文件在构建根目录下的相对路径与源码目录一致，无需安装测试程序。
 
 在 K1/K3 上运行前，重新构建并部署 RISC-V 产物。
+也可直接用 [`scripts/package_unit_tests.sh`](../../scripts/package_unit_tests.sh) 将 5 个 C++ 测试二进制与运行时库打包为自包含归档，
+再用 [`scripts/run_unit_tests.sh`](../../scripts/run_unit_tests.sh) 在 `x86_64` 或 K3 上按 `fast` / `full` 分层离线执行（GitHub Actions CI 采用同一套脚本，详见 [CI 测试指南](../ci_test.md#github-actions-单元测试流水线)）。
 部署见 [build-verify](../../.agents/skills/build-verify/SKILL.md)，整模型 E2E 资产与拆分命令见 [`test/e2e_models/README.md`](../../test/e2e_models/README.md)，延迟测试命令见[扩展算子基准](contrib_benchmarks.md)。
 
 <a id="default-rank-and-attention"></a>

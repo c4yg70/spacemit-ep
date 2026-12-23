@@ -4,10 +4,17 @@ inputs:
   platform:
     description: Target platform (x86_64, riscv64 or riscv64.ohos)
     required: true
+  build-tests:
+    description: Build C++ unit test binaries alongside the Release SDK
+    required: false
+    default: 'false'
 outputs:
   install-dir:
     description: Directory containing the installed EP SDK
     value: ${{ steps.build.outputs.install-dir }}
+  build-dir:
+    description: Directory containing the CMake build tree
+    value: ${{ steps.build.outputs.build-dir }}
 
 runs:
   using: composite
@@ -48,14 +55,30 @@ runs:
       shell: bash
       env:
         PLATFORM: ${{ inputs.platform }}
+        BUILD_TESTS: ${{ inputs.build-tests }}
         CMAKE_GENERATOR: Ninja
         CMAKE_BUILD_PARALLEL_LEVEL: 4
         SPACEMIT_EP_INSTALL_DIR: ${{ runner.temp }}/sdk
       run: |
+        set -euo pipefail
+        extra_args=()
+        if [[ "$BUILD_TESTS" == "true" ]]; then
+          extra_args+=("-DSPACEMIT_EP_BUILD_TESTS=ON")
+        fi
+        case "$PLATFORM" in
+          x86_64) build_arch=x86_64 ;;
+          riscv64) build_arch=rv64 ;;
+          riscv64.ohos) build_arch=rv64-ohos ;;
+          *) echo "Unsupported platform: $PLATFORM" >&2; exit 1 ;;
+        esac
         bash scripts/build.sh "$PLATFORM" Release --release \
           -DSPACEMIT_EP_DEPS_SOURCE=UPSTREAM -DSPINE_KERNEL_DEPS_SOURCE=UPSTREAM \
+          "${extra_args[@]}" \
           2>&1 | tee build.log
+        build_dir="${SPACEMIT_EP_BUILD_ROOT:-$PWD/build}/$build_arch/Release"
+        test -d "$build_dir"
         echo "install-dir=$SPACEMIT_EP_INSTALL_DIR" >> "$GITHUB_OUTPUT"
+        echo "build-dir=$build_dir" >> "$GITHUB_OUTPUT"
 
     - name: Check installed libraries, tools and wheels
       shell: bash
