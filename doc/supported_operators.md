@@ -1,6 +1,16 @@
 # ONNX 算子后端支持表
 
-按 ONNX 模型中的算子名和域查询。每列给出对应后端的执行条件。**仅融合**表示后端可执行从已入区原语生成的 PIR，
+本表收录 **131 个算子**。其中 **121 个**由至少一个后端直接支持，标准域的 `Attention` 仅支持子图融合，其余 9 个在两个后端均无执行路径。
+
+| 算子域 | 收录总数 | Default 直接支持 | TileCompiler 直接支持 | 两者均直接支持 | 至少一个后端直接支持 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [标准域](#标准域) | 120 | 113 | 72 | 72 | 113 |
+| [扩展域](#扩展域) | 11 | 6 | 4 | 2 | 8 |
+| **合计** | **131** | **119** | **76** | **74** | **121** |
+
+按域和算子名计数，同一算子的不同版本、精度和布局只计一次。最后一列合并两个后端的直接支持项并去重。
+
+直接支持指后端可在下表列出的条件下执行该 ONNX 源节点。**仅融合**表示后端可执行从已入区原语生成的 PIR，
 该名称的独立 ONNX 节点不具备相同入口。`—` 表示当前该后端无此源节点的可执行路径。
 PIR 内部算子和常量预处理契约见 [PIR 算子定义](pir_op_def.md)。
 
@@ -73,7 +83,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `DequantizeLinear` | INT8/UINT8→FP16/FP32 或 INT16/INT32→FP32。支持不可变 FP16/FP32 scale 与可选同整数类型 zero point（逐张量或显式轴逐通道），并支持运行时标量（`{}` 或 `[1]`）scale/zero point（含 `DynamicQuantizeLinear → DequantizeLinear` 组合），遵循 opset 23+ 的 `output_dtype`。 | INT8 或不可变 INT32 数据，常量 FP32 scale，zero point 为同整数 dtype 常量或隐式零。支持标量和显式 `axis` 匹配静态轴长的向量，禁止 blocked。FP32 输出，合法 FP16 结果经 FP32 DQ 后 Cast（ONNX DQ23 起须显式匹配 `output_dtype`）。 |
 | `Div` | FP16/FP32、INT32/INT64 同型，按尾轴进行多向广播。浮点路径可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，支持右对齐广播，维度角色须兼容。量化图中的计算保留浮点路径。 |
 | `DynamicQuantizeLinear` | 非空、有限的 FP32 输入，UINT8 数据与标量 zero point，FP32 标量 scale。项目扩展支持 FP16 输入及 `dtype=INT8`，scale 和倒数须可表示。 | — |
-| `Einsum` | — | — |
+| `Einsum` | opset 12+，两个同型 FP16/FP32 输入，静态正尺寸。支持可转换为批量矩阵乘法的收缩和外积。两侧均须有独立输出轴，归约轴须在两侧出现且长度相同。不支持省略号、对角线或单侧归约。 | — |
 | `Elu` | FP16/FP32 同型同形，保留 `alpha`，可融合符合条件的逐张量 INT8 QDQ。 | — |
 | `Equal` | opset 7+ 无旧广播属性，两输入同型（FP16/FP32/FP64、INT8/UINT8、INT16/UINT16、INT32/UINT32、INT64/UINT64 或 BOOL），BOOL 输出，支持尾轴多向广播、动态维度、标量与空张量。 | — |
 | `Erf` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型同形，静态正尺寸，rank 1–4。 |
@@ -178,6 +188,6 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `com.microsoft::SkipSimplifiedLayerNormalization` | 同型 FP16/FP32、秩 2/3，末轴归一化，支持广播残差和可选通道 bias。可选 FP32 统计量与同型残差和，辅助输出不可观测时可融合逐张量 INT8 QDQ。 | — |
 | `spacemit_functions::WindowPartition` | — | — |
 | `spacemit_functions::WindowReverse` | — | — |
-| `spacemit_functions::YoloDecode` | **仅融合**完整 DFL 解码子图。内部六输入路径要求同型 FP16/FP32 和静态正形状，原始输入可用 NCW/NWC，输出为 NCW。五输入 custom 节点不准入。 | **仅融合**匹配的 DFL 解码子图。目标降低还需通过静态布局和资源校验。 |
+| `spacemit_functions::YoloDecode` | v1，支持五输入节点和完整 DFL 解码子图融合。五输入节点要求 `num_class`、`reg_max` 为正整数，原始预测和输出为同型 FP16/FP32、NCW 布局，投影向量长度为 `reg_max`，左右偏移及缩放因子须满足广播约束。内部六输入融合路径也支持 NWC 原始预测。 | **仅融合**匹配的 DFL 解码子图。目标降低还需通过静态布局和资源校验。 |
 
 维护时先检查共享分区入口，再核对后端校验、[PIR 导入](../src/paddle/frontend/spine_graph_importer.cc) 和最终执行实现。新增 PIR schema 时同步更新 [PIR 算子定义](pir_op_def.md)。
