@@ -23,72 +23,11 @@ jobs:
       fail-fast: false
       matrix:
         platform: [x86_64, riscv64, riscv64.ohos]
-    env:
-      CMAKE_GENERATOR: Ninja
-      CMAKE_BUILD_PARALLEL_LEVEL: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Initialize the pinned public kernel
-        run: git submodule update --init -- thirdparty/spine-kernel
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/build-ep
         with:
-          python-version: '3.12'
-
-      - name: Install build tools
-        run: >-
-          python -m pip install cmake==4.3.2 ninja==1.13.0 PyYAML==6.0.3
-          setuptools==75.8.2 wheel==0.45.1
-
-      # The native SDK also builds both RISC-V device core kits.
-      - name: Set up RISC-V Linux
-        if: matrix.platform != 'riscv64.ohos'
-        uses: ./.github/actions/setup-spacemit-toolchain
-        with:
-          libc: glibc
-          release: v1.2.4
-          sha256: f93b4a16de8c7cd6a147cddcfb490678e88df35570e178b3164138be28fa06b6
-
-      - name: Set up RISC-V OpenHarmony
-        if: matrix.platform != 'riscv64'
-        uses: ./.github/actions/setup-spacemit-toolchain
-        with:
-          libc: musl
-          release: oh-20260630
-          sha256: 4c0c4e7d76669806405bd0da2cbdb995751b091651e41df985610909494a8402
-
-      - name: Build and install the Release SDK
-        shell: bash
-        env:
-          SPACEMIT_EP_INSTALL_DIR: ${{ runner.temp }}/sdk
-        run: |
-          bash scripts/build.sh "${{ matrix.platform }}" Release --release \
-            -DSPACEMIT_EP_DEPS_SOURCE=UPSTREAM -DSPINE_KERNEL_DEPS_SOURCE=UPSTREAM \
-            2>&1 | tee build.log
-
-      - name: Check installed libraries, tools and wheels
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP/sdk"
-          test -s lib/libonnxruntime_ep_spacemit.so
-          test -s lib/libspacemit_epc_runtime.so
-          test -x tools/epc_aot/epc_cli
-          test -s python/onnxruntime_ep_spacemit-*.whl
-          test -s python/spacemit_epc-*.whl
-          LC_ALL=C readelf -d lib/libspacemit_core.so | grep -F 'Shared library: [libspert.so.1]'
-          if [[ "${{ matrix.platform }}" == x86_64 ]]; then
-            test -s ccpkg/lib/riscv64/libspacemit_core.so
-            test -s ccpkg/lib/riscv64_ohos/libspacemit_core.so
-          fi
-
-      - name: Upload failed build log
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: build-log-${{ matrix.platform }}
-          path: build.log
-          if-no-files-found: ignore
-          retention-days: 7
+          platform: ${{ matrix.platform }}

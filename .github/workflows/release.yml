@@ -1,0 +1,113 @@
+name: Build EP Release
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Package EP (${{ matrix.platform }})
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && !github.event.release.assets[0])
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x86_64, riscv64, riscv64.ohos]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/build-ep
+        id: sdk
+        with:
+          platform: ${{ matrix.platform }}
+
+      - name: Package the SDK with ONNX Runtime and verify the archive
+        id: package
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SPACEMIT_EP_INSTALL_DIR: ${{ steps.sdk.outputs.install-dir }}
+        run: |
+          set -euo pipefail
+          bash scripts/release-package-spacemit-ort.sh "$PLATFORM" Release
+          version=$(tr -d '[:space:]' < VERSION_NUMBER)
+          package="spacemit-ort.$PLATFORM.$version"
+          cd release
+          sha256sum --check "$package.tar.gz.sha256"
+          tar -tzf "$package.tar.gz" "$package/manifest.json" \
+            "$package/lib/libonnxruntime.so" "$package/lib/libonnxruntime_ep_spacemit.so"
+          echo "name=$package" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release archive and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            release/${{ steps.package.outputs.name }}.tar.gz
+            release/${{ steps.package.outputs.name }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  attach:
+    name: Attach packages to the published release
+    needs: release
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: spacemit-ort.*
+          path: packages
+          merge-multiple: true
+
+      - name: Verify all packages and upload to the original release
+        shell: bash
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          files=()
+          for platform in x86_64 riscv64 riscv64.ohos; do
+            archive="spacemit-ort.$platform.$VERSION.tar.gz"
+            sha256sum "$archive" | cmp - "$archive.sha256"
+            files+=("$archive" "$archive.sha256")
+          done
+
+          # A tag or release can change while the platform builds are running.
+          tag_sha=$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits" \
+            -f sha="$GITHUB_REF" -F per_page=1 --jq '.[0].sha')
+          if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::The release tag no longer points to the build commit."
+            exit 1
+          fi
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          upload_url=$(jq -er --arg tag "$TAG" '
+            select(.tag_name == $tag and .draft == false and .immutable != true and .assets == [])
+            | .upload_url | split("{")[0]
+          ' <<< "$release") || {
+            echo "::error::Expected an empty, mutable published release for the original tag."
+            exit 1
+          }
+          for file in "${files[@]}"; do
+            curl --fail-with-body --silent --show-error \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+              --url-query "name=$file" --data-binary "@$file" "$upload_url" |
+              jq -er 'select(.state == "uploaded") | .browser_download_url'
+          done

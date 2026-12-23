@@ -271,6 +271,36 @@ job 超时默认不执行 `after_script`，需根据完整矩阵耗时设置 `RU
 
 ## 手动发布 Linux 与 OpenHarmony 包
 
+### GitHub Actions 构建发布包
+
+[Build EP Release](../.github/workflows/release.yml) 有两个入口。用于构建的分支或 tag 需要包含该工作流。
+
+- **仅构建**。工作流合入默认分支后，在 **Actions → Build EP Release → Run workflow** 选择分支，
+  或通过 [REST API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
+  指定分支或 tag。手动运行只生成 Actions 产物，即使指定了 tag 也不会修改 Release。
+- **构建并附加到 Release**。在 **Releases → Draft a new release** 选择或创建 tag，保留附件区为空，
+  点击 **Publish release**。[发布事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release)
+  会按该 tag 的提交构建。正式版和预发布版都支持。三个平台全部成功后，工作流将三个压缩包和三个校验文件附加到这次发布的 Release。
+
+通过 API 手动构建 `main` 时，使用具有 Actions 写权限的凭据执行以下命令。
+
+```bash
+gh api --method POST repos/spacemit-com/spacemit-ep/actions/workflows/release.yml/dispatches -f ref=main
+```
+
+每次运行都为 `x86_64`、`riscv64` 和 `riscv64.ohos` 构建包含 ONNX Runtime 的发布包。
+在运行页的 **Artifacts** 下载对应平台的 `spacemit-ort.<平台>.<版本>`，解压后在同一目录执行
+`sha256sum --check *.tar.gz.sha256` 校验压缩包。
+
+自动附加文件要求发布时仓库未启用[不可变发布](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)。
+上传前会再次确认 tag 仍指向构建提交、原 Release 仍已发布且没有附件。工作流不会覆盖已有附件。
+若上传中断，先检查已上传的文件，清空该次发布的附件后可重跑失败的上传任务。
+
+单独推送 tag、推送分支、提交 PR、保存草稿和编辑 Release 都不会触发打包。
+常规 [Build EP](../.github/workflows/build.yml) 仍检查 SDK 构建。GitHub 工作流不创建 Release，也不上传 Nexus。
+
+### GitLab 构建与上传 Nexus
+
 在 GitLab 的 Run pipeline 页面设置 `BUILD_COMMIT`，指定要发布的 Git 分支、tag 或完整
 commit SHA。web pipeline 将运行 `release-riscv64-linux`、`release-riscv64-ohos` 与
 `release-x86_64-linux`，先获取远端引用和 tag，再检出该版本并分别构建、打包；其中
