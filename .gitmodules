@@ -1,6 +1,6 @@
 [submodule "thirdparty/spine-kernel"]
 	path = thirdparty/spine-kernel
-	url = https://gitlab.dc.com:8443/ai/Kernels/spine-kernel.git
+	url = https://github.com/spacemit-com/spine-kernel.git
 	branch = main
 [submodule "thirdparty/spine-mlir"]
 	path = thirdparty/spine-mlir
