@@ -124,6 +124,7 @@ Default 的 `Add`、`Sub`、`Mul`、`Div`、`Pow` 使用版本 7 起的尾轴广
 | `PRelu` | FP16/FP32 同型，slope 只向数据形状广播，输出形状保持。可融合符合条件的逐张量 INT8 QDQ。 | FP16/FP32 同型，X 为静态正尺寸、rank 1–4。slope 必须单向广播到 X，结果形状保持不变。周边 Q/DQ 保持浮点计算。 |
 | `QuantizeLinear` | FP16/FP32→INT8/UINT8。不可变 FP16/FP32 scale 和显式同输出类型的 zero point，逐张量或显式轴的逐通道编码，支持 opset 23+ 的 FP16/FP32 除法 `precision`。 | 算子版本 10/13/19/21 的 FP32→INT8。常量 FP32 scale 和显式常量 INT8 zero point，标量或版本 13 起显式 `axis` 匹配静态轴长的向量。禁止 blocked 和显式除法精度（含算子版本 23 起按 scale 推导的精度与 19/21 的 FP16 除法）。 |
 | `Reciprocal` | FP16/FP32 同型同形，可融合符合条件的逐张量 INT8 QDQ。 | — |
+| `ReduceL2` | 同型 FP16/FP32，已知秩，支持动态维度、标量结果、负轴和非连续多轴。opset 18 以前由属性指定 axes，18 起支持不可变的一维 INT64 axes 输入。空轴或省略轴时默认全归约，`noop_with_empty_axes=1` 时取逐元素绝对值。归约域须非空。 | — |
 | `ReduceMax` | 同型 FP16/FP32 或 INT8。已知秩，支持动态维度、标量结果、负轴和非连续轴，axes 由属性或不可变 INT64 initializer 指定，支持空 axes 的 noop，归约域非空。INT8 可保持量化编码。 | — |
 | `ReduceMean` | 同型 FP16/FP32。已知秩，支持动态维度、标量结果、负轴和非连续轴，axes 由属性或不可变 INT64 initializer 指定，支持空 axes 的 noop，归约域非空。可融合合规的 FP32 实域逐张量 INT8 QDQ。 | FP16/FP32 同型，静态正尺寸、输入 rank 1–4、输出非标量。负轴归一化后须是连续轴。可用旧 axes 属性或可折叠的常量 INT64 axes 输入。空轴表示全规约，`noop_with_empty_axes=1` 时为复制。 |
 | `ReduceMin` | — | — |

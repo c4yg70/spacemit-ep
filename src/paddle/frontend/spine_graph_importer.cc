@@ -175,6 +175,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "IsNaN",                              "pd_op.is_nan"                  },
         // Reduce
         { "ReduceMean",                         "pd_op.mean"                    },
+        { "ReduceL2",                           "pd_op.reduce_l2"               },
         { "ReduceSum",                          "pd_op.sum"                     },
         { "ReduceMax",                          "pd_op.max"                     },
         { "ArgMax",                             "pd_op.argmax"                  },
@@ -819,7 +820,8 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
         attrs["axis"] = ::pir::Int32Attribute::get(ctx, axis);
     }
 
-    if (node.OpType() == "ReduceMean" || node.OpType() == "ReduceMax" || node.OpType() == "ReduceSum") {
+    if (node.OpType() == "ReduceMean" || node.OpType() == "ReduceMax" || node.OpType() == "ReduceSum" ||
+        node.OpType() == "ReduceL2") {
         std::vector<int64_t> decoded;
         const std::vector<int64_t> * payload = nullptr;
         if (operands.size() == 2 && operands[1]) {
@@ -839,7 +841,8 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
         attrs["keepdim"] = ::pir::BoolAttribute::get(ctx, config.keepdims);
         operands.resize(1);
         if (config.noop) {
-            pd_op_name = "pd_op.copy";
+            // An empty axis list skips only the reduction in sqrt(sum(x*x)).
+            pd_op_name = node.OpType() == "ReduceL2" ? "pd_op.abs" : "pd_op.copy";
             op_info = ctx->GetRegisteredOpInfo(pd_op_name);
             attrs.clear();
         }

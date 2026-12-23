@@ -18,7 +18,19 @@ template <Op op, Layout layout, typename T> void Reduce(Input<T> input, T * outp
             const auto value = [&](int64_t ni) {
                 return input.template At<layout>(ci, ni);
             };
-            if constexpr (!kAdditive<op>) {
+            if constexpr (op == Op::ReduceL2) {
+                double sum = 0;
+                for (int64_t start = 0; start < n;) {
+                    const int64_t end  = start + std::min(n - start, kL2Block);
+                    float         part = 0;
+                    for (; start < end; ++start) {
+                        const float x = static_cast<float>(value(start));
+                        part += x * x;
+                    }
+                    sum += part;
+                }
+                output[ci] = static_cast<T>(std::sqrt(static_cast<float>(sum)));
+            } else if constexpr (!kAdditive<op>) {
                 // A data seed preserves all-NaN windows, infinities and signed extrema.
                 T acc = value(0);
                 for (int64_t ni = 1; ni < n; ++ni) {
@@ -85,3 +97,5 @@ void spe_reduce_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
 }  // namespace mlir::speir::spekernel_ext::scalar
 
 SPE_REDUCE_NUMERIC_TYPES(SPE_INSTANTIATE_REDUCE, scalar)
+SPE_INSTANTIATE_REDUCE_OP(scalar, float, ReduceL2)
+SPE_INSTANTIATE_REDUCE_OP(scalar, _spe_fp16_, ReduceL2)

@@ -42,6 +42,10 @@ template <typename T> ReduceFunction SelectTypedReduce(uint64_t arch, DType type
     // Keep the Default operator's admitted types independent of the broader kernel inventory.
     constexpr bool floating = std::is_same_v<T, float> || std::is_same_v<T, _spe_fp16_>;
     if constexpr (floating) {
+        if (op == ReduceOp::ReduceL2) {
+            return rows ? BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_nc, T, T, ReduceOp::ReduceL2)) :
+                          BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_cn, T, T, ReduceOp::ReduceL2));
+        }
         if (op == ReduceOp::ReduceMean) {
             return rows ? BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_nc, T, T, ReduceOp::ReduceMean)) :
                           BindReduce(ns, SPINE_REDUCE_KERNEL(spe_reduce_cn, T, T, ReduceOp::ReduceMean));
@@ -155,13 +159,13 @@ class ReductionDispatch final : public ComputeDispatch {
                                    const std::vector<SpineTensorInfo> & inputs,
                                    DLDataType                           dtype,
                                    uint64_t                             arch) {
-        Selection    selected;
-        const auto & kind = item.OpType();
-        SPINE_EXPECT(kind == "pd_op.mean" || kind == "pd_op.max" || kind == "pd_op.sum", "unknown reduction kind");
-        const auto op           = kind == "pd_op.mean" ? ReduceOp::ReduceMean :
-                                  kind == "pd_op.max"  ? ReduceOp::ReduceMax :
-                                                         ReduceOp::ReduceSum;
-        const bool is_quantized = dtype == core::dtype::kInt8 && op != ReduceOp::ReduceMax &&
+        Selection  selected;
+        const auto op = static_cast<ReduceOp>(cinn::backends::SpeKernelReduceOpId(item.OpType()));
+        SPINE_EXPECT(op == ReduceOp::ReduceMean || op == ReduceOp::ReduceMax || op == ReduceOp::ReduceSum ||
+                         op == ReduceOp::ReduceL2,
+                     "unknown reduction kind");
+        const bool is_quantized = dtype == core::dtype::kInt8 &&
+                                  (op == ReduceOp::ReduceSum || op == ReduceOp::ReduceMean) &&
                                   (item.GetStringAttribute("precision") == "int8" || inputs.size() == 5);
         if (is_quantized) {
             ValidateDataSlots(item, 5);

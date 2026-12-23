@@ -1,6 +1,6 @@
 # PIR 算子定义
 
-本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **202 个 `pd_op.*`**。其中 **153** 个由 `ops.yaml` 生成，**44** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
+本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **203 个 `pd_op.*`**。其中 **154** 个由 `ops.yaml` 生成，**44** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
 `SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
 
@@ -114,6 +114,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.min` | `x` → `out` | `axis: IntArray = {}`\*, `keepdim: bool = false` | 沿 `axis` 取最小值。 |
 | `pd_op.prod` | `x` → `out` | `axis: IntArray`\*, `keepdim: bool`, `reduce_all: bool` | 沿 `axis` 求积，`reduce_all` 表示全归约。 |
 | `pd_op.reduce_as` | `x, target` → `out` | 无 | 归约广播产生的维度，将结果形状匹配到 `target`。 |
+| `pd_op.reduce_l2` | `x` → `out` | `axis: IntArray = {}`\*, `keepdim: bool = false` | 对同型 FP16/FP32 沿指定轴求平方和并开方。空轴表示全归约。ONNX 空轴且启用 noop 时，导入器使用 `pd_op.abs`。 |
 | `pd_op.sum` | `x` → `out` | `axis: IntArray = {}`\*, `dtype: DataType = DataType::UNDEFINED`, `keepdim: bool = false` | 沿 `axis` 求和，`dtype` 指定结果类型，可带 INT8 输入和输出编码。 |
 | `pd_op.variance` | `x` → `out` | `axis: int64_t[] = {}`, `keepdim: bool = false` | 沿 `axis` 求方差。 |
 | `pd_op.batch_norm` | `x, scale, bias, mean, variance` → `out` | `epsilon: float = 1e-5`, `momentum: float = 0.9`, `is_test: bool = true`, `use_global_stats: bool = false`, `channel_axis: int64_t = -1` | 沿 `channel_axis` 使用给定均值、方差、缩放和偏置完成推理批归一化。 |

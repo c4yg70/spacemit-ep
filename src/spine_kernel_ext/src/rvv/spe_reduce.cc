@@ -3,7 +3,9 @@
 
 #include <riscv_vector.h>
 
+#include <algorithm>
 #include <climits>
+#include <cmath>
 
 #include "spe_kernel_ext_common_inner.h"
 
@@ -369,6 +371,62 @@ template <Op op, bool preload, typename T> inline void ReduceNc(Input<T> input, 
     }
 }
 
+// Each lane owns one output column. Keep the scalar order within each
+// column so a half-way result rounds consistently when narrowed to FP16.
+template <typename T> inline vfloat32m4_t L2NcBlock(Input<T> input, int64_t ci, int64_t ni, int64_t end, size_t vl) {
+    auto sum = __riscv_vfmv_v_f_f32m4(0, vl);
+    for (; ni < end; ++ni) {
+        const auto * p = input.Row(ni) + ci;
+        if constexpr (std::is_same_v<T, _spe_fp16_>) {
+            const auto x = __riscv_vle16_v_f16m2(p, vl);
+            sum          = __riscv_vfwmacc(sum, x, x, vl);
+        } else {
+            const auto x = Vector<float>::Load(p, vl);
+            sum          = __riscv_vfmacc(sum, x, x, vl);
+        }
+    }
+    return sum;
+}
+
+template <Layout layout, typename T> void ReduceL2(Input<T> input, T * output, int64_t c, int64_t n) {
+    if constexpr (layout == Layout::NC) {
+        for (int64_t ci = 0; ci < c;) {
+            const size_t vl  = Vector<float>::SetVl(c - ci);
+            auto         sum = L2NcBlock(input, ci, 0, std::min(n, kL2Block), vl);
+            if (n > kL2Block) {
+                auto total = __riscv_vfwcvt_f(sum, vl);
+                for (int64_t ni = kL2Block; ni < n;) {
+                    const int64_t end  = ni + std::min(n - ni, kL2Block);
+                    const auto    part = L2NcBlock(input, ci, ni, end, vl);
+                    total              = __riscv_vfadd(total, __riscv_vfwcvt_f(part, vl), vl);
+                    ni                 = end;
+                }
+                sum = __riscv_vfncvt_f(total, vl);
+            }
+            Store<Op::ReduceL2, float>(output + ci, __riscv_vfsqrt(sum, vl), n, vl);
+            ci += static_cast<int64_t>(vl);
+        }
+    } else {
+        for (int64_t ci = 0; ci < c; ++ci) {
+            const T * row = input.Row(ci);
+            double    sum = 0;
+            for (int64_t ni = 0; ni < n;) {
+                const int64_t end  = ni + std::min(n - ni, kL2Block);
+                // Carry the FP32 scalar sum through consecutive strips, including the tail.
+                auto          part = Vector<float>::Seed(0);
+                while (ni < end) {
+                    const auto vl = Vector<float>::SetVl(end - ni);
+                    const auto x  = Load<float>(row + ni, vl);
+                    part          = __riscv_vfredosum(__riscv_vfmul(x, x, vl), part, vl);
+                    ni += static_cast<int64_t>(vl);
+                }
+                sum += __riscv_vfmv_f(part);
+            }
+            output[ci] = static_cast<T>(std::sqrt(static_cast<float>(sum)));
+        }
+    }
+}
+
 template <Op op, Layout layout, typename T> void Reduce(Input<T> input, T * output, int64_t c, int64_t n) {
     using A                     = Accumulator<op, T>;
     constexpr bool floating_sum = kAdditive<op> && std::is_same_v<A, float>;
@@ -380,7 +438,9 @@ template <Op op, Layout layout, typename T> void Reduce(Input<T> input, T * outp
         }
     }
 
-    if constexpr (layout == Layout::NC) {
+    if constexpr (op == Op::ReduceL2) {
+        ReduceL2<layout>(input, output, c, n);
+    } else if constexpr (layout == Layout::NC) {
         if constexpr (floating_sum) {
             // Keep the short path free of pipeline setup. Two rows seed
             // the accumulators before the first four-row block.
@@ -452,3 +512,5 @@ void spe_reduce_cn(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
 }  // namespace mlir::speir::spekernel_ext::rvv
 
 SPE_REDUCE_NUMERIC_TYPES(SPE_INSTANTIATE_REDUCE, rvv)
+SPE_INSTANTIATE_REDUCE_OP(rvv, float, ReduceL2)
+SPE_INSTANTIATE_REDUCE_OP(rvv, _spe_fp16_, ReduceL2)

@@ -525,7 +525,8 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         SetShape(ctx, op->result(0), out);
         return true;
     }
-    if (name == "pd_op.mean" || name == "pd_op.sum" || name == "pd_op.max" || name == "pd_op.min") {
+    if (name == "pd_op.mean" || name == "pd_op.sum" || name == "pd_op.max" || name == "pd_op.min" ||
+        name == "pd_op.reduce_l2") {
         auto       in      = GetShape(ctx, op->operand_source(0));
         const auto parameter = ViewArgument(op, "axis");
         if (!parameter && op->num_operands() > 1 && op->operand_source(1))

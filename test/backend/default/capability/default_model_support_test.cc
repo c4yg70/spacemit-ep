@@ -294,7 +294,7 @@ TEST(DefaultNormalizationCapability, InfersUnknownResultRankButRejectsConflictin
 }
 
 TEST(DefaultReductionCapability, AcceptsKnownRankAndReadsImmutableAxesPayload) {
-    for (const std::string kind : { "ReduceMean", "ReduceMax", "ReduceSum" }) {
+    for (const std::string kind : { "ReduceMean", "ReduceMax", "ReduceSum", "ReduceL2" }) {
         for (const bool dynamic : { false, true }) {
             for (const bool duplicate : { false, true }) {
                 SCOPED_TRACE(kind + (dynamic ? " dynamic" : " static"));
@@ -319,6 +319,31 @@ TEST(DefaultReductionCapability, AcceptsKnownRankAndReadsImmutableAxesPayload) {
             }
         }
     }
+}
+
+TEST(DefaultReductionCapability, RejectsUnsupportedL2TypesAxesAndEmptyDomains) {
+    auto supports = [](auto dtype, int64_t width, bool runtime_axes) {
+        SpineGraphTestBuilder builder("reduce_l2_admission");
+        builder.AddInput("x", { 2, width }, dtype);
+        builder.AddOutput("y", { 2, 1 }, dtype);
+        if (runtime_axes) {
+            builder.AddInput("axes", { 1 }, core::dtype::kInt64);
+        }
+        auto & node = builder.AddNode(
+            "reduce", "ReduceL2",
+            runtime_axes ? std::vector<std::string>{ "x", "axes" } : std::vector<std::string>{ "x" }, { "y" });
+        node.SetSinceVersion(runtime_axes ? 18 : 13);
+        if (!runtime_axes) {
+            node.AddAttribute("axes", std::vector<int64_t>{ -1 });
+        }
+        auto graph = builder.Build();
+        return operator_impl::IsDefaultNodeSupported(node, *graph);
+    };
+    EXPECT_TRUE(supports(core::dtype::kFloat16, 4, false));
+    EXPECT_FALSE(supports(core::dtype::kFloat32, 4, true));
+    EXPECT_FALSE(supports(core::dtype::kFloat32, 0, false));
+    EXPECT_FALSE(supports(core::dtype::kFloat64, 4, false));
+    EXPECT_FALSE(supports(core::dtype::kInt32, 4, false));
 }
 
 TEST(DefaultReductionCapability, DistinguishesLogicalScalarFromUnknownRank) {

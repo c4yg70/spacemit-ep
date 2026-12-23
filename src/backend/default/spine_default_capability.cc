@@ -829,6 +829,7 @@ const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapability
 
         // Reductions & Softmax
         { "ReduceMean",                       { &SupportsReduction }                                    },
+        { "ReduceL2",                         { &SupportsReduction }                                    },
         { "ReduceMax",                        { &SupportsReduction }                                    },
         { "ReduceSum",                        { &SupportsReduction }                                    },
         { "ArgMax",                           { &SupportsArgReduction }                                 },

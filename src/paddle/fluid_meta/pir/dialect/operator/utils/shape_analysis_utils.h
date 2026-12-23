@@ -22,6 +22,7 @@ inline const std::unordered_map<std::string, std::set<std::string>> & GetAllOpOr
         { "pd_op.slice",     { "axes", "decrease_axis", "infer_flags" }               },
         { "pd_op.sum",       { "axis", "keepdim", "dtype" }                           },
         { "pd_op.max",       { "axis", "keepdim" }                                    },
+        { "pd_op.reduce_l2", { "axis", "keepdim" }                                    },
         { "pd_op.min",       { "axis", "keepdim" }                                    },
         { "pd_op.prod",      { "axis", "keepdim", "dtype" }                           },
         { "pd_op.transpose", { "perm" }                                               },

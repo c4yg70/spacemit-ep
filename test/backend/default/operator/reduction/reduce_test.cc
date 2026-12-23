@@ -19,15 +19,19 @@ TEST_P(OperatorReduce, ReducesNonconsecutiveAxesWithoutConfusingSurvivingCoordin
     node.AddAttribute("keepdims", 0);
     std::vector<TensorMap>           frames;
     std::vector<std::vector<double>> references;
-    for (int frame = 0; frame < 2; ++frame) {
-        const int           batch = 2 + frame;
+    for (int frame = 0; frame < 3; ++frame) {
+        const int           batch = 2 + frame % 2;
         std::vector<double> input(batch * 12), expected(3, kind == "ReduceMax" ? -INFINITY : 0);
         for (int n = 0; n < batch; ++n) {
             for (int c = 0; c < 3; ++c) {
                 for (int k = 0; k < 4; ++k) {
                     const double value         = (n * 17 + c * 3 - k * 2 + frame) * 0.25;
                     input[(n * 3 + c) * 4 + k] = value;
-                    expected[c] = kind == "ReduceMax" ? std::max(expected[c], value) : expected[c] + value;
+                    if (kind == "ReduceL2") {
+                        expected[c] = std::hypot(expected[c], value);
+                    } else {
+                        expected[c] = kind == "ReduceMax" ? std::max(expected[c], value) : expected[c] + value;
+                    }
                 }
             }
         }
@@ -39,7 +43,7 @@ TEST_P(OperatorReduce, ReducesNonconsecutiveAxesWithoutConfusingSurvivingCoordin
         frames.push_back({
             { "x", MakeTensor(dtype, { batch, 3, 4 }, input) }
         });
-        references.push_back(expected);
+        references.push_back(Values(MakeTensor(dtype, { 3 }, expected)));
     }
     const auto actual = RunGraphSequence(builder.Build(), frames, initializers, 3);
     for (size_t i = 0; i < actual.size(); ++i) {
@@ -59,14 +63,75 @@ TEST_P(OperatorReduce, KeepsFullReductionAsLogicalScalar) {
                                      { "x", MakeTensor(dtype, { 2, 3 }, { 1, -2, 3, 4, -5, 8 }) }
     },
                                      {});
-    const double expected = kind == "ReduceMax" ? 8 : kind == "ReduceSum" ? 9 : 1.5;
-    ExpectTensorNear(actual.at("y"), dtype, {}, { expected }, 0);
+    const double expected = kind == "ReduceMax" ? 8 :
+                            kind == "ReduceSum" ? 9 :
+                            kind == "ReduceL2"  ? std::sqrt(119.0) :
+                                                  1.5;
+    ExpectTensorNear(actual.at("y"), dtype, {}, Values(MakeTensor(dtype, {}, { expected })), 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(SourceGraphs,
                          OperatorReduce,
-                         ::testing::Combine(::testing::Values("ReduceMean", "ReduceMax", "ReduceSum"),
+                         ::testing::Combine(::testing::Values("ReduceMean", "ReduceMax", "ReduceSum", "ReduceL2"),
                                             ::testing::Values(core::dtype::kFloat32, core::dtype::kFloat16)));
+
+TEST(OperatorReduceL2, TinyHalfSquaresAreAccumulatedInFloat) {
+    GraphBuilder builder("l2_tiny");
+    const auto   dtype = core::dtype::kFloat16;
+    builder.AddInput("x", { 1, 64 }, dtype);
+    builder.AddOutput("y", { 1, 1 }, dtype);
+    auto & node = builder.AddNode("reduce", "ReduceL2", { "x" }, { "y" });
+    node.SetSinceVersion(13);
+    node.AddAttribute("axes", Dims{ -1 });
+    const auto input  = MakeTensor(dtype, { 1, 64 }, std::vector<double>(64, 0x1p-14));
+    const auto actual = RunGraph(builder.Build(),
+                                 {
+                                     { "x", input }
+    },
+                                 {});
+    ExpectTensorNear(actual.at("y"), dtype, { 1, 1 }, { 0x1p-11 }, 0);
+}
+
+TEST(OperatorReduceL2, ChannelAndLastAxisKeepDims) {
+    for (auto dtype : { core::dtype::kFloat16, core::dtype::kFloat32 }) {
+        for (bool last : { false, true }) {
+            GraphBuilder builder("reduce_l2");
+            const Dims   shape  = last ? Dims{ 3, 2 } : Dims{ 1, 2, 1, 3 };
+            const Dims   result = last ? Dims{ 3, 1 } : Dims{ 1, 1, 1, 3 };
+            builder.AddInput("x", shape, dtype);
+            builder.AddOutput("y", result, dtype);
+            TensorMap weights;
+            AddInitializer(builder, weights, "axis", core::dtype::kInt64, { 1 }, { 1 });
+            auto & node = builder.AddNode("l2", "ReduceL2", { "x", "axis" }, { "y" });
+            node.SetSinceVersion(18);
+            const auto input =
+                last ? std::vector<double>{ -300, 400, 0, 0, -3, -4 } : std::vector<double>{ -300, 0, -3, 400, 0, -4 };
+            const auto actual = RunGraph(builder.Build(),
+                                         {
+                                             { "x", MakeTensor(dtype, shape, input) }
+            },
+                                         weights, 4, "reduce");
+            ExpectTensorNear(actual.at("y"), dtype, result, { 500, 0, 5 }, 0);
+        }
+    }
+}
+
+TEST(OperatorReduceL2, NoopEmptyAxesStillTakesAbsoluteValue) {
+    for (auto dtype : { core::dtype::kFloat16, core::dtype::kFloat32 }) {
+        GraphBuilder builder("noop_l2");
+        builder.AddInput("x", { 2 }, dtype);
+        builder.AddOutput("y", { 2 }, dtype);
+        auto & node = builder.AddNode("l2", "ReduceL2", { "x" }, { "y" });
+        node.SetSinceVersion(18);
+        node.AddAttribute("noop_with_empty_axes", 1);
+        const auto actual = RunGraph(builder.Build(),
+                                     {
+                                         { "x", MakeTensor(dtype, { 2 }, { -3, 4 }) }
+        },
+                                     {});
+        ExpectTensorNear(actual.at("y"), dtype, { 2 }, { 3, 4 }, 0);
+    }
+}
 
 TEST(OperatorReduceHalf, MeanDoesNotRoundAnOverflowingPartialSumToHalf) {
     GraphBuilder builder("reduce_half_mean");

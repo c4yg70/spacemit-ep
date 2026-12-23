@@ -308,6 +308,9 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.log_softmax")
     return {{"axis", Kind::kInt32}};
+  if (op_name == "pd_op.reduce_l2")
+    return {{"axis", Kind::kIntArray, true},
+            {"keepdim", Kind::kBool}};
   if (op_name == "pd_op.mean")
     return {{"axis", Kind::kIntArray, true},
             {"keepdim", Kind::kBool}};
@@ -1024,7 +1027,7 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
       op_name == "pd_op.attention" || op_name == "pd_op.swin_attention" ||
       op_name == "pd_op.einsum" || op_name == "pd_op.matmul_integer" ||
       op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.lstm_recurrence" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
-      op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
+      op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" || op_name == "pd_op.reduce_l2" ||
       op_name == "pd_op.deform_conv2d" || op_name == "pd_op.deform_conv2d_mmt4d" ||
       op_name == "pd_op.pad" || op_name == "pd_op.tile" || op_name == "pd_op.grid_sample" ||
       op_name == "pd_op.gather" || op_name == "pd_op.gather_elements" ||
@@ -1393,6 +1396,7 @@ PD_DEFINE_GENERIC_OP(LeakyReluOp, "leaky_relu");
 PD_DEFINE_GENERIC_OP(LogOp, "log");
 PD_DEFINE_GENERIC_OP(Log1pOp, "log1p");
 PD_DEFINE_GENERIC_OP(LogSoftmaxOp, "log_softmax");
+PD_DEFINE_GENERIC_OP(ReduceL2Op, "reduce_l2");
 PD_DEFINE_GENERIC_OP(MeanOp, "mean");
 PD_DEFINE_GENERIC_OP(PadOp, "pad");
 PD_DEFINE_GENERIC_OP(PreluOp, "prelu");
@@ -1560,6 +1564,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LeakyReluOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Log1pOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogSoftmaxOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ReduceL2Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MeanOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::PadOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::PreluOp)
@@ -1715,6 +1720,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(LogOp) \
   X(Log1pOp) \
   X(LogSoftmaxOp) \
+  X(ReduceL2Op) \
   X(MeanOp) \
   X(PadOp) \
   X(PreluOp) \

@@ -188,6 +188,8 @@ void RetainScalarKernels() {
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<_spe_fp16_>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<int8_t>>();
     SPE_REDUCE_NUMERIC_TYPES(RETAIN_NUMERIC_REDUCTIONS, scalar)
+    RETAIN_REDUCTION_OP(scalar, float, spe_reduce_op::ReduceL2)
+    RETAIN_REDUCTION_OP(scalar, _spe_fp16_, spe_reduce_op::ReduceL2)
     SPE_REDUCE_QUANTIZE_INSTANCES(RETAIN_QUANTIZED_REDUCE, scalar)
     RetainKernel<&mlir::speir::spekernel::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>>();
     RetainKernel<&mlir::speir::spekernel::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 6, 6, 2, 2, 1, 1>>();
@@ -599,6 +601,8 @@ void RetainRvvExtensionKernels() {
     RETAIN_COL2IM(rvv, _spe_fp16_, _spe_fp16_)
 
     SPE_REDUCE_NUMERIC_TYPES(RETAIN_NUMERIC_REDUCTIONS, rvv)
+    RETAIN_REDUCTION_OP(rvv, float, spe_reduce_op::ReduceL2)
+    RETAIN_REDUCTION_OP(rvv, _spe_fp16_, spe_reduce_op::ReduceL2)
     SPE_REDUCE_QUANTIZE_INSTANCES(RETAIN_QUANTIZED_REDUCE, rvv)
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rms_norm_nc<float, float>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_rms_norm_nc<float, _spe_fp16_>>();
@@ -1172,6 +1176,9 @@ int SpeKernelBinaryOpId(std::string_view semantic) {
 int SpeKernelReduceOpId(std::string_view semantic) {
     if (semantic == "pd_op.sum") {
         return static_cast<int>(spe_reduce_op::ReduceSum);
+    }
+    if (semantic == "pd_op.reduce_l2") {
+        return static_cast<int>(spe_reduce_op::ReduceL2);
     }
     if (semantic == "pd_op.mean") {
         return static_cast<int>(spe_reduce_op::ReduceMean);
@@ -3018,8 +3025,12 @@ constexpr bool IsNumericKernelDType(int dtype) {
 namespace {
 SpeKernelNs SelectNumericReduction(SpeKernelTarget target, int input, int output, int op) {
     const auto kind = static_cast<spe_reduce_op>(op);
-    if (kind != spe_reduce_op::ReduceSum && kind != spe_reduce_op::ReduceMean && kind != spe_reduce_op::ReduceMin &&
-        kind != spe_reduce_op::ReduceMax) {
+    if (kind == spe_reduce_op::ReduceL2) {
+        if (input != DType(SpeKernelDType::kFloat16) && input != DType(SpeKernelDType::kFloat32)) {
+            throw std::invalid_argument("L2 reduction requires F16 or F32");
+        }
+    } else if (kind != spe_reduce_op::ReduceSum && kind != spe_reduce_op::ReduceMean &&
+               kind != spe_reduce_op::ReduceMin && kind != spe_reduce_op::ReduceMax) {
         throw std::invalid_argument("unsupported numeric reduction op");
     }
     if (input != output || !IsNumericKernelDType(input)) {

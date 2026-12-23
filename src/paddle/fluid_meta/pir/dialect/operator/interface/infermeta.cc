@@ -430,7 +430,8 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         return make_single(out);
     }
 
-    if ((name == "pd_op.mean" || name == "pd_op.sum" || name == "pd_op.max" || name == "pd_op.min") &&
+    if ((name == "pd_op.mean" || name == "pd_op.sum" || name == "pd_op.max" || name == "pd_op.min" ||
+         name == "pd_op.reduce_l2") &&
         inputs.size() >= 1) {
         const auto parameter = ViewParameter(inputs, attrs, "axis");
         if (!parameter && inputs.size() > 1 && inputs[1])

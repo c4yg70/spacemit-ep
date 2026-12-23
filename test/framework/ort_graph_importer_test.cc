@@ -542,7 +542,7 @@ TEST_F(OrtGraphImportTest, StandaloneGluNodesJoinMatMulPartition) {
                                                       reinterpret_cast<const OrtNode *>(ge) }));
 }
 
-TEST_F(OrtGraphImportTest, Opset13ReduceSumAdmittedInGetCapabilityAcrossBackends) {
+TEST_F(OrtGraphImportTest, ReductionsWithInitializerAxesAdmittedInGetCapabilityAcrossBackends) {
     auto *        x      = Value("x", { 2, 4 });
     auto *        w      = Value("w", { 4, 4 });
     auto *        mm_out = Value("mm_out", { 2, 4 });
@@ -557,9 +557,7 @@ TEST_F(OrtGraphImportTest, Opset13ReduceSumAdmittedInGetCapabilityAcrossBackends
     mm->op             = "MatMul";
     mm->name           = "mm";
     auto * reduce      = Node(1, { mm_out, axes }, { y });
-    reduce->op         = "ReduceSum";
-    reduce->name       = "reduce_sum";
-    reduce->version    = 13;
+    reduce->name       = "reduce";
 
     OrtEpApi ep_api{};
     ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
@@ -568,17 +566,22 @@ TEST_F(OrtGraphImportTest, Opset13ReduceSumAdmittedInGetCapabilityAcrossBackends
         claimed.insert(claimed.end(), selected, selected + count);
         return nullptr;
     };
-    for (const auto * backend : { "default", "tile_compiler" }) {
-        SCOPED_TRACE(backend);
-        SpaceMITExecutionProviderInfo info({
-            { "SPACEMIT_EP_IMPL_BACKEND", backend }
-        });
-        SpacemitEp                    provider(api, ep_api, info);
-        std::vector<const OrtNode *>  claimed;
-        CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
-                                        reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
-        EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(mm),
-                                                          reinterpret_cast<const OrtNode *>(reduce) }));
+    for (const auto * op : { "ReduceSum", "ReduceL2" }) {
+        SCOPED_TRACE(op);
+        reduce->op      = op;
+        reduce->version = reduce->op == "ReduceSum" ? 13 : 18;
+        for (const auto * backend : { "default", "tile_compiler" }) {
+            SCOPED_TRACE(backend);
+            SpaceMITExecutionProviderInfo info({
+                { "SPACEMIT_EP_IMPL_BACKEND", backend }
+            });
+            SpacemitEp                    provider(api, ep_api, info);
+            std::vector<const OrtNode *>  claimed;
+            CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                            reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+            EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(mm),
+                                                              reinterpret_cast<const OrtNode *>(reduce) }));
+        }
     }
 }
 
