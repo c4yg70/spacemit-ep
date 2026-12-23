@@ -11,12 +11,24 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
+  approve:
+    name: Approve build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    environment: build-approval
+    steps:
+      - name: Record approval
+        shell: bash
+        run: echo "Build approved for $GITHUB_EVENT_NAME ($GITHUB_SHA)"
+
   build:
     name: Build EP (${{ matrix.platform }})
+    needs: approve
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
