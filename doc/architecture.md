@@ -12,7 +12,7 @@ TileCompiler 将 PIR 编译成目标代码。EPC 默认用 TileCompiler 生成 b
 | 产物 | 职责 | 源码入口 |
 | --- | --- | --- |
 | `libonnxruntime_ep_spacemit.so` | ORT 插件，负责设备注册、图导入、分区和后端执行器装配。 | [EP 构建目标](../src/CMakeLists.txt) |
-| `libspacemit_core.so` | 公共内存分配、SpeRT、kernel artifacts 和整算子运行时。EP、生成代码和 EPC runtime 共用此 DSO。 | [core 构建目标](../src/spine_kernel_ext/CMakeLists.txt) |
+| `libspacemit_core.so` | 链接外部 SpeRT，提供 kernel artifacts 和整算子运行时。EP、生成代码和 EPC runtime 共用此 DSO。 | [core 构建目标](../src/spine_kernel_ext/CMakeLists.txt) |
 | `epc_cli` | 通过 ORT 和所选编译后端将完整的静态模型导出为 EPC bundle。 | [EPC 编译工具](../tools/epc_cli/) |
 | `libspacemit_epc_runtime.so` | 独立加载和执行 EPC bundle。运行依赖为 core 和系统库，面向 C、C++ 及 `spacemit_epc` Python 包。 | [EPC runtime 构建目标](../src/epc_runtime/CMakeLists.txt) |
 
@@ -235,7 +235,7 @@ PassManager 借用一个 `PirGraphContext`，从中读取输入、常量和最�
 专化校验完成后，`ConstantBindings` 按原登记顺序保留仍有读者或作为图输出的源，记录直接读取值和
 `cf.yield` 的内外值对应关系，解除无用数据绑定。Tile 的源索引、数量与宿主 Init 地址数组共用此清单。
 Forward 通过常量区槽位访问准备结果，EPC 文件沿用相同偏移。
-Default 在共享流程上启用自己的 QDQ 模式和符合布局约束的原地 ConvAdd。
+Default 在共享流程上启用自己的 QDQ 模式和 ConvAdd 融合。
 TileCompiler 按目标能力与资源条件选择专化和生成代码。静态几何不足时，相关专化规则跳过候选。
 Default 更新运行形状时复用已编译的 PIR 和布局关系。
 [Default 前端入口](../src/paddle/frontend/frontend_optimize.cc) ·
@@ -250,9 +250,9 @@ Default 更新运行形状时复用已编译的 PIR 和布局关系。
 | 生命周期 | 持有者和内容 | 何时更新 |
 | --- | --- | --- |
 | 分区 | 前向模板、诊断来源、常量和推形依赖。 | `DoCompile` 建立一次，最后一个副本销毁后释放。 |
-| 执行器 | 私有 PIR、布局与别名、稳定的 `BufferRecord` 和 Item。 | 编译时实例化，推形或重绑失败后从模板恢复。 |
-| 一个输入签名 | `ShapePlan` 记录具体类型、布局、偏移、动态 padding、可执行 Item 的整组 dispatch、内存位置和工作区需求。 | 未命中时生成或覆盖。命中时恢复。 |
-| 一个副本的物理存储 | `RuntimeMemoryPlan` 管理中间块，执行器另持有共享工作区。 | 所有签名复用。切换时按需增减块数、扩充容量。 |
+| 执行器 | 私有 PIR、布局与别名、执行分层、固定的 `BufferRecord` / Item 与规划拓扑。 | 编译时实例化，推形或重绑失败后从模板恢复。静态分区首绑后释放规划暂存态。 |
+| 一个输入签名 | `ShapePlan` 记录具体类型、布局、偏移、动态 padding、可执行 Item 的整组 dispatch、统一 Arena 相对偏移 `Placement` 及逻辑工作区峰值。 | 未命中时生成或覆盖。命中时恢复。 |
+| 一个副本的物理存储 | `RuntimeMemoryPlan` 持有单块高水位连续物理 Arena，统一承载中间张量与各算子工作区。 | 所有签名复用，只增不减；静态精确分配，动态首次精确、二次起 1.25× 几何扩容。 |
 | 一次调用 | 从 ORT 借用的 I/O 地址、依赖这些地址的别名、当前 worker 的上下文和临时区。 | 每次 `Predict` 重新绑定，使用到同步执行结束。 |
 
 ### 首次编译与执行
@@ -265,13 +265,37 @@ Default 更新运行形状时复用已编译的 PIR 和布局关系。
 2. 每个副本从模板映射位置参数、常量、操作和输出，保留非语义来源信息，独立创建 Item、
    物化必要的输出并分析布局。计划切换会写回 PIR 类型和 padding，不能跨副本共享这些可变状态。
 3. 输入形状固定且无运行时推形值依赖时，在编译回调内直接使用声明规格调用 `PrepareShape`。
-   否则在绑定真实输入后按签名准备。两者共用 `kBound` 推形、布局解析、输出规格、初次派发和几何调度，
-   分配各副本自己的前向中间块和最大工作区。静态分区从首帧起直接校验规格并重绑地址。
+   否则在绑定真实输入后按签名准备。两者共用 `kBound` 推形、稠密布局解析、输出规格、初次派发和几何调度，
+   收集全部可执行项的 `WorkspaceBytes()` 后，将中间激活与各算子工作区统一规划到副本自己的单块物理 Arena。
+   静态分区随后释放规划暂存态，从首帧起直接校验规格并重绑地址。
 4. ORT 绑定输出后，`Predict` 校验端口容量和重叠关系，更新外部别名，启动 SpeRT。
-   同一个 Item 的 worker 共同执行该项，完成同步后才进入下一项，因此相邻 Item 可以复用工作区。
+   同一来源、映射和地址的重复输出只写一次。下一次调用重新判断是否需要复制。
 
 [执行器实现](../src/backend/default/spine_default_graph_executor.cc) ·
 [Item 注册](../src/backend/default/operator_manager.cc) · [Item 绑定](../src/backend/default/operator_item.cc)
+
+### 前向执行分层
+
+每个副本在确定别名后，按最终 PIR 的直接依赖构建 `ExecutionStages()`。每层保存可执行 Item 的
+`OperatorAt` 下标。执行器按深度优先顺序处理分支，尽量缩短生产者与消费者之间的执行距离。
+
+- 没有前驱算子的根节点各自成组。图输入和已准备好的常量不算前驱算子。
+- 每个算子单独收集因它完成而刚好就绪的直接后继。只有全部输入都已就绪的后继才能入组。
+  同组保留 PIR 相对顺序，依次深入各自的分支。共享祖先、后继或存储空间都不足以合组。
+- 纯别名操作保留直接依赖关系，自身不占执行层。例如两个算子分别读取同一个零拷贝 Split 的不同结果，
+  可在 Split 就绪时合组。零拷贝 Concat 仍需等所有输入就绪才放行消费者。需要实际复制的操作正常执行。
+
+例如 R 分叉为 `A1 → A2 → A3` 和 `B1 → B2 → B3`，末端由 Add 汇合。若 A 分支在 PIR 中靠前，
+执行序列为 `[[R], [A1, B1], [A2], [A3], [B2], [B3], [Add]]`。只有 A1 与 B1 共享直接前驱 R。
+
+所有 worker 在同一次 launch 中按相同顺序逐项执行。上例多 worker 执行时只在 6 处层间调用
+`context->sync()`，末层由 `future.sync()` 等待完成。单 worker 省去层间同步。
+算子内部的协作屏障保持原样。某个 Item 抛出异常时，各 worker 仍完成同层其余独立 Item，
+以便所有参与者按相同顺序进入内部屏障。执行器在出错层结束时停止，等待 launch 完成后传播首个异常。
+
+多 worker 下，同层各 Item 共享同一个执行 epoch，各算子工作区作为 `[stage, stage + 1)` 区间与中间张量共同参与单 Arena 排布，
+可错峰复用已失效激活空间及活跃张量间的空洞；单 worker（`workers == 1`）不改 `ExecutionStages()` 顺序，按展平执行序分配细粒度
+`[op_seq, op_seq + 1)` 生命周期，使同层兄弟得以复用过期激活与工作区。
 
 ### 动态形状缓存
 
@@ -300,8 +324,8 @@ Default 更新运行形状时复用已编译的 PIR 和布局关系。
 
 容量大于 1 时，活动计划的张量元数据和 dispatch 分别由稳定的 `BufferRecord` 与 `OperatorItem` 承载。
 切出时 `SaveShape` 移走布局和元素步长，保存 PIR 类型及 `paddings`、`pads`，
-`SwapDispatch` 将对象所有权移入槽中。切回时执行相反操作。各槽有独立的 dispatch 对象，
-共用常量、物理中间块和工作区。
+`SwapDispatch` 将对象所有权移入槽中。切回时执行相反操作。各槽有独立的 dispatch 对象与统一 `Placement`，
+共用常量和单块高水位物理 Arena（历史命中无需重新规划或重新申请物理 Arena）。
 
 动态推形、派发或恢复失败时，`ResetCompiledState` 清空当前副本的私有计划、命中计数和输出元数据。
 下一次从分区前向模板重建，沿用已准备的常量，不影响其他副本。
@@ -331,26 +355,31 @@ Prepare 中创建本地状态，通过既有 Forward 接口传入运行数据。
 
 ### 内存所有者与物化
 
-`TensorLayoutPlan` 在编译时建立所有者、别名和 slice 关系。运行时用具体 shape 解析对应物理范围，
-按从最早写入者到最后读者的生命周期合并 owner 的内存需求。多个逻辑视图可以共享 owner，
+`TensorLayoutPlan` 在编译时建立所有者、别名和 slice 关系。每组的半开生命周期为
+`[最早写入层, 最后实际读写层 + 1)`，最后一次读取所在层内的写入不能提前复用该组存储。
+运行时用具体 shape 解析对应物理范围。多个逻辑视图可以共享 owner，
 符合条件的写入组也可直接使用单个调用方输出缓冲区。
 
 - Split 和 Concat 仅在规范化首轴或末轴上引入新的共享存储。Split 计算继承源 pitch 的偏移视图，
   Concat 在 producer 执行前把它们的输出安排到彼此不重叠的目标 slice。
-- Reshape 的 view 证明检查物理块和末轴连续性。原地 ConvAdd 要求 residual 的精确映射，
-  同时保护仍存活的旧值与外部输出，符号维的占位值不足以证明可复用。
+- Reshape 的 view 证明检查物理块和末轴连续性，符号维的占位值不足以证明可复用。
 - 别名准入按操作提交。遇到冲突的目标、不可移动的输入或常量、无法证明的重叠时，保留物化路径。
   不相交的通道 slice 可具有相交的外接地址跨度，规划器按逻辑写入区域证明其互斥。
-- `RuntimeMemoryPlan::Build` 按布局组顺序记录 owner 的实际跨度和半开生命周期，
-  计算逻辑块大小和相对偏移。`Apply` 在绑定前核对数量、跨度及生命周期，按需扩容或释放物理块，
-  用当前基址写回各 owner，零长度项写空指针，随后重新解析内部别名。
-- 运行期缓冲区按 owner 分配和复用。每次调用更新边界端口和预先记录的外部依赖视图，
-  并在 launch 前校验 I/O 与执行器分配容量的关系。
+- `RuntimeMemoryPlan::Analyze` 在实例化期一次性将激活与逐算子工作区的半开生命周期做端点坐标压缩并切分互斥时间分区，
+  构建持久空间 $O(N)$（构建时间 $O(N \log N)$）的扁平 `Topology`。`BuildFromTopology` 逐分区独立求解：全局冲突项贴底放置，
+  依次评估 `Stable-Begin`、`Reverse-End` 扫描线（含尾部空洞收缩）及常规分区（≤1024 项）的 `Largest-First`、局部坐标 `Pressure-First`、
+  `BestFit`、`Area-First`，命中理论同时存活下界即早退。
+- `ApplyFromTopology` 绑定前校验拓扑身份、owner 数量与各槽位字节，高水位足够时直接复用既有 Arena 重绑且不重新申请物理内存；
+  需要扩容时先释放旧块再申请新块避免双倍占峰（静态精确分配；动态首次精确、二次起尝试 1.25× 几何扩容并在分配失败时回退精确需求），
+  用当前基址写回各 owner 与逐 Item 工作区指针，零长度项及零工作区严格写空指针，随后动态重绑内部别名。静态分区完成首次绑定后释放规划态与 `Placement`。
+- 运行期缓冲区按统一 Arena 分配和复用。动态 `PrepareForRun` 在读取 shape 输入与可能扩容前先校验在场输入不重叠旧 Arena 与常量，
+  `Predict` 在 launch 前校验 I/O 与统一 Arena（含高水位尾部与工作区）及常量的重叠关系并重绑外部别名。
 
-`TemporaryBytes()` 和 `TemporaryBlockBytes()` 给出活动计划的逻辑块需求，物理块可能保留更大容量。
-`WorkspaceBytes()` 在执行器上给出已保留的工作区容量，在 Item 上给出该项当前的需求。
-这些值都不能单独代表进程 RSS。增加缓存容量主要增加每个签名的元数据和 dispatch 状态，
-实际常驻内存还受请求顺序、块扩容和并发副本数影响。
+`TemporaryBytes()` 给出活动计划的统一 Arena 逻辑峰值（已含中间激活与合池后的工作区），
+`ArenaCapacityBytes()` 给出当前副本保留的高水位请求容量，
+`WorkspaceBytes()` 在执行器上给出活动计划的最大并发对齐工作区需求（在 Item 上给出该项原始需求）。
+注意不可将 `TemporaryBytes()` 与 `WorkspaceBytes()` 相加，两者均不能单独代表进程 RSS。
+增加缓存容量主要增加每个签名的元数据和 dispatch 状态，实际常驻内存还受请求顺序、高水位扩容和并发副本数影响。
 
 [内存布局计划](../src/backend/default/tensor_layout_plan.cc) ·
 [位置构建与应用](../src/backend/default/runtime_memory_plan.cc) ·
@@ -419,7 +448,7 @@ Python 装载方式及运维参数见[配置参考](configuration_reference.md)�
 
 ## 运行时基础设施与内核
 
-- `libspacemit_core.so` 统一承载 SpeRT、SHA-256、profiling 与标准/扩展内核。
+- `libspacemit_core.so` 动态链接外部 `libspert.so.1`，承载 SHA-256、profiling 与标准/扩展内核。
   EP 内部从 [core.h](../src/core/core.h) 引入 SpeRT 公共接口与编译 ABI。
   独立 SDK 客户端直接包含 `spert.hpp`。普通存储用 `spert::Alloc(bytes)`，
   设备内存用 `spert::Alloc(bytes, spert::kMemMMZ)`，两者均用 `spert::Free(ptr)` 释放。
@@ -430,8 +459,7 @@ Python 装载方式及运维参数见[配置参考](configuration_reference.md)�
   `SpineExecutorOptions` 不再接受外部 allocator。EPC 权重默认只读映射，选择复制时使用 SpeRT。
   [线程缓冲区](../src/core/core.cc) 继续用线程本地的对齐分配，仅按需扩容。
   [core 依赖边界](tile_compiler/spine_epc_runtime.md#1-the-core-layer)
-- `spine_utils` 提供引擎侧环境解析、路径、ONNX 属性和 NPY 工具。生命周期内存规划器
-  `spacemit::storage` 的源码位于 `src/core/spine_memory_planner.*`，由引擎工具库编译并依赖 Abseil。
+- `spine_utils` 提供引擎侧环境解析、路径、ONNX 属性和 NPY 工具。
   [工具库构建](../src/utils/CMakeLists.txt) · [编译 kit](../cmake/spine_ccpkg.cmake)
 - 算子 dispatch 和 TileCompiler 根据架构、VLEN、dtype、布局及可用资源选择内核。
   编译 kit 通过 `target.txt` 描述目标机器与 kernel capabilities，并携带 core 与公共头。

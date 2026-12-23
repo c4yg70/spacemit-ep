@@ -917,6 +917,36 @@ void spe_conv2d_dw_nc(const T* const* input_rows,   // 行表：每逻辑窗行�
 
 ---
 
+## spe_conv2d_gdw_nc（kernel-ext，行表分组深度卷积）
+
+`spe_conv2d_gdw_nc` 面向通道倍增 `mult ∈ {2, 4}` 的分组深度卷积（`group == C_in`，`C_out == C_in * mult`），复用与 `spe_conv2d_dw_nc_common` 相同的 20 参数运行时几何行表 ABI（详见 [OKF 分组深度卷积说明](../okf-helper/references/nn.md#spe_conv2d_gdw_nc--spe_conv2d_gdw_pack_weight)）。
+
+### 接口定义
+
+```cpp
+// src/spine_kernel_ext/inc/spe_kernel_ext.h（mlir::speir::spekernel_ext::{scalar,rvv}）
+template <typename T, size_t nb, size_t mult, size_t epilogue_type>
+void spe_conv2d_gdw_nc(const T* const* input_rows,
+                       void* weight, void* out,
+                       int64_t input_row_count,
+                       int64_t valid_w_begin, int64_t valid_w_end,
+                       int64_t iw_stride, int64_t cin,
+                       int64_t oh, int64_t ow,
+                       int64_t oh_stride, int64_t ow_stride,
+                       int64_t kh, int64_t kw,
+                       int64_t sh, int64_t sw,
+                       int64_t dh, int64_t dw,
+                       void* epilogue, void* pad);
+```
+
+### 输入契约与 ir::Call
+
+- 权重块布局为 `[KH, KW, mult, nb]`，每采样点跨度为 `mult * nb`，块内输入通道数 `cin <= nb`（对应写入 `cin * mult` 个连续交错输出通道 `cc * mult + m`）。
+- 导出组合：FP32 `nb ∈ {16, 32}`、FP16/INT8 `nb ∈ {16, 32, 64}` × `mult ∈ {2, 4}`（FP32/FP16 使用 `ADD_BIAS_MINMAXCLIP`，INT8 使用 `ADD_BIAS_MINMAXCLIP_REQUANT`）。
+- `LowerGdwConv` 装配 20 个读参数，模板属性为 `{name_space=spekernel_ext, dtype, nb, mult, epilogue_type}`；`kernel_abi.cc` 经 `SelectGdwNc` 选择 `scalar` 或 `rvv` 命名空间。
+
+---
+
 ## spe_conv2d_dw_nc（kernel-ext，旧版 v1）
 
 > **旧版兼容接口**。编译器路径已全部迁移到 v2 行表 ABI（见上节），本内核及其
@@ -1241,6 +1271,24 @@ for b in [0, nc):
 
 ---
 
+## spe_conv2d_gdw_pack_weight（kernel-ext）
+
+### 接口定义
+
+```cpp
+// src/spine_kernel_ext/inc/spe_kernel_ext.h（mlir::speir::spekernel_ext::scalar）
+template <typename T>
+void spe_conv2d_gdw_pack_weight(void* weight,   // [ic * mult, 1, kh, kw]（1D 时 kh = 1）
+                                void* packed,   // [nc, kh, kw, mult, nb]
+                                int64_t ic, int64_t kh, int64_t kw,
+                                int64_t nb, int64_t multiplier);
+```
+
+- 将分组深度卷积权重 `[IC*M, 1, KH, KW]` 重排为 `[NC, KH, KW, M, NB]`（`NC = ceil(IC / NB)`，`M ∈ {2, 4}`，输入通道尾块补零）。
+- `LowerConv2dGdwPackWeight`（仅 `module_init` 路径）装配 7 个运行时参数 `[weight, packed, ic, kh, kw, nb, mult]`，属性 `{name_space=spekernel_ext, dtype}`，由 `SelectGdwPackWeight` 固定选择 `scalar` 命名空间。
+
+---
+
 <a id="spe_memcpy2d"></a>
 ## spe_memcpy2d（scalar / rvv）
 
@@ -1326,7 +1374,7 @@ for i in [0, size):
 - 代码生成渲染 `reads`，将参数化一元运算的配置渲染为 `mlir::speir::SpineTemp(mlir::speir::MakeSpineUnaryConfig(op, minimum, maximum, alpha, beta, precision_mode))`。
   按值构造的临时量经转发引用物化并取指针，纯右值的生命周期覆盖包含内核调用的完整表达式。
   `spe_unary` 的配置参数是 `void*`，需要非 const 指针。最后一个实参指定该调用点请求的实现。
-  **量化（i8→i8）调用点传 1，其余均传 0**，原因见下文。
+  **量化（i8→i8）调用点传 1，浮点 `GeluErf` 缺省传 1（QuickGelu，设 `SPACEMIT_EP_DISABLE_QUICK_GELU=1` 时传 0），其余浮点调用点传 0**，原因见下文。
   ```cpp
   spe_unary<T, T, spe_unary_op::Sigmoid>(in, in_offset, sizeof(T), out, out_offset, sizeof(T), size, nullptr)
   // clip:
@@ -1347,12 +1395,11 @@ for i in [0, size):
 - **量化整数算子**（sigmoid / swish / gelu）先在库中对每个 int8 编码值按算子自身的逐元素多项式求值一次，构造 256 项表，再按编码值聚集查表。
   因此 i8→i8 调用点使用 `1` 和 `0` 的结果**逐位相同**，内层循环每个 VLEN 的向量指令从约 45 条降至约 7 条。
   TileCompiler 对这些量化调用点传入 `1`，避免回到逐元素路径。实测占比见该次评估的运行记录。
-- **f16/f32 算子**通过 `precision_mode` 在两种**不同的近似**间选择（如高精度或低精度 exp）。
-  两种实现不等价，因此非量化调用点必须保持 0。代码生成只渲染 lowering 提供的值，不按算子名单判断。
-  哪些调用点传 1 由 `LowerElementwise` 决定（见 `tile_op_strategy.h` 中的 `kSpeUnaryTableMode`）。
+- **f16/f32 算子**通过 `precision_mode` 在两种**不同的近似**间选择（如 QuickGelu 与精确 `GeluErf`）。
+  除浮点 `GeluErf`（`approximate="none"`）缺省选择模式 `1`（QuickGelu）且可通过 `SPACEMIT_EP_DISABLE_QUICK_GELU=1` 切回模式 `0`（精确 `GeluErf`）外，其余非量化调用点保持 `0`。代码生成只渲染 lowering 提供的值，不按算子名单判断。
+  哪些调用点传 1 由 `LowerElementwise` 决定（见 `tile_op_strategy.h` 中的 `kSpeUnaryTableMode` 与 `kSpeUnaryQuickGeluMode`）。
 
-浮点 `GeluErf` 必须显式传入模式 0 配置。
-RVV 内核在配置为空时默认使用模式 1，会选择 QuickGELU（`x*sigmoid(1.702*x)`），改变模型的激活函数。
+浮点 `GeluErf` 总是显式传入配置：缺省模式为 `1`（QuickGelu，`x * sigmoid(1.702 * x)`），设置 `SPACEMIT_EP_DISABLE_QUICK_GELU=1` 时显式传入模式 `0`（精确 `GeluErf`）。
 `approximate="tanh"` 仍选择 GeluTanh，该内核忽略配置。CodeGen 只生成请求的模式，不决定数值策略。
 
 HardSigmoid/HardSwish 的 f16/f32 产物已列入标准 `spekernel` 产物表，两者都使用 `parameters.HardSigmoid.alpha/beta`。
@@ -1397,8 +1444,7 @@ Sigmoid 浮点实现忽略配置，lowering 传 nullptr 占位。
    扩展**标量**实现不饱和，double→f16 存储直接得到 ±Inf，与第三方标量一致。这是同一算子在标量和 RVV 实现间已知的尾部差异。
 
 **QuickGelu 说明**。
-α≠1 时（QuickGelu α=1.702），第三方复用 swish 内核（`spe_unary_inner_kernel.h:1486`），但 Tile lowering 不生成 quickgelu（`tile_op_strategy.cc` 的一元枚举无此项），不在本次接入范围。
-其 ulp 语义与 α=1 的 swish 不同，今后接入时需单独评估。
+α≠1 时（QuickGelu α=1.702），RVV 内核复用 swish 实现（`spe_unary_inner_kernel.h` 中的 `_spe_unary_f32f32_quickgelu` / `_spe_unary_f16f16_quickgelu`），浮点 `GeluErf` 经 `precision_mode = 1` 缺省启用（设 `SPACEMIT_EP_DISABLE_QUICK_GELU=1` 回退至精确 `GeluErf`）。
 
 ---
 

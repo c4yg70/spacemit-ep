@@ -2,6 +2,53 @@
 
 > **已移除弃用内核（2026-08-30）。** 内核库和编译器 ABI 已删除 v1 稠密整帧窗口内核 `spe_conv2d_dw_nc`、`spe_pool2d_avg_nc`、`spe_pool2d_max_nc` 及运行时形状变体 `spe_pool2d_{avg,max}_nc_common`。窗口算子现在只使用 v2 行表内核（`spe_conv2d_dw_nc`、`spe_pool2d_{avg,max}_nc`）。下文涉及已移除内核的章节仅保留作历史记录，其中的数据已不能代表编译器当前生成的调用。
 
+<a id="rvv-int8-im2col-pad"></a>
+
+## RVV INT8 im2col 边界填充（2026-12-21）
+
+在 K3 单个计算工作线程（1.8 GHz）上对比 `88c2af09d` 和 `555f7531` 的 RVV 实现。
+原版的 7×1 INT8 边界分支出现 `vlse8.v` 零步长加载。修改后用 `vmv.v.x` 在通道循环外广播一次，按每轮实际 VL 存储。
+两版都用 GCC 15.2（工具链 1.2.4）和 Release 参数。实测时仅替换 im2col 目标文件并重新链接，原版核心库的 `.text` 摘要与原归档相同。
+
+`spacemit_spekernel_ext_perf_test` 直接编入 RVV 源文件。复测时在两个版本各自的构建树中执行
+`cmake --build build/rv64/Release --target spacemit_spekernel_ext_perf_test`（配置时开启 `SPACEMIT_EP_BUILD_BENCHMARKS`）。
+将各自的测试程序命名为 `bench`，与对应的 `libspacemit_core.so*` 放入板端任务目录的 `before/` 和 `after/`，在同一个独占任务中运行以下脚本。
+
+```sh
+set -e
+export SPERT_BACKEND=spacemit-k3
+for i in 0 1 2 3; do
+    order="before after"
+    if [ "$((i % 2))" = 1 ]; then order="after before"; fi
+    for v in $order; do
+        LD_LIBRARY_PATH="$PWD/$v" "$v/bench" --benchmark_filter='^rvv/spe_im2col_.*s[12]/i8' \
+            --benchmark_min_time=0.02s --benchmark_out="$v-$i.json" --benchmark_out_format=json
+    done
+done
+```
+
+每批在共享缓冲区调用 1,000 次。Google Benchmark 自动选择批次数，每个进程每种窗口输出一个 `kernel_ns`（批内总耗时除以总调用次数）。
+按 JSON 中的 `name` 对齐 8 份文件，每版对四个进程的结果取中位数并换算为微秒。
+变化列为四轮 `100 × (after_i / before_i − 1)` 的中位数，末列为最小值和最大值。正值表示变慢。小幅变化仅描述本次样本。
+
+| 窗口 | 步幅 | 原版 (µs) | 修改后 (µs) | 耗时变化 | 四轮范围 |
+|---|---:|---:|---:|---:|---:|
+| 1×1 | 1 | 3.288 | 3.209 | -2.42% | -2.59% 至 -2.20% |
+| 1×1 | 2 | 10.354 | 9.479 | -8.43% | -8.55% 至 -8.35% |
+| 3×3 | 1 | 33.958 | 33.039 | -2.67% | -2.77% 至 -2.61% |
+| 3×3 | 2 | 8.464 | 8.678 | +2.52% | +2.24% 至 +2.62% |
+| 5×5 | 1 | 16.700 | 15.147 | -9.32% | -9.47% 至 -9.27% |
+| 5×5 | 2 | 5.123 | 4.603 | -10.17% | -10.42% 至 -10.09% |
+| 7×7 | 2 | 22.254 | 21.548 | -3.11% | -3.34% 至 -2.80% |
+| 1×3 | 1 | 11.140 | 11.389 | +2.24% | +1.79% 至 +2.39% |
+| 3×1 | 1 | 15.074 | 14.952 | -0.81% | -0.90% 至 -0.74% |
+| 1×7 | 1 | 12.521 | 12.581 | +0.57% | -0.04% 至 +0.78% |
+| 7×1 | 1 | 456.857 | 44.277 | -90.31% | -90.33% 至 -90.26% |
+
+7×1 的输入和输出窗口网格均为 16×16，通道数为 75，顶部和左侧各填充一个位置。
+本次每份 JSON 有 11 个不同的 RVV 条目。下文 2026-09-06 的表格在同一可执行文件中比较 scalar 和 RVV，重复次数与最短计时也不同，不能直接作为本次基线。
+诊断方法见 [RVV INT8 填充的零步长加载](../experience/kernel/rvv-int8-pad-broadcast.md)。
+
 <a id="rvv-reduction-matrix"></a>
 
 ## RVV 归约测试矩阵

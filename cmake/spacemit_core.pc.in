@@ -9,5 +9,6 @@ includedir=${prefix}/@SPACEMIT_EP_INSTALL_INCLUDEDIR@
 Name: spacemit_core
 Description: SpacemiT Core Kernels and Runtime
 Version: @SPACEMIT_EP_VERSION@
+Requires: spine-runtime
 Libs: -L${libdir} -lspacemit_core
 Cflags: -I${includedir}

@@ -366,11 +366,23 @@ OperationTilePlan BuildOperationTilePlan(const ::pir::Operation & op,
         strategy_space.channel_alignment = channel_alignment;
     } else if (op.HasAttribute("nb") && op.name() != "pd_op.matmul_mmt4d") {
         const auto nb_attr = op.attribute("nb");
-        const int64_t nb   = nb_attr.isa<::pir::Int32Attribute>()
+        int64_t    nb      = nb_attr.isa<::pir::Int32Attribute>()
                                  ? static_cast<int64_t>(nb_attr.dyn_cast<::pir::Int32Attribute>().data())
                                  : (nb_attr.isa<::pir::Int64Attribute>()
                                         ? nb_attr.dyn_cast<::pir::Int64Attribute>().data()
                                         : 0);
+        if (op.name() == "pd_op.conv2d_gdw" && op.HasAttribute("multiplier")) {
+            const auto    m_attr = op.attribute("multiplier");
+            const int64_t mult   = m_attr.isa<::pir::Int32Attribute>()
+                                       ? static_cast<int64_t>(m_attr.dyn_cast<::pir::Int32Attribute>().data())
+                                       : (m_attr.isa<::pir::Int64Attribute>()
+                                              ? m_attr.dyn_cast<::pir::Int64Attribute>().data()
+                                              : 1);
+            PADDLE_ENFORCE_GT(mult, 0, ::common::errors::InvalidArgument("conv2d_gdw multiplier must be positive"));
+            PADDLE_ENFORCE_LE(nb, std::numeric_limits<int64_t>::max() / mult,
+                              ::common::errors::InvalidArgument("conv2d_gdw channel alignment overflows int64"));
+            nb *= mult;
+        }
         strategy_space.channel_alignment = std::max<int64_t>(1, nb);
     }
     plan.channel_alignment = strategy_space.channel_alignment;

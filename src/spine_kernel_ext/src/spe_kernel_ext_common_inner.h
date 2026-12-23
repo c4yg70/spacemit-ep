@@ -46,6 +46,47 @@ template <typename T> T * Row(void * base, int64_t offset, int64_t stride, int64
     return reinterpret_cast<T *>(static_cast<uint8_t *>(base) + offset + row * stride);
 }
 
+template <typename T> const T * ConstRow(const void * base, int64_t offset, int64_t stride, int64_t row) {
+    return reinterpret_cast<const T *>(static_cast<const uint8_t *>(base) + offset + row * stride);
+}
+
+inline bool ValidateNaryGeometry(const void * const * inputs,
+                                 const int64_t *      in_offsets,
+                                 const int64_t *      in_strides,
+                                 const int64_t *      in_rows,
+                                 const int64_t *      in_cols,
+                                 int64_t              num_inputs,
+                                 void *               out,
+                                 int64_t              out_rows,
+                                 int64_t              out_cols) {
+    if (num_inputs <= 0 || !inputs || !in_offsets || !in_strides || !in_rows || !in_cols) {
+        throw std::invalid_argument("invalid n-ary pointwise arguments");
+    }
+    if (out_rows < 0 || out_cols < 0) {
+        throw std::invalid_argument("negative pointwise extent");
+    }
+    for (int64_t k = 0; k < num_inputs; ++k) {
+        if (in_rows[k] < 0 || in_cols[k] < 0) {
+            throw std::invalid_argument("negative pointwise extent");
+        }
+        if ((in_rows[k] != out_rows && in_rows[k] != 1) || (in_cols[k] != out_cols && in_cols[k] != 1)) {
+            throw std::invalid_argument("incompatible pointwise broadcast");
+        }
+    }
+    if (out_rows == 0 || out_cols == 0) {
+        return false;
+    }
+    if (!out) {
+        throw std::invalid_argument("null n-ary pointwise output buffer");
+    }
+    for (int64_t k = 0; k < num_inputs; ++k) {
+        if (!inputs[k]) {
+            throw std::invalid_argument("null n-ary pointwise input buffer");
+        }
+    }
+    return true;
+}
+
 }  // namespace mlir::speir::spekernel_ext::pointwise_detail
 
 namespace mlir::speir::spekernel_ext {
@@ -806,3 +847,27 @@ inline int64_t DepthwiseNextTapChange(int64_t bound, int64_t k, int64_t owi, int
     VISIT(TYPE, EPILOGUE, 32)                                 \
     VISIT(TYPE, EPILOGUE, 64)                                 \
     VISIT(TYPE, EPILOGUE, 128)
+
+// Grouped depthwise (multiplier in {2, 4}) exports a single runtime-geometry
+// ABI across FP32 (NB 16/32), FP16 (NB 16/32/64), and INT8 (NB 16/32/64).
+#define SPE_GDW_FP32_INSTANCES(VISIT)                      \
+    VISIT(float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 16, 2) \
+    VISIT(float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 16, 4) \
+    VISIT(float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 32, 2) \
+    VISIT(float, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 32, 4)
+
+#define SPE_GDW_FP16_INSTANCES(VISIT)                           \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 16, 2) \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 16, 4) \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 32, 2) \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 32, 4) \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 64, 2) \
+    VISIT(_spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP, 64, 4)
+
+#define SPE_GDW_INT8_INSTANCES(VISIT)                               \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 16, 2) \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 16, 4) \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 32, 2) \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 32, 4) \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 64, 2) \
+    VISIT(int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT, 64, 4)

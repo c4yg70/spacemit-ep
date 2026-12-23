@@ -11,6 +11,10 @@
 
 namespace pir {
 
+// For a validated permutation, will lowering move just one axis without
+// involving the innermost axis?
+bool IsSingleOuterAxisMove(const std::vector<int64_t> & perm);
+
 // Shared by the semantic frontend and TileCompiler specialization. Rewrites
 // one transpose, updates external output handles, and erases the original op.
 void RewriteTranspose(Builder & builder, Operation * transpose, std::vector<Value> * outputs);

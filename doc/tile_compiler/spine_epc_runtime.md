@@ -14,7 +14,7 @@ ONNX 默认使用 CPU，传入 `--spacemit` 可启用 SpacemiT EP。ImageNet 每
 
 ## 1. Core 层
 
-运行时链接 `libspacemit_core.so` 和 libdl，私有依赖仅含头文件的 `nlohmann/json` 解析部署包。
+运行时链接 `libspacemit_core.so`、外部 `libspert.so.1` 和 libdl，私有依赖仅含头文件的 `nlohmann/json` 解析部署包。
 JSON 库不进入 Core。
 两端共享的模块位于 `src/core/`，通过 whole-archive 将静态 PIC 归档 `spacemit_core_common` 整体链接到核心库。
 
@@ -28,20 +28,19 @@ JSON 库不进入 Core。
 | `include/spacemit_ep_core.h` | `spacemit::core` | 公开的 `SpineTensorDesc`、DLPack 类型和数据类型宽度及键值辅助函数 |
 
 NPY 张量转储使用 `src/utils/cnpy.{h,cc}`，由图处理库链接的 `spine_utils` 提供，不属于独立 Core 或其 JIT 工具包。
-基于 Abseil 的内存规划器位于 `src/core/spine_memory_planner.{h,cc}`，属于 `spacemit::storage` 命名空间，仍编入引擎的 `spine_utils` 归档，不进入独立运行时或其 JIT 工具包。
 
 该层通过自动检查限制依赖范围。
 
-* 允许依赖 C/C++ 标准库、pthread/rt/atomic/dl、fmt 及 `spine-runtime` 中的 `spert_objs`。
+* 允许依赖 C/C++ 标准库、pthread/rt/atomic/dl、fmt 及 外部 `libspert.so.1`。
 * 禁止依赖 onnxruntime、absl、Paddle、onnx/protobuf 和 glog/gflags。
 
-审查边界时，检查 `src/core/` 内运行时核心代码是否引入禁止项或仅供引擎使用的规划器头文件。
+审查边界时，检查 `src/core/` 内运行时核心代码是否引入禁止项。
 使用 `nm -D -C` 查看 `libspacemit_core.so` 定义及引用的动态符号。
 `-C` 可还原 C++ 名称，便于识别 `absl::` 等命名空间。
 
 ### 1.1 内存分配与所有权
 
-分配器由 SpeRT 提供。SDK 客户端包含 `spert.hpp` 并链接 `libspacemit_core.so`。
+分配器由 SpeRT 提供。SDK 客户端包含外部开发包的 `spert.hpp` 并链接 `-lspert`。
 重新构建时，将 `spacemit::core::Alloc` 和 `spacemit::core::Free` 分别替换为 `spert::Alloc(bytes, kind)` 和 `spert::Free(ptr)`。
 EP 张量头文件不再定义分配器、内存种类或对齐常量。主机内存分配使用 `spert_abi.h` 中的 `SPINE_CACHE_LINE` 对齐（64 字节）。
 
@@ -209,8 +208,8 @@ CMake 根据 `VERSION_NUMBER` 推导共享库版本及 SONAME。
 同一发行版提供 `libspacemit_epc_runtime`、`libspacemit_core` 和 EP。
 Schema、生成代码、注册表及 SDK 各自独立编号。
 
-`libspacemit_epc_runtime.so` 通过 SONAME 依赖 `libspacemit_core.so`，并依赖 libc/libstdc++/libdl。
-部署设备必须能解析该 SONAME，部署包不内置核心库。
+`libspacemit_epc_runtime.so` 通过 SONAME 依赖 `libspacemit_core.so` 和 `libspert.so.1`，并依赖 libc/libstdc++/libdl。
+部署设备必须能解析这两个 SONAME，部署包不内置核心库。
 
 运行时**不检查**核心库版本。清单中的 `ep_version` 和 `kernel_caps` 仅供人工比对，不影响执行。
 部署时使用的核心库若与生成部署包时的版本不同，数值结果可能在没有提示的情况下发生变化。这是已知并接受的限制。
@@ -365,7 +364,7 @@ SPERT_STACK_BYTES=131072 epc_model_runner --model bundle-dir \
 
 `spacemit_epc` 在当前进程加载并执行已有的 EPC 部署包。
 它以 `spacemit-epc` 单独发布，与 ORT 集成包 `onnxruntime-ep-spacemit` 分开。
-要求 Python >= 3.9 和 NumPy >= 1.21，Python 模块旁附带匹配的 `libspacemit_epc_runtime.so.<ep-major>` 和 `libspacemit_core.so.<ep-major>`。
+要求 Python >= 3.9 和 NumPy >= 1.21，Python 模块旁附带匹配的 `libspacemit_epc_runtime.so.<ep-major>` 和 `libspacemit_core.so.<ep-major>`。SpeRT 由系统或外部安装提供。
 打包时根据 EP 版本推导后缀，适配器加载 wheel 内唯一的运行时。推理无需导入 Python ORT，也无需 EP DSO、编译器或 ccpkg。
 该平台 wheel 要求兼容的 Linux 架构及系统 C/C++ 运行时，不保证 manylinux 可移植性。部署包须匹配当前后端。
 混合进程仍遵守原生 SONAME 解析规则。

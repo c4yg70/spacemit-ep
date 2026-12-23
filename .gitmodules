@@ -1,10 +1,6 @@
 [submodule "thirdparty/spine-kernel"]
 	path = thirdparty/spine-kernel
 	url = https://gitlab.dc.com:8443/ai/Kernels/spine-kernel.git
-	branch = dev/jdsk-v1.0
-[submodule "thirdparty/spine-runtime"]
-	path = thirdparty/spine-runtime
-	url = https://gitlab.dc.com:8443/ai/Arch/spine-runtime
 	branch = main
 [submodule "thirdparty/spine-mlir"]
 	path = thirdparty/spine-mlir

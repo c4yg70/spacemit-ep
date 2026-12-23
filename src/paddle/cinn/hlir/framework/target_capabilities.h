@@ -134,10 +134,10 @@ InnerTile DecideInnerTileMMT4D(const TargetCapabilities & caps, ::pir::Operation
 
 // Both targets check HP eligibility against the final Add encoding and input channel count.
 // Both keep the fused Add with an FP32 epilogue when HP is ineligible.
-std::optional<InnerTile> DecideConvInplaceAddTile(const TargetCapabilities & caps,
-                                                  int64_t                    input_channels,
-                                                  bool                       hp_scale_safe,
-                                                  bool                       disable_float16_epilogue);
+std::optional<InnerTile> DecideConvAddTile(const TargetCapabilities & caps,
+                                           int64_t                    input_channels,
+                                           bool                       hp_scale_safe,
+                                           bool                       disable_float16_epilogue);
 
 /// Direct-convolution Stage-5 algorithm support. Tile and storage width are
 /// selected together so the residency check uses the same dtype as the op.
@@ -190,6 +190,13 @@ InnerTileNC DecideInnerTileDepthwise(const TargetCapabilities & caps, ::pir::Ope
 bool SupportsDepthwiseKernel(const TargetCapabilities & caps, ::pir::Operation * op, int64_t channels,
                               const std::vector<int64_t> & kernel, const std::vector<int64_t> & strides,
                               const std::vector<int64_t> & dilations);
+
+/// Grouped depthwise (M in {2, 4}) packs select an input-channel block within
+/// the target's GDW capacity (FP32 max 32, FP16/INT8 max 64 on K3; max 16 on K1).
+InnerTileNC DecideInnerTileGdw(const TargetCapabilities & caps, ::pir::Operation * op, int64_t input_channels);
+bool SupportsGdwKernel(const TargetCapabilities & caps, ::pir::Operation * op, int64_t input_channels,
+                       int64_t multiplier, const std::vector<int64_t> & kernel,
+                       const std::vector<int64_t> & strides, const std::vector<int64_t> & dilations);
 
 /// Freeze a capacity-bounded NC column block using the shared Softmax /
 /// LogSoftmax float workspace contract for both budget analysis and lower.

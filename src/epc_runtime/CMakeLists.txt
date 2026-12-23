@@ -1,10 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 # SPDX-License-Identifier: MIT
 #
-# The standalone model runtime. Its entire non-libc dependency set is
-# libspacemit_core.so plus libdl -- no onnxruntime, no EP. That is a build-level
-# contract, not a preference: a target that quietly gained either would make the
-# "runs without ORT" claim untestable.
+# The standalone model runtime links core, external SpeRT and libdl. Keep ONNX
+# Runtime and the EP out of its dependency closure.
 set(TARGET_NAME spine_epc_runtime)
 
 add_library(

@@ -4,6 +4,7 @@
 
 #include "framework/spine_graph.h"
 #include "paddle/common/conv_transpose_geometry.h"
+#include "paddle/common/deform_conv_geometry.h"
 #include "paddle/phi_meta/common/scalar.h"
 
 #include <cstdint>
@@ -108,6 +109,20 @@ bool ResolveDepthToSpace(const ::spacemit::framework::NodeAttributes & attrs,
 bool ResolveDepthToSpace(const ::spacemit::framework::SpineNode & node, DepthToSpaceConfig * config = nullptr);
 
 // Elementwise operators
+bool ResolveGlu(const ::spacemit::framework::SpineNode & node);
+bool ResolveRound(const ::spacemit::framework::SpineNode & node);
+bool ResolveSign(const ::spacemit::framework::SpineNode & node);
+bool ResolveMish(const ::spacemit::framework::SpineNode & node);
+bool ResolveShrink(const ::spacemit::framework::SpineNode & node,
+                   float *                                  bias  = nullptr,
+                   float *                                  lambd = nullptr);
+bool ResolveThresholdedRelu(const ::spacemit::framework::SpineNode & node, float * alpha = nullptr);
+bool ResolveExpm1(const ::spacemit::framework::SpineNode & node);
+bool ResolveLog1p(const ::spacemit::framework::SpineNode & node);
+bool IsNaryElementwiseOp(const std::string & op_type);
+bool ResolveNaryElementwise(const ::spacemit::framework::SpineNode & node);
+bool ResolveMod(const ::spacemit::framework::SpineNode & node, int64_t * fmod = nullptr);
+bool ResolveBitShift(const ::spacemit::framework::SpineNode & node, std::string * direction = nullptr);
 bool IsBitwiseOp(const std::string & op_type);
 bool ResolveBitwise(const ::spacemit::framework::SpineNode & node);
 bool IsCompareOp(const std::string & op_type);
@@ -115,6 +130,10 @@ bool ResolveCompare(const ::spacemit::framework::SpineNode & node);
 bool IsLogicalOp(const std::string & op_type);
 bool ResolveLogical(const ::spacemit::framework::SpineNode & node);
 bool ResolveWhere(const ::spacemit::framework::SpineNode & node);
+
+bool ResolveDeformConv(const ::spacemit::framework::SpineNode & node,
+                       const ::spacemit::framework::SpineGraph & graph,
+                       ::common::DeformConvGeometry * geometry = nullptr);
 
 // GridSample
 

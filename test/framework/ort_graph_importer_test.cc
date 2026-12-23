@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
+#include <cmath>
+#include <cstdlib>
+#include <optional>
+
 #include <gtest/gtest.h>
 
 #include "frontend/onnxruntime/ort_graph_importer.h"
@@ -231,6 +235,28 @@ class OrtGraphImportTest : public testing::Test {
         return raw;
     }
 
+    void ExpectSingleNodeAdmissionAcrossBackends(const ImportNode * node) {
+        OrtEpApi ep_api{};
+        ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                      size_t count,
+                                                      const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+            auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+            claimed.insert(claimed.end(), selected, selected + count);
+            return nullptr;
+        };
+        for (const auto * backend : { "default", "tile_compiler" }) {
+            SCOPED_TRACE(backend);
+            SpaceMITExecutionProviderInfo info({
+                { "SPACEMIT_EP_IMPL_BACKEND", backend }
+            });
+            SpacemitEp                    provider(api, ep_api, info);
+            std::vector<const OrtNode *>  claimed;
+            CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                            reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+            EXPECT_EQ(claimed, std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(node) });
+        }
+    }
+
     frontend::OrtGraphImportResult Import() {
         frontend::OrtGraphImportResult result;
         CheckApi(frontend::OrtGraphImporter::Import(api, *reinterpret_cast<const OrtGraph *>(&graph), result));
@@ -247,24 +273,32 @@ TEST_F(OrtGraphImportTest, UnionAdmissionDoesNotDependOnSelectedBackend) {
     auto * equal  = Node(0, { x, y }, { result });
     equal->op     = "Equal";
     equal->name   = "equal";
-    OrtEpApi ep_api{};
-    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
-                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
-        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
-        claimed.insert(claimed.end(), selected, selected + count);
+    ExpectSingleNodeAdmissionAcrossBackends(equal);
+}
+
+TEST_F(OrtGraphImportTest, DeformConvUsesDefaultAdmissionAcrossBackends) {
+    api.Graph_GetOperatorSets = [](const OrtGraph *, const char ** domains, int64_t * versions,
+                                   size_t) noexcept -> OrtStatus * {
+        domains[0]  = "";
+        versions[0] = 22;
         return nullptr;
     };
-    for (const auto * backend : { "default", "tile_compiler" }) {
-        SCOPED_TRACE(backend);
-        SpaceMITExecutionProviderInfo info({
-            { "SPACEMIT_EP_IMPL_BACKEND", backend }
-        });
-        SpacemitEp                    provider(api, ep_api, info);
-        std::vector<const OrtNode *>  claimed;
-        CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
-                                        reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
-        EXPECT_EQ(claimed, std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(equal) });
-    }
+    auto *      x      = Value("x", { 1, 1, 2, 2 });
+    auto *      w      = Value("w", { 1, 1, 1, 1 });
+    auto *      offset = Value("offset", { 1, 2, 2, 2 });
+    auto *      y      = Value("y", { 1, 1, 2, 2 });
+    const float weight = 1.f;
+    TypedInitializer(*w, { 1, 1, 1, 1 }, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &weight, sizeof(weight), true);
+    graph.inputs       = { x, offset };
+    graph.initializers = { w };
+    graph.outputs      = { y };
+    auto * conv        = Node(0, { x, w, offset }, { y });
+    conv->op           = "DeformConv";
+    conv->name         = "deform";
+    conv->version      = 22;
+
+    // TileCompiler rejects this node at Compile, after the common partitioning step.
+    ExpectSingleNodeAdmissionAcrossBackends(conv);
 }
 
 TEST_F(OrtGraphImportTest, DefaultUnsupportedNodesFallBackInGetCapability) {
@@ -471,6 +505,41 @@ TEST_F(OrtGraphImportTest, UnsupportedOnnxDtypeFallsBackCleanlyInGetCapability) 
                                         reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
         EXPECT_TRUE(claimed.empty());
     }
+}
+
+TEST_F(OrtGraphImportTest, StandaloneGluNodesJoinMatMulPartition) {
+    auto * x      = Value("x", { 2, 4 });
+    auto * w      = Value("w", { 4, 7 });
+    auto * b      = Value("b", { 2, 7 });
+    auto * a      = Value("a", { 2, 7 });
+    auto * s      = Value("s", { 2, 7 });
+    auto * y      = Value("y", { 2, 7 });
+    graph.inputs  = { x, w, b };
+    graph.outputs = { y };
+    auto * mm     = Node(0, { x, w }, { a });
+    mm->op        = "MatMul";
+    auto * swi    = Node(1, { a, b }, { s });
+    swi->op       = "SwiGLU";
+    swi->version  = 28;
+    auto * ge     = Node(2, { s, b }, { y });
+    ge->op        = "GeGLU";
+    ge->version   = 29;
+
+    OrtEpApi ep_api{};
+    ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo * support, const OrtNode * const * selected,
+                                                  size_t count, const OrtNodeFusionOptions *) noexcept -> OrtStatus * {
+        auto & claimed = *reinterpret_cast<std::vector<const OrtNode *> *>(support);
+        claimed.insert(claimed.end(), selected, selected + count);
+        return nullptr;
+    };
+    SpaceMITExecutionProviderInfo info;
+    SpacemitEp                    provider(api, ep_api, info);
+    std::vector<const OrtNode *>  claimed;
+    CheckApi(provider.GetCapability(&provider, reinterpret_cast<const OrtGraph *>(&graph),
+                                    reinterpret_cast<OrtEpGraphSupportInfo *>(&claimed)));
+    EXPECT_EQ(claimed, (std::vector<const OrtNode *>{ reinterpret_cast<const OrtNode *>(mm),
+                                                      reinterpret_cast<const OrtNode *>(swi),
+                                                      reinterpret_cast<const OrtNode *>(ge) }));
 }
 
 TEST_F(OrtGraphImportTest, Opset13ReduceSumAdmittedInGetCapabilityAcrossBackends) {
@@ -1054,6 +1123,103 @@ TEST_F(OrtGraphImportTest, ImplicitDependenciesCannotProduceAnIncompletePartitio
     // Until the engine represents capture edges, claiming even the adjacent
     // ordinary node could introduce a cycle across an ORT control-flow node.
     EXPECT_EQ(imported.unsupported_nodes.size(), 2U);
+}
+
+TEST_F(OrtGraphImportTest, DisableQuickGeluPlumbingViaEnvAndProviderOption) {
+    struct ScopedEnv {
+        const char *               name;
+        std::optional<std::string> previous;
+
+        ScopedEnv(const char * n, const char * v) : name(n) {
+            if (const char * old = std::getenv(n)) {
+                previous = old;
+            }
+            if (v) {
+                setenv(n, v, 1);
+            } else {
+                unsetenv(n);
+            }
+        }
+
+        ~ScopedEnv() {
+            if (previous) {
+                setenv(name, previous->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    };
+
+    constexpr auto key  = "SPACEMIT_EP_DISABLE_QUICK_GELU";
+    auto *         x    = Value("x", { 1, 4 });
+    auto *         y    = Value("y", { 1, 4 });
+    graph.inputs        = { x };
+    graph.outputs       = { y };
+    auto * gelu         = Node(0, { x }, { y });
+    gelu->op            = "Gelu";
+    gelu->name          = "gelu_node";
+    const auto * source = reinterpret_cast<const OrtGraph *>(&graph);
+    OrtEpApi     ep_api{};
+    ImportNode   fused;
+    fused.name              = "gelu_unit";
+    fused.inputs            = { x };
+    fused.outputs           = { y };
+    const auto * fused_node = reinterpret_cast<const OrtNode *>(&fused);
+
+    const std::vector<float> input_vals{ -1.0f, 1.0f, 2.0f, -2.0f };
+    const auto               run_with = [&](const char * env_val, std::unordered_map<std::string, std::string> opts) {
+        ScopedEnv env(key, env_val);
+        opts["SPACEMIT_EP_IMPL_BACKEND"]     = "default";
+        opts["SPACEMIT_EP_INTRA_THREAD_NUM"] = "1";
+        SpaceMITExecutionProviderInfo info(opts);
+        SpacemitEp                    provider(api, ep_api, info);
+        OrtNodeComputeInfo *          handle = nullptr;
+        CheckApi(provider.Compile(&provider, &source, &fused_node, 1, &handle, nullptr));
+        EXPECT_NE(handle, nullptr);
+        void * state = nullptr;
+        CheckApi(handle->CreateState(handle, nullptr, &state));
+        auto &             executors = static_cast<SpacemitEp::NodeFunctionState *>(state)->subgraphs_executors;
+        auto &             executor = *executors.at(0);
+        int64_t            dims[]   = { 1, 4 };
+        std::vector<float> in_buf   = input_vals;
+        std::vector<float> out_buf(4, 0.0f);
+        auto in_t = ::spacemit::core::MakeTensor(in_buf.data(), ::spacemit::core::dtype::kFloat32, 2, dims);
+        auto out_t = ::spacemit::core::MakeTensor(out_buf.data(), ::spacemit::core::dtype::kFloat32, 2, dims);
+        executor.BindInputs({ &in_t });
+        executor.PrepareForRun();
+        executor.BindOutputs({ &out_t });
+        EXPECT_TRUE(executor.Predict().ok());
+        handle->ReleaseState(handle, state);
+        provider.ReleaseNodeComputeInfos(&provider, &handle, 1);
+        return out_buf;
+    };
+
+    const auto check_mode = [&](const std::vector<float> & actual, bool expect_quick) {
+        for (size_t i = 0; i < input_vals.size(); ++i) {
+            const float v     = input_vals[i];
+            const float quick = static_cast<float>(v / (1.0 + std::exp(-1.702 * v)));
+            const float exact = static_cast<float>(0.5 * v * (1.0 + std::erf(v / std::sqrt(2.0))));
+            EXPECT_NEAR(actual[i], expect_quick ? quick : exact, 2e-5f) << "i=" << i;
+            EXPECT_GT(std::abs(actual[i] - (expect_quick ? exact : quick)), 3e-3f) << "i=" << i;
+        }
+    };
+
+    // Default (unset env, empty PO) -> QuickGelu
+    check_mode(run_with(nullptr, {}), true);
+    // Env var "1" -> exact GeluErf
+    check_mode(run_with("1", {}), false);
+    // Provider option "1" -> exact GeluErf
+    check_mode(run_with(nullptr,
+                        {
+                            { key, "1" }
+    }),
+               false);
+    // Provider option "0" overrides env var "1" -> QuickGelu
+    check_mode(run_with("1",
+                        {
+                            { key, "0" }
+    }),
+               true);
 }
 
 }  // namespace

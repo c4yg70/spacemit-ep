@@ -36,18 +36,32 @@
     CMAKE_TLS_VERIFY: 0
   script:
     - set -euo pipefail
-    - git submodule sync -- thirdparty/spine-kernel thirdparty/spine-runtime
-    - git submodule update --init thirdparty/spine-kernel thirdparty/spine-runtime
-    - git submodule sync --recursive thirdparty/spine-runtime
-    - git submodule update --init --recursive thirdparty/spine-runtime
+    - git submodule sync -- thirdparty/spine-kernel
+    - git submodule update --init thirdparty/spine-kernel
     - |
-      if ! bash scripts/build.sh "$BUILD_PLATFORM" "$BUILD_TYPE" >build.log 2>&1; then
+      if ! bash scripts/build.sh "$BUILD_PLATFORM" "$BUILD_TYPE" -DSPACEMIT_EP_DEPS_SOURCE=NEXUS >build.log 2>&1; then
         echo "===== last 200 lines of build.log ====="
         tail -n 200 build.log
         exit 1
       fi
     - |
       if [ -d "build/${BUILD_ARCH_DIR}/${BUILD_TYPE}/installed" ]; then
+        sdk="build/${BUILD_ARCH_DIR}/${BUILD_TYPE}/installed"
+        LC_ALL=C readelf -d "$sdk/lib/libspacemit_core.so" | grep -F 'Shared library: [libspert.so.1]'
+        python3 - "$sdk" <<'PY'
+      from pathlib import Path
+      import sys
+      from zipfile import ZipFile
+
+      sdk = Path(sys.argv[1])
+      files = list(sdk.rglob("*"))
+      for wheel in (sdk / "python").glob("*.whl"):
+          with ZipFile(wheel) as archive:
+              files.extend(Path(name) for name in archive.namelist())
+      for path in files:
+          if path.name.startswith(("libspert.so", "spert.h", "spert_")):
+              sys.exit(f"Unexpected bundled SpeRT file: {path}")
+      PY
         echo "${BUILD_PLATFORM} build successful"
         tail -n 80 build.log
       else
@@ -97,15 +111,16 @@ build-riscv64:
     CMAKE_TLS_VERIFY: 0
   script:
     - set -euo pipefail
-    - git submodule sync -- thirdparty/spine-kernel thirdparty/spine-runtime
-    - git submodule update --init thirdparty/spine-kernel thirdparty/spine-runtime
-    - git submodule sync --recursive thirdparty/spine-runtime
-    - git submodule update --init --recursive thirdparty/spine-runtime
-    - bash scripts/build.sh riscv64 "$BUILD_TYPE" 2>&1 | tee build.log
+    - git submodule sync -- thirdparty/spine-kernel
+    - git submodule update --init thirdparty/spine-kernel
+    - bash scripts/build.sh riscv64 "$BUILD_TYPE" -DSPACEMIT_EP_DEPS_SOURCE=NEXUS 2>&1 | tee build.log
     - |
       if [ -d "build/rv64/Release/installed" ]; then
         echo "riscv64 build successful"
         cp -r build/rv64/Release/installed ${SHARE_INSTALL_DIR}/build-riscv64
+        # QEMU has no system SpeRT. Keep the test dependency outside the SDK.
+        mkdir -p "${SHARE_INSTALL_DIR}/spert-riscv64"
+        cp -L build/rv64/Release/_deps/spine_runtime_sdk-src/lib/libspert.so.1 "${SHARE_INSTALL_DIR}/spert-riscv64/"
         cp "build/rv64/$BUILD_TYPE/test/backend/default/spacemit_ep_test_backend_default" "${SHARE_INSTALL_DIR}/build-riscv64/bin/"
         ORT_SDK_DIR="${ONNXRUNTIME_INSTALL_DIR:-$(sed -n 's/^ONNXRUNTIME_INSTALL_DIR:[^=]*=//p' "build/rv64/$BUILD_TYPE/CMakeCache.txt" | tail -n 1)}"
         cp -r "$ORT_SDK_DIR" "${SHARE_INSTALL_DIR}/build-riscv64/onnxruntime"
@@ -148,7 +163,7 @@ test-riscv64:
   script:
     - set -euo pipefail
     - mkdir -p "$LOG_DIR"
-    - export LD_LIBRARY_PATH="${SHARE_INSTALL_DIR}/build-riscv64/lib:${SHARE_INSTALL_DIR}/build-riscv64/onnxruntime/lib:${LD_LIBRARY_PATH:-}"
+    - export LD_LIBRARY_PATH="${SHARE_INSTALL_DIR}/spert-riscv64:${SHARE_INSTALL_DIR}/build-riscv64/lib:${SHARE_INSTALL_DIR}/build-riscv64/onnxruntime/lib:${LD_LIBRARY_PATH:-}"
     - SPACEMIT_EP_TEST="${SHARE_INSTALL_DIR}/build-riscv64/bin/spacemit_ep_test_backend_default"
     - test -x "$SPACEMIT_EP_TEST"
     - |
@@ -276,13 +291,13 @@ release-riscv64-linux:
     - set -euo pipefail
     - git fetch --all --tags
     - git checkout "$BUILD_COMMIT"
-    - git submodule sync -- thirdparty/spine-kernel thirdparty/spine-runtime
-    - git submodule update --init thirdparty/spine-kernel thirdparty/spine-runtime
-    - git submodule sync --recursive thirdparty/spine-runtime
-    - git submodule update --init --recursive thirdparty/spine-runtime
+    # Older release tags may have additional required submodules.
+    - &release_submodules |
+      git submodule sync --recursive -- . ':(exclude)thirdparty/spine-mlir'
+      git submodule update --init --recursive -- . ':(exclude)thirdparty/spine-mlir'
     - rm -rf release
     - |
-      if ! bash scripts/release-build-spacemit-ort.sh riscv64 Release --release >build.log 2>&1; then
+      if ! bash scripts/release-build-spacemit-ort.sh riscv64 Release --release -DSPACEMIT_EP_DEPS_SOURCE=NEXUS >build.log 2>&1; then
         echo "===== last 200 lines of build.log ====="
         tail -n 200 build.log
         exit 1
@@ -342,13 +357,10 @@ release-riscv64-ohos:
     - set -euo pipefail
     - git fetch --all --tags
     - git checkout "$BUILD_COMMIT"
-    - git submodule sync -- thirdparty/spine-kernel thirdparty/spine-runtime
-    - git submodule update --init thirdparty/spine-kernel thirdparty/spine-runtime
-    - git submodule sync --recursive thirdparty/spine-runtime
-    - git submodule update --init --recursive thirdparty/spine-runtime
+    - *release_submodules
     - rm -rf release
     - |
-      if ! bash scripts/release-build-spacemit-ort.sh riscv64.ohos Release --release >build.log 2>&1; then
+      if ! bash scripts/release-build-spacemit-ort.sh riscv64.ohos Release --release -DSPACEMIT_EP_DEPS_SOURCE=NEXUS >build.log 2>&1; then
         echo "===== last 200 lines of build.log ====="
         tail -n 200 build.log
         exit 1
@@ -387,13 +399,10 @@ release-x86_64-linux:
     - set -euo pipefail
     - git fetch --all --tags
     - git checkout "$BUILD_COMMIT"
-    - git submodule sync -- thirdparty/spine-kernel thirdparty/spine-runtime
-    - git submodule update --init thirdparty/spine-kernel thirdparty/spine-runtime
-    - git submodule sync --recursive thirdparty/spine-runtime
-    - git submodule update --init --recursive thirdparty/spine-runtime
+    - *release_submodules
     - rm -rf release
     - |
-      if ! bash scripts/release-build-spacemit-ort.sh x86_64 Release >build.log 2>&1; then
+      if ! bash scripts/release-build-spacemit-ort.sh x86_64 Release -DSPACEMIT_EP_DEPS_SOURCE=NEXUS >build.log 2>&1; then
         echo "===== last 200 lines of build.log ====="
         tail -n 200 build.log
         exit 1

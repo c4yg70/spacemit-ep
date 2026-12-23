@@ -347,6 +347,60 @@ spe_permute<sizeof(float)>(in, 0, in_stride, out, 0, out_stride,
 
 ## 扩展 NN 算子
 
+### `spe_deform_im2col_pack_2d`
+
+- 状态（Status）为 `stable`，适用于下列已注册的分块。
+- 作用域（Scope）为 `spekernel_ext`，语义分类为 nn。
+
+#### 架构（Arch）
+
+`scalar` 和 `rvv` 均实例化 `<_spe_fp16_, 16, 8>`、`<_spe_fp16_, 8, 8>`、`<float, 8, 8>`。
+`SelectSpeDeformIm2colPack2dNs` 检查类型、块型、RVV 能力和通道数。`C % KB != 0` 时选择 scalar。
+
+#### 模板参数（Template）
+
+T 是特征、偏移和打包值的存储类型。MB 是每次调用覆盖的最大输出像素数。KB 是归约轴的块宽。
+
+#### 接口（API）
+
+```cpp
+template <typename T, int MB, int KB>
+void spe_deform_im2col_pack_2d(const T * image, const T * offsets, const DeformPack2D & geometry,
+                              int64_t first_pixel, int64_t rows, T * packed_a);
+```
+
+`restricted`。单张图的两个输入均按 HWC 寻址，通道连续，首地址满足 T 的对齐。
+`x_h_bytes, x_w_bytes, offset_h_bytes, offset_w_bytes` 是各自的空间字节间距。
+输入形状为 [IH,IW,C]、[OH,OW,2·KH·KW]。first_pixel 是输出图内的线性像素序号。
+调用方保证范围有效且 0 < rows ≤ MB。输出由调用方独占，不能与输入重叠。
+容量至少为 ceil(K/KB)·MB·KB 个 T，K=KH·KW·C。核内无需另行分配暂存或传入 epilogue。
+
+#### 参考语义（ref）
+
+对位置 (oy,ox)、核点 t=ky·KW+kx，采样坐标为
+(oy·sh−pad_top+ky·dh+dy, ox·sw−pad_left+kx·dw+dx)，dy、dx 取自通道 2t、2t+1。
+越界邻点贡献零，保留有效邻点的原权重。以 FP32 双线性插值后转成 T。
+令 k=t·C+c，结果写至 A[k/KB,r,k%KB]，r 是块内行号。M 和 K 尾部清零。
+
+#### 示例（example）
+
+```cpp
+// Two FP32 pixels, 1x1 kernel, eight channels, zero displacement.
+using namespace mlir::speir::spekernel_ext;
+float x[16]{}, delta[4]{}, a[64]{};
+const DeformPack2D g{1, 2, 8, 2, 1, 1, 1, 1, 1, 1, 0, 0, 64, 32, 16, 8};
+scalar::spe_deform_im2col_pack_2d<float, 8, 8>(x, delta, g, 0, 2, a);
+```
+
+#### 性能说明与已知陷阱
+
+同一个 A 块供整个 N 维复用。只允许在全 K 末尾补零，不能在每个核点的通道末尾单独补齐。
+偏移值单位为像素，负坐标使用 floor。FP16 存储会在矩阵乘前发生舍入。
+
+#### 证据
+
+已核对声明、显式实例、选择器和 Default 调用方。单元测试覆盖带行距的输入、边界采样、尾部和输出保护区。
+
 ### `spe_im2col_2d_nc`
 
 - 状态（Status）：已列出的 RVV 几何/dtype 组合为 `stable`
@@ -648,6 +702,56 @@ MaxPool 对每个输出行分类，在完全有效的连续列区间内沿用已
 
 scalar 参考实现和 RVV 特化均与独立的朴素实现逐点比较，覆盖稠密行、W 轴跨步行、环形行布局、空行、计入或排除填充、-inf 输入、通道尾块，以及步幅 2 或膨胀率 2 的几何配置。
 TileCompiler 的端到端测试（DDR 整帧、行缓冲和 TCM 直连三种暂存方式）在 K3 实测通过。
+
+### `spe_conv2d_gdw_nc` / `spe_conv2d_gdw_pack_weight`
+
+- 状态（Status）：已列出组合的 scalar 参考实现和 RVV 特化为 `stable`（K3 实测 `spacemit_spekernel_ext_gdw_unit_test` 5/5、TileCompiler AOT EPC 4/4 及 FastVLM 512 FP16 端到端验证通过）。
+- 作用域（Scope）：`spekernel_ext`。
+- 适用于 `group == C_in` 且 `C_out == C_in * mult`（`mult ∈ {2, 4}`，逻辑权重 `[C_in * mult, 1, KH, KW]`）的二维及升维一维分组 depthwise 卷积。
+
+#### 模板参数（Template）
+
+```cpp
+template <typename T, size_t nb, size_t mult, size_t epilogue_type>
+void spe_conv2d_gdw_nc(const T *const *input_rows, void *weight, void *out,
+                       int64_t input_row_count,
+                       int64_t valid_w_begin, int64_t valid_w_end,
+                       int64_t iw_stride, int64_t cin,
+                       int64_t oh, int64_t ow,
+                       int64_t oh_stride, int64_t ow_stride,
+                       int64_t kh, int64_t kw,
+                       int64_t sh, int64_t sw,
+                       int64_t dh, int64_t dw,
+                       void *epilogue, void *pad);
+
+template <typename T>
+void spe_conv2d_gdw_pack_weight(void *weight, void *packed,
+                                int64_t ic, int64_t kh, int64_t kw,
+                                int64_t nb, int64_t multiplier);
+```
+
+- 导出集合（scalar 与 rvv 各 16 个计算实例，共 32 个）：
+  - `float`：`nb ∈ {16, 32}` × `mult ∈ {2, 4}` × `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP`（`float` 禁用 `nb = 64`）。
+  - `_spe_fp16_`：`nb ∈ {16, 32, 64}` × `mult ∈ {2, 4}` × `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP`。
+  - `int8_t`：`nb ∈ {16, 32, 64}` × `mult ∈ {2, 4}` × `EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT`。
+- `spe_conv2d_gdw_pack_weight<T>` 仅提供 `scalar` 预处理实现（`float` / `_spe_fp16_` / `int8_t`），`SupportsSpeConv2dGdwPackWeight` / `SelectSpeConv2dGdwPackWeightNs` 在所有目标上均返回 `scalar`。
+- RVV 容量约束：`GdwChannelCapacity(vlen_bits, element_bits)` 按 32 位累加器 `LMUL <= 2` 限制 `nb <= min(element_bits == 32 ? 32 : 64, VLEN_bits / 16)`（例如 VLEN=256 对 FP32/FP16/INT8 均允许 NB16；VLEN=1024 允许 FP32 NB16/32、FP16/INT8 NB16/32/64）。
+
+#### 接口与数据布局（API & Layout）
+
+- 行表契约与 `spe_conv2d_dw_nc_common` 完全一致：20 个运行时参数，步幅以元素计；`cin` 是当前块的实际**输入**通道数（`1 <= cin <= nb`），对应输出通道数为 `cin * mult`；无效采样点绝不解引用 `input_rows`，贡献 `pad == nullptr ? 0 : pad[c]`（`pad` 长度为 `cin`，按输入通道索引）。
+- **权重布局**：`spe_conv2d_gdw_pack_weight` 将逻辑 `[IC * M, 1, KH, KW]`（或一维 `[IC * M, 1, KW]`，视作 `KH = 1`）重排为 `[NC, KH, KW, M, NB]`（`NC = ceil(IC / NB)`），索引满足：
+  `packed[((((b * kh + khi) * kw + kwi) * M + m) * NB) + c] = (b * NB + c < IC) ? weight[((b * NB + c) * M + m) * kh * kw + khi * kw + kwi] : 0`。
+  单次计算调用消费连续的一个 `[KH, KW, M, NB]` 块，采样点步长为 `M * NB`、`m` 轴步长为 `NB`。
+- **输出与尾处理参数布局**：
+  - `out` 指向当前块首个输出通道 `(b * NB) * M`，像素内通道按交错顺序写入：`out[ohi * oh_stride + owi * ow_stride + cc * M + m]`（`0 <= cc < cin`, `0 <= m < M`）。
+  - `epilogue->parameters.AddBias.bias` 与 INT8 `ReQuantAndDeQuant.scale` 按逻辑输出通道寻址（调用方指向块首偏移 `(b * NB) * M`，内核读取 `cc * M + m`）。
+  - INT8 `epilogue->parameters.MMT4D.cols_sum` 由 `pd_op.col_sum(weight_format="nc_kh_kw_m_nb")` 生成，采用与权重一致的块内解交错布局 `[NC, M * NB]`（调用方指向块首偏移 `b * M * NB`，内核读取 `m * NB + cc`）。
+
+#### 已知陷阱
+
+- 必须整块搬运 `[KH, KW, M, NB]` 权重平面，不能按 `cin` 截断，否则破坏尾块内 `m * NB` 与采样点步长。
+- TileCompiler C 轴切分和块对齐均以输出通道粒度 `oc_block = nb * mult` 为单位，保证 `tile_c.begin % (nb * mult) == 0` 且 `tile_c.size % mult == 0`。
 
 ### `spe_conv2d_dw_nc`
 
@@ -1291,23 +1395,23 @@ false,EPILOGUE_TYPE_NONE>`，可选择 scalar/IME2。完整点积和 `MMT4D.cols
 
 #### 稠密矩阵、逐通道卷积与矩阵向量乘法的再量化
 
-Default 原地 ConvAdd 使用以下有符号 I8 矩阵实现。
-VLEN256/IME1 支持 `m8n16k8` 的 ordinary396 和 HP480，VLEN1024/IME2 支持 `m16n32k16` 的 ordinary396 和 `m32n32k16` 的 HP480，均有参数完全相同的 scalar 回退实现。
-它们从输出地址读取残差，因此调用方必须在执行前通过别名规划确定该地址。偏置和列缩放系数使用实数域单位。
+Default ConvAdd 融合通过 `spe_mmt4d_add_quantize_v2`（工厂 `get_spe_mmt4d_add_quantize_function_v2`）使用以下有符号 I8 矩阵实现。
+VLEN256/IME1 支持 `m8n16k8` 的标准 ordinary（140：`EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT`）和 HP（224：`EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT`），VLEN1024/IME2 支持 `m16n32k16` 的 ordinary（140）和 `m32n32k16` 的 HP（224），均有参数完全相同的 scalar 回退实现；epilogue 标志不再包含 `InplaceADD`。
+它们通过独立的只读参数 `out_rhs` / `out_rhs_stride` 读取残差，并写入 `out` / `out_stride`（同时兼容非原地独立步长与完全原地别名），无需强制别名规划。偏置和列缩放系数使用实数域单位。
 普通路径采用 F32 偏置和缩放系数，另有独立的 I32 修正项。HP 参数使用 F16，修正项折叠到偏置中。
-`InplaceAddOrMul` 提供残差缩放系数和零点、最终输出缩放系数的倒数及最终零点。
-Add 前的限幅使用 `MinMaxClip.f_min_value/f_max_value`，包括 IME2 HP480 包装函数。
-普通 HP224 仍用整数编码域的限幅字段。HP480 在最终量化后固定饱和到 `[-128,127]`，与 Add 前的实数域限幅相互独立。
+`spe_epilogue_params_t::parameters.InplaceAddOrMul` 沿用原结构体字段，提供残差缩放系数和零点、最终输出缩放系数的倒数及最终零点。
+Add 前的限幅使用 `MinMaxClip.f_min_value/f_max_value`，包括 IME2 HP 包装函数。
+独立非残差 HP224 仍用整数编码域的限幅字段；带残差的 `spe_mmt4d_add_quantize_v2` HP224 在最终量化后固定饱和到 `[-128,127]`，与 Add 前的实数域限幅相互独立。
 
-对 ordinary396，IME1 和 IME2 将残差缩放系数和输出缩放系数的倒数合并为一个 FP32 乘数，并将两个零点折叠为一个偏移量。
+对 ordinary（140），IME1 和 IME2 将残差缩放系数和输出缩放系数的倒数合并为一个 FP32 乘数，并将两个零点折叠为一个偏移量。
 对已限幅的 Conv 值和原始残差编码执行两次 FP32 融合乘加，再一次舍入并饱和到 INT8。
 scalar 参考实现在实数域加入解码后的残差，再应用最终缩放系数，在半整数附近的舍入结果可能不同。
-普通 IME1 后处理只读取逻辑残差行和列，包括不完整的 `m8n16` tile 和行距带填充的输出。
+普通 IME1 后处理只读取逻辑残差行和列，包括不完整的 `m8n16` tile 和行距带填充的残差或输出。
 IME2 的全列 HP tile 对两次十六行残差加载都按逻辑 M 限制范围。
 N 不满时，使用跨步字节向量加载，只读取有效行列，再通过零扩展、移位和按位或重建相同的每行八字节寄存器片段。
-矩阵计算和后处理均在 IME2 上执行，尾部不回退到 scalar，也无需填充输出。
+矩阵计算和后处理均在 IME2 上执行，尾部不回退到 scalar，也无需填充残差或输出。
 普通 IME2 的残差行加载独立于 N/VL，使用剩余 M 计数，也覆盖仅剩第九行的情况。未增加残差暂存缓冲区。
-准备和原生路径适用条件见 [Default 原地 ConvAdd](../../tile_compiler/qdq_representation.md#default-inplace-convadd)。
+准备和原生路径适用条件见 [Default ConvAdd 融合](../../tile_compiler/qdq_representation.md#default-inplace-convadd)。
 
 - 公共 `spekernel::{scalar,ime2}` 提供 `spe_mmt4d_quantize<int8_t,int8_t,int8_t,spe_kernel_block_m16n32k16,false,
   EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT>` 和具有相同 dtype 与分块组合的 `spe_direct_conv2d_quantize_channel`，其中 slide_h=1，支持 3x3/s1 或 3x3/s2，膨胀率为 1。对应量化选择器仅在构建和目标均支持时选择公共 IME2，否则选择公共 scalar。i8 的 K 块为 16，f16 直接卷积的 K 块仍为 8。

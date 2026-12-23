@@ -26,7 +26,7 @@ inline sk::spe_unary_op UnaryOperation(const OperatorItem & item) {
     return static_cast<sk::spe_unary_op>(core::UnaryOpcode<sk::spe_unary_op>(kind));
 }
 
-inline sk::spe_unary_config UnaryConfig(const OperatorItem & item, bool quantized) {
+inline sk::spe_unary_config UnaryConfig(const OperatorItem & item, bool quantized, bool disable_quick_gelu = false) {
     sk::spe_unary_config config{};
     config.op       = UnaryOperation(item);
     const auto kind = item.OpType();
@@ -50,10 +50,17 @@ inline sk::spe_unary_config UnaryConfig(const OperatorItem & item, bool quantize
     } else if (kind == "pd_op.clip") {
         config.parameters.Clip.minimum = item.GetFloatAttribute("min", -INFINITY);
         config.parameters.Clip.maximum = item.GetFloatAttribute("max", INFINITY);
+    } else if (kind == "pd_op.shrink") {
+        config.parameters.Shrink.bias  = item.GetFloatAttribute("bias", 0.0f);
+        config.parameters.Shrink.lambd = item.GetFloatAttribute("lambd", 0.5f);
+    } else if (kind == "pd_op.thresholded_relu") {
+        config.parameters.ThresholdedRelu.alpha = item.GetFloatAttribute("alpha", 1.0f);
     }
-    // Quantized sigmoid-family kernels use their table implementation. Floating
-    // GeluErf keeps mode 0: mode 1 computes QuickGelu, not approximate="none".
+    // Quantized sigmoid-family kernels use their table implementation.
+    // Floating GeluErf defaults to QuickGelu (mode 1) unless disabled.
     if (quantized && (kind == "pd_op.gelu" || kind == "pd_op.sigmoid" || kind == "pd_op.swish")) {
+        config.precision_mode = 1;
+    } else if (!quantized && config.op == sk::spe_unary_op::GeluErf && !disable_quick_gelu) {
         config.precision_mode = 1;
     }
     return config;

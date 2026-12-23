@@ -38,6 +38,16 @@ bool SupportsMatrixTile(const TargetCapabilities & caps, const InnerTile & tile,
     return rhs && (expanded || backends::SupportsSpePack(target, bytes, tile.mb, tile.kb, false, false)) &&
            backends::SupportsSpeMmt4d(target, dtype, out, tile.mb, tile.nb, tile.kb, tile.perm_inner, epilogue);
 }
+
+bool SupportsMatrixAddTile(const TargetCapabilities & caps, const InnerTile & tile, int dtype, int out,
+                           uint64_t epilogue) {
+    const auto target = caps.KernelTarget();
+    const int bytes = dtype == static_cast<int>(backends::SpeKernelDType::kInt8) ? 1 :
+                      dtype == static_cast<int>(backends::SpeKernelDType::kFloat16) ? 2 : 4;
+    return backends::SupportsSpeConv2dMmt4dPackWeight(dtype, tile.nb, tile.kb, tile.perm_inner, false) &&
+           backends::SupportsSpePack(target, bytes, tile.mb, tile.kb, false, false) &&
+           backends::SupportsSpeMmt4dAdd(target, dtype, out, tile.mb, tile.nb, tile.kb, tile.perm_inner, epilogue);
+}
 }  // namespace
 
 double TargetCapabilities::ComputeFlopsPerSecond(const ::pir::Operation & op) const {
@@ -145,10 +155,10 @@ int64_t DecideSoftmaxColumnTile(const TargetCapabilities & caps, int64_t reducti
     return std::min(columns, float_capacity / column_elements);
 }
 
-std::optional<InnerTile> DecideConvInplaceAddTile(const TargetCapabilities & caps,
-                                                  int64_t                    input_channels,
-                                                  bool                       hp_scale_safe,
-                                                  bool                       disable_float16_epilogue) {
+std::optional<InnerTile> DecideConvAddTile(const TargetCapabilities & caps,
+                                           int64_t                    input_channels,
+                                           bool                       hp_scale_safe,
+                                           bool                       disable_float16_epilogue) {
     const bool hp = !disable_float16_epilogue && input_channels > 0 && input_channels <= kHpMaxInputChannels &&
                     hp_scale_safe;
     const int dtype = static_cast<int>(backends::SpeKernelDType::kInt8);
@@ -157,9 +167,9 @@ std::optional<InnerTile> DecideConvInplaceAddTile(const TargetCapabilities & cap
     const auto candidate = [&](bool use_hp) -> std::optional<InnerTile> {
         InnerTile tile = wide ? InnerTile{ use_hp ? 32 : 16, 32, 16 } : InnerTile{ 8, 16, 8 };
         tile.hp_epilogue = use_hp;
-        const auto epilogue = use_hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT :
-                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_INPLACE_ADD_REQUANT;
-        if (SupportsMatrixTile(caps, tile, dtype, dtype, false, false, epilogue)) return tile;
+        const auto epilogue = use_hp ? EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT :
+                                       EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+        if (SupportsMatrixAddTile(caps, tile, dtype, dtype, epilogue)) return tile;
         return {};
     };
     if (hp) {
@@ -504,6 +514,59 @@ bool SupportsDepthwiseKernel(const TargetCapabilities & caps, pir::Operation * o
                                              dilations[0], dilations[1], epilogue) ||
            backends::SupportsSpeConv2dDwNcCommon(kind, tile.nb, kernel[0], kernel[1], strides[0], strides[1],
                                                  dilations[0], dilations[1], epilogue);
+}
+
+InnerTileNC DecideInnerTileGdw(const TargetCapabilities & caps, pir::Operation * op, int64_t input_channels) {
+    auto tile = DecideInnerTileNC(caps, op);
+    const auto dtype = op->operand_source(0).type().dyn_cast<::pir::DenseTensorType>().dtype();
+    PADDLE_ENFORCE_EQ(dtype.isa<::pir::Float32Type>() || dtype.isa<::pir::Float16Type>() || dtype.isa<::pir::Int8Type>(),
+                      true, ::common::errors::InvalidArgument("unsupported grouped depthwise input dtype"));
+    PADDLE_ENFORCE_GT(input_channels, 0,
+                      ::common::errors::InvalidArgument("grouped depthwise input channels must be positive"));
+    const int element_bits = dtype.isa<::pir::Float32Type>() ? 32 : dtype.isa<::pir::Float16Type>() ? 16 : 8;
+    const int capacity = caps.HasRvv() ? backends::GdwChannelCapacity(caps.VlenBits(), element_bits) :
+                                         (element_bits == 32 ? 32 : 64);
+    const auto & blocks = backends::kGdwChannelBlocks;
+    PADDLE_ENFORCE_GE(capacity, blocks.front(),
+                      ::common::errors::InvalidArgument("target cannot fit the minimum grouped depthwise NB"));
+    tile.nb = blocks.front();
+    for (size_t i = 1; i < blocks.size(); ++i) {
+        const auto block = blocks[i];
+        if (block > capacity || input_channels <= (tile.nb + block) / 2) {
+            break;
+        }
+        tile.nb = block;
+    }
+    return tile;
+}
+
+bool SupportsGdwKernel(const TargetCapabilities & caps, pir::Operation * op, int64_t input_channels,
+                       int64_t multiplier, const std::vector<int64_t> & kernel,
+                       const std::vector<int64_t> & strides, const std::vector<int64_t> & dilations) {
+    if (!backends::IsGdwMultiplier(static_cast<int>(multiplier))) return false;
+    if (kernel.size() != 2 || strides.size() != 2 || dilations.size() != 2) return false;
+    for (const auto * dims : { &kernel, &strides, &dilations }) {
+        for (auto dim : *dims) {
+            if (dim <= 0 || dim > std::numeric_limits<int>::max()) return false;
+        }
+    }
+    const auto type = op->operand_source(0).type().dyn_cast<::pir::DenseTensorType>();
+    if (!type || input_channels <= 0 || caps.VlenBits() <= 0) return false;
+    const auto dtype = type.dtype();
+    if (!dtype.isa<::pir::Float32Type>() && !dtype.isa<::pir::Float16Type>() && !dtype.isa<::pir::Int8Type>()) {
+        return false;
+    }
+    const int kind = DenseKernelDType(dtype);
+    if (!backends::SupportsSpeConv2dGdwPackWeight(kind)) return false;
+    const int bits = dtype.isa<::pir::Float32Type>() ? 32 : dtype.isa<::pir::Float16Type>() ? 16 : 8;
+    if (caps.HasRvv() &&
+        backends::GdwChannelCapacity(caps.VlenBits(), bits) < backends::kGdwChannelBlocks.front()) {
+        return false;
+    }
+    const auto tile     = DecideInnerTileGdw(caps, op, input_channels);
+    const auto epilogue = dtype.isa<::pir::Int8Type>() ? EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT :
+                                                         EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP;
+    return backends::SupportsSpeConv2dGdwNc(kind, tile.nb, static_cast<int>(multiplier), epilogue);
 }
 
 TargetCapabilities MakeTargetCapabilities(const common::Target & target) {

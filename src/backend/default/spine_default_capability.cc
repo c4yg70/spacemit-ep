@@ -153,6 +153,10 @@ bool SupportsWhere(const framework::SpineNode & node, const framework::SpineGrap
     return onnxruntime::spacemit::ResolveWhere(node);
 }
 
+bool SupportsGlu(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveGlu(node);
+}
+
 bool SupportsCompare(const framework::SpineNode & node, const framework::SpineGraph &) {
     return onnxruntime::spacemit::ResolveCompare(node);
 }
@@ -317,6 +321,46 @@ bool SupportsUnaryFloat(const framework::SpineNode & node, const framework::Spin
            node.Output(0).Type() == node.Input(0).Type();
 }
 
+bool SupportsNaryElementwise(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveNaryElementwise(node);
+}
+
+bool SupportsRound(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveRound(node);
+}
+
+bool SupportsSign(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveSign(node);
+}
+
+bool SupportsMish(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveMish(node);
+}
+
+bool SupportsShrink(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveShrink(node);
+}
+
+bool SupportsThresholdedRelu(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveThresholdedRelu(node);
+}
+
+bool SupportsMod(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveMod(node);
+}
+
+bool SupportsBitShift(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveBitShift(node);
+}
+
+bool SupportsExpm1(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveExpm1(node);
+}
+
+bool SupportsLog1p(const framework::SpineNode & node, const framework::SpineGraph &) {
+    return onnxruntime::spacemit::ResolveLog1p(node);
+}
+
 bool SupportsBinaryArithmetic(const framework::SpineNode & node, const framework::SpineGraph &) {
     if (HasLegacyBinaryBroadcast(node) || node.InputCount() != 2 || !node.Input(1).Exists() ||
         node.OutputCount() != 1) {
@@ -458,6 +502,10 @@ bool SupportsMatMul(const framework::SpineNode & node, const framework::SpineGra
     } catch (const std::invalid_argument &) {
         return false;
     }
+}
+
+bool SupportsDeformConv(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    return onnxruntime::spacemit::ResolveDeformConv(node, graph);
 }
 
 bool SupportsConv(const framework::SpineNode & node, const framework::SpineGraph & graph) {
@@ -702,6 +750,21 @@ const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapability
         { "Einsum",                           { &SupportsEinsum, DomainPolicy::kCustom }                },
         { "YoloDecode",                       { &SupportsYoloDecode, DomainPolicy::kCustom }            },
         { "Where",                            { &SupportsWhere, DomainPolicy::kCustom }                 },
+        { "Sum",                              { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
+        { "Mean",                             { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
+        { "Max",                              { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
+        { "Min",                              { &SupportsNaryElementwise, DomainPolicy::kCustom }       },
+        { "Round",                            { &SupportsRound, DomainPolicy::kCustom }                 },
+        { "Sign",                             { &SupportsSign, DomainPolicy::kCustom }                  },
+        { "Mish",                             { &SupportsMish, DomainPolicy::kCustom }                  },
+        { "Shrink",                           { &SupportsShrink, DomainPolicy::kCustom }                },
+        { "ThresholdedRelu",                  { &SupportsThresholdedRelu, DomainPolicy::kCustom }       },
+        { "Mod",                              { &SupportsMod, DomainPolicy::kCustom }                   },
+        { "BitShift",                         { &SupportsBitShift, DomainPolicy::kCustom }              },
+        { "Expm1",                            { &SupportsExpm1, DomainPolicy::kCustom }                 },
+        { "Log1p",                            { &SupportsLog1p, DomainPolicy::kCustom }                 },
+        { "SwiGLU",                           { &SupportsGlu, DomainPolicy::kCustom }                   },
+        { "GeGLU",                            { &SupportsGlu, DomainPolicy::kCustom }                   },
         { "Equal",                            { &SupportsCompare, DomainPolicy::kCustom }               },
         { "Greater",                          { &SupportsCompare, DomainPolicy::kCustom }               },
         { "GreaterOrEqual",                   { &SupportsCompare, DomainPolicy::kCustom }               },
@@ -744,6 +807,7 @@ const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapability
         { "Selu",                             { &SupportsUnaryFloat }                                   },
         { "Sqrt",                             { &SupportsUnaryFloat }                                   },
         { "Neg",                              { &SupportsUnaryFloat }                                   },
+        { "Exp",                              { &SupportsUnaryFloat }                                   },
         { "Log",                              { &SupportsUnaryFloat }                                   },
         { "Erf",                              { &SupportsUnaryFloat }                                   },
         { "Reciprocal",                       { &SupportsUnaryFloat }                                   },
@@ -778,6 +842,7 @@ const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapability
         { "DynamicQuantizeLinear",            { &SupportsDynamicQuantizeLinear }                        },
 
         // Convolution, Matrix & Pooling
+        { "DeformConv",                       { &SupportsDeformConv }                                   },
         { "Conv",                             { &SupportsConv }                                         },
         { "ConvTranspose",                    { &SupportsConvTranspose }                                },
         { "MatMul",                           { &SupportsMatMul }                                       },

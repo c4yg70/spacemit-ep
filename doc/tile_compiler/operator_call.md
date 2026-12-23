@@ -160,7 +160,9 @@ Bufferization 阶段仍会证明步幅合法或插入必要的复制。
 Attention 头数和所有 q/k/v/qk 缩放属性不变，不插入新的 Attention 属性或类型转换。形状和布局元数据也保留。
 这项精度调整不保证与 FP32 闭包数值等价，不改变全局默认浮点精度或此前融合阶段的 dtype 策略。
 默认情况下（`SPACEMIT_EP_DENSE_ACCURACY_LEVEL=1`），会启用显式 FP32 到 FP16 的 Attention 降精度处理（`CreateAttentionPrecisionPass(/*cast_fp32_to_fp16=*/true)`），对于其余通过半精度校验的 FP32 `pd_op.attention`（3 或 4 个操作数）或 `pd_op.swin_attention`（5 个操作数），会在操作数前插入 FP32→FP16 的 `pd_op.cast`，在结果后插入 FP16→FP32 的 `pd_op.cast`，并相应更新图输出和符号形状分析；将 `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` 设为 `0` 可关闭该降精度并保持 FP32 执行。
-同一块内共享的源值（如共享注意力掩码）只需一次转换。
+同一块内直接共享的源值（如共享注意力掩码）只需一次转换。
+Default 可将这些输入、输出的转换放在[私有换轴链的外侧](frontend_canonicalization.md#保留换轴时的精度转换)，
+以 FP16 搬运 Q、K、V 和结果。掩码的转换位置不变。
 
 对普通浮点模式，该优化吸收分头的形状变换和转置、独立的 Q/K/V 与分数缩放、QK MatMul、末轴 Softmax、PV MatMul 以及存在时的合头转置和形状变换。
 也接受规范四阶计算核心。被移除的中间算术值和分头布局值必须私有，概率可被外部观察或置换无法证明时不融合。
@@ -216,7 +218,12 @@ QK 阶段需要 K 分片和 Q 块，PV 阶段保留打包的 P，并复用分数
 | `ForwardCooperative` | 校验当前描述符。Q、K、V 或输出的基址不满足元素自然对齐时改走独立路径。描述符与已绑定元数据不一致时直接报错。 |
 | 协作计算 | 每阶段重新取得所在核的 TCM 视图。可用容量小于 `local_bytes` 时改用预留的外部私有暂存，协作分工和同步次数保持不变。 |
 
-对每个头，各逻辑任务打包一次私有 K 分片，并按互斥的输出列块打包共享 V。
+对每个头，各逻辑任务打包一次私有 K 分片。通常按互斥的输出列块打包共享 V。
+IME2 的 FP16 `16×32×8` 路径从 `[S,Dv]` 读取 V，每次可一起打包两个 32 列面板。
+当 Dv 至少为 64、V 不缩放、行距覆盖整行且最大分片能放入私有暂存时，
+改为按 8 行一组均分序列。每个任务全宽打包到紧凑的私有暂存，再用二维复制将各面板的相应区段写入共享 V。
+复制包含末行和末列的填充，行距以字节计，每行复制量以元素计。
+整个网格按最大分片与已有 `local_bytes` 判断，借用外部暂存的任务也遵循相同分工。无需增加同步或工作区。
 外部工作区的共享区保存 V 和分数矩阵，私有切片保存跨同步的 K 分片、临时空间和填充区。
 每个查询块按两个阶段执行。
 
@@ -511,12 +518,11 @@ EmitC 共用 Prepare 与 Forward 的 `DLTensor` 生成逻辑。
 
 ## spacemit_core 打包与 JIT
 
-`spacemit_core` 统一包含原 SPE 内核及扩展实现、contrib 算子和 SpeRT 运行时对象。
-内核静态库保留 whole-archive 导出策略，Spert 对象以 PIC 编译，确保 JIT 直接使用的 `launch_impl` 和上下文符号也由 core 提供，宿主与 JIT 共用同一运行时实例。
-core 不再间接依赖独立的 `libspert.so`。
+`spacemit_core` 包含 SPE 内核及扩展实现、contrib 算子，内核静态库保留 whole-archive 导出策略。
+core、宿主和 EmitC 生成的共享库动态链接外部 SpeRT，共用同一运行时实例。
+EmitC 链接时传入 `libspacemit_core.so` 路径及 `-lspert`，编译器从外部开发包获取 SpeRT 头文件和库。
 
-EmitC 编译器只接收一个 `core_lib` 并链接 `libspacemit_core.so`，不再分别引用 `spacemit_spekernel` 或 `spert`。
-安装的 JIT 套件中，`ccpkg/lib/<machine>` 包含对应架构的 core、其 SONAME 链接与构建生成的 `target.txt`，`ccpkg/include` 包含 SPE 类型、SpeRT 所需头文件及 `spacemit_ep_core.h`、`spacemit_epc_core.h`、`dlpack/dlpack.h` 和 `dlpack/LICENSE`。
+安装的 JIT 套件中，`ccpkg/lib/<machine>` 包含对应架构的 core、其 SONAME 链接与构建生成的 `target.txt`，`ccpkg/include` 包含 SPE 类型及 `spacemit_ep_core.h`、`spacemit_epc_core.h`、`dlpack/dlpack.h` 和 `dlpack/LICENSE`。
 `cc_env.sh` 仅按安装位置设置套件根目录。
 x86 构建通过内部 `cmake/spine_ccpkg_runtime` 子工程同时准备 x86_64 与 riscv64 的 core。
 设备子构建不查找 ORT、ONNX 或 CINN，riscv64 产品只准备自身架构的套件。

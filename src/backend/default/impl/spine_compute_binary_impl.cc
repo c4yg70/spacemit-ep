@@ -14,7 +14,10 @@ class SpineBinaryDispatch final : public ComputeDispatch {
     SpineBinaryDispatch(const std::string & kind, DLDataType dtype, const NativeKernelOptions & options) :
         dtype_(dtype),
         function_(detail::SelectBinary2D(options.arch, dtype_, detail::BinaryOperation(kind))),
-        staging_(dtype_, options, dtype_ != core::dtype::kInt32 && dtype_ != core::dtype::kInt64) {
+        staging_(dtype_,
+                 options,
+                 (dtype_ != core::dtype::kInt32 && dtype_ != core::dtype::kInt64) || kind == "pd_op.mod" ||
+                     kind == "pd_op.mod_trunc") {
         if (!function_) {
             SPINE_THROW_INVALID_ARGUMENT("native binary kernel unavailable");
         }

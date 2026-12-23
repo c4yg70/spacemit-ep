@@ -121,6 +121,10 @@ std::unique_ptr<ComputeDispatch> CreateBitwiseDispatch(const OperatorItem &,
                                                        const std::vector<SpineTensorInfo> &,
                                                        const SpineTensorInfo &,
                                                        const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateNaryDispatch(const OperatorItem &,
+                                                    const std::vector<SpineTensorInfo> &,
+                                                    const SpineTensorInfo &,
+                                                    const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreatePadDispatch(const OperatorItem &,
                                                    const std::vector<SpineTensorInfo> &,
                                                    const SpineTensorInfo &,
@@ -169,6 +173,10 @@ std::unique_ptr<ComputeDispatch> CreateConvTransposeDispatch(const OperatorItem 
                                                              const std::vector<SpineTensorInfo> &,
                                                              const SpineTensorInfo &,
                                                              const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateDeformConvDispatch(const OperatorItem &,
+                                                          const std::vector<SpineTensorInfo> &,
+                                                          const SpineTensorInfo &,
+                                                          const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateConvMmt4dDispatch(const OperatorItem &,
                                                          const std::vector<SpineTensorInfo> &,
                                                          const SpineTensorInfo &,
@@ -197,6 +205,10 @@ std::unique_ptr<ComputeDispatch> CreateAlgorithmDepthwiseDispatch(const Operator
                                                                   const std::vector<SpineTensorInfo> &,
                                                                   const SpineTensorInfo &,
                                                                   const NativeKernelOptions &);
+std::unique_ptr<ComputeDispatch> CreateAlgorithmGdwDispatch(const OperatorItem &,
+                                                            const std::vector<SpineTensorInfo> &,
+                                                            const SpineTensorInfo &,
+                                                            const NativeKernelOptions &);
 std::unique_ptr<ComputeDispatch> CreateAlgorithmPoolDispatch(const OperatorItem &,
                                                              const std::vector<SpineTensorInfo> &,
                                                              const SpineTensorInfo &,

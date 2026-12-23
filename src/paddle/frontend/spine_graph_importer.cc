@@ -124,15 +124,23 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Sub",                                "pd_op.subtract"                },
         { "Mul",                                "pd_op.multiply"                },
         { "Div",                                "pd_op.divide"                  },
+        { "Mod",                                "pd_op.mod"                     },
         { "Pow",                                "pd_op.pow"                     },
-        { "Sum",                                "pd_op.add_n"                   },
+        { "Sum",                                "pd_op.sum_n"                   },
+        { "Mean",                               "pd_op.mean_n"                  },
+        { "Max",                                "pd_op.max_n"                   },
+        { "Min",                                "pd_op.min_n"                   },
         { "PRelu",                              "pd_op.prelu"                   },
+        { "SwiGLU",                             "pd_op.swiglu"                  },
+        { "GeGLU",                              "pd_op.geglu"                   },
         // Unary
         { "Relu",                               "pd_op.relu"                    },
         { "Sigmoid",                            "pd_op.sigmoid"                 },
         { "Tanh",                               "pd_op.tanh"                    },
         { "Exp",                                "pd_op.exp"                     },
+        { "Expm1",                              "pd_op.expm1"                   },
         { "Log",                                "pd_op.log"                     },
+        { "Log1p",                              "pd_op.log1p"                   },
         { "RSqrt", "pd_op.rsqrt" },
         { "Sqrt",                               "pd_op.sqrt"                    },
         { "Abs",                                "pd_op.abs"                     },
@@ -146,6 +154,11 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Erf",                                "pd_op.erf"                     },
         { "Floor",                              "pd_op.floor"                   },
         { "Ceil",                               "pd_op.ceil"                    },
+        { "Round",                              "pd_op.round"                   },
+        { "Sign",                               "pd_op.sign"                    },
+        { "Mish",                               "pd_op.mish"                    },
+        { "Shrink",                             "pd_op.shrink"                  },
+        { "ThresholdedRelu",                    "pd_op.thresholded_relu"        },
         { "Clip",                               "pd_op.clip"                    },
         { "Gelu",                               "pd_op.gelu"                    },
         { "LeakyRelu",                          "pd_op.leaky_relu"              },
@@ -182,6 +195,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "BitwiseAnd",                         "pd_op.bitwise_and"             },
         { "BitwiseOr",                          "pd_op.bitwise_or"              },
         { "BitwiseXor",                         "pd_op.bitwise_xor"             },
+        { "BitShift",                           "pd_op.bitwise_left_shift"      },
         // Normalization
         { "LayerNormalization",                 "pd_op.layer_norm"              },
         { "RMSNormalization",                   "pd_op.rms_norm"                },
@@ -227,6 +241,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Tile",                               "pd_op.tile"                    },
         { "Expand",                             "pd_op.tile"                    },
         { "GridSample",                         "pd_op.grid_sample"             },
+        { "DeformConv",                         "pd_op.deform_conv2d"           },
         { "DepthToSpace", "pd_op.depth_to_space" },
         { "Resize",                             "pd_op.resize2d"                  },
         // Quantize / Dequantize
@@ -690,8 +705,8 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
     return result;
 }
 
-::pir::Operation * ConvertNode(const ::spacemit::framework::SpineNode &                                     node,
-                               const ::spacemit::framework::SpineGraph &                                    graph,
+::pir::Operation * ConvertNode(::spacemit::framework::SpineNode &                   node,
+                               const ::spacemit::framework::SpineGraph &            graph,
                                ::pir::Block *                                        block,
                                ::pir::IrContext *                                    ctx,
                                const std::unordered_map<std::string, ::pir::Value> & value_map,
@@ -701,6 +716,12 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
     const auto * mapped = SpineGraphImporter::LookupPdOp(source_op);
     if (!mapped) throw std::invalid_argument("SpineGraphImporter: unsupported op type '" + source_op + "'");
     std::string pd_op_name = *mapped;
+    if (node.OpType() == "BitShift") {
+        std::string direction;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveBitShift(node, &direction),
+                     "SpineGraphImporter: unsupported BitShift schema or geometry at {}", node.Name());
+        pd_op_name = direction == "LEFT" ? "pd_op.bitwise_left_shift" : "pd_op.bitwise_right_shift";
+    }
     if (node.OpType() == "AveragePool" || node.OpType() == "MaxPool") {
         const auto rank = node.Input(0).Dim().size();
         SPINE_EXPECT(rank >= 3 && rank <= 5, "SpineGraphImporter: local Pool requires rank 3/4/5");
@@ -1004,6 +1025,64 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
         operands.resize(1);
     }
 
+    if (pd_op_name == "pd_op.round") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveRound(node), "Unsupported Round schema or geometry at {}",
+                     node.Name());
+    }
+    if (pd_op_name == "pd_op.sign") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveSign(node), "Unsupported Sign schema or geometry at {}",
+                     node.Name());
+    }
+    if (pd_op_name == "pd_op.mish") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveMish(node), "Unsupported Mish schema or geometry at {}",
+                     node.Name());
+    }
+    if (pd_op_name == "pd_op.shrink") {
+        float bias  = 0.0f;
+        float lambd = 0.5f;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveShrink(node, &bias, &lambd),
+                     "Unsupported Shrink schema or geometry at {}", node.Name());
+        attrs["bias"]  = ::pir::FloatAttribute::get(ctx, bias);
+        attrs["lambd"] = ::pir::FloatAttribute::get(ctx, lambd);
+    }
+    if (pd_op_name == "pd_op.thresholded_relu") {
+        float alpha = 1.0f;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveThresholdedRelu(node, &alpha),
+                     "Unsupported ThresholdedRelu schema or geometry at {}", node.Name());
+        attrs["alpha"] = ::pir::FloatAttribute::get(ctx, alpha);
+    }
+    if (pd_op_name == "pd_op.expm1") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveExpm1(node), "Unsupported Expm1 schema or geometry at {}",
+                     node.Name());
+    }
+    if (pd_op_name == "pd_op.log1p") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveLog1p(node), "Unsupported Log1p schema or geometry at {}",
+                     node.Name());
+    }
+
+    if (pd_op_name == "pd_op.bitwise_left_shift" || pd_op_name == "pd_op.bitwise_right_shift") {
+        attrs.erase("direction");
+    }
+    if (pd_op_name == "pd_op.mod") {
+        int64_t fmod = 0;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveMod(node, &fmod),
+                     "SpineGraphImporter: unsupported Mod schema or geometry at {}", node.Name());
+        attrs["fmod"] = ::pir::Int64Attribute::get(ctx, fmod);
+    }
+
+    if (pd_op_name == "pd_op.sum_n" || pd_op_name == "pd_op.mean_n" || pd_op_name == "pd_op.max_n" ||
+        pd_op_name == "pd_op.min_n") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveNaryElementwise(node),
+                     "Unsupported {} schema or geometry at {}", node.OpType(), node.Name());
+    }
+
+    if (pd_op_name == "pd_op.swiglu" || pd_op_name == "pd_op.geglu") {
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveGlu(node), "Unsupported {} schema or geometry at {}",
+                     node.OpType(), node.Name());
+        // pd_op.swiglu has no alpha attribute. ResolveGlu has already checked the unit value.
+        attrs.erase("alpha");
+    }
+
     if (pd_op_name == "pd_op.where") {
         SPINE_EXPECT(onnxruntime::spacemit::ResolveWhere(node), "Unsupported Where schema or geometry at {}", node.Name());
     }
@@ -1100,6 +1179,27 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
         block->push_back(cast);
         return cast->result(0);
     };
+
+    if (pd_op_name == "pd_op.deform_conv2d") {
+        ::common::DeformConvGeometry geometry;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveDeformConv(node, graph, &geometry),
+                     "Unsupported DeformConv schema or geometry");
+        // ORT leaves DeformConv in its source layout. Convert both feature
+        // inputs locally so other consumers still see the original tensors.
+        const auto to_nhwc = [&](::pir::Value value) {
+            return emit("pd_op.transpose", {value}, {{"perm", int_array({0, 2, 3, 1})}})->result(0);
+        };
+        const int64_t channels = node.Input(1).Dim()[0];
+        const auto bias = operands.size() > 3 && operands[3] ?
+            cast_to(operands[3], ::pir::Float32Type::get(ctx)) :
+            imported->tensor_data.RegisterF32(block, {channels}, std::vector<float>(channels, 0.f));
+        auto * conv = emit("pd_op.deform_conv2d", {to_nhwc(operands[0]), operands[1], to_nhwc(operands[2]), bias},
+                           {{"kernel_size", int_array(geometry.kernel)}, {"strides", int_array(geometry.strides)},
+                            {"paddings", int_array(geometry.pads)}, {"dilations", int_array(geometry.dilations)},
+                            {"data_format", ::pir::StrAttribute::get(ctx, "NHWC")}});
+        ::pir::SetSource(*conv, node);
+        return emit("pd_op.transpose", {conv->result(0)}, {{"perm", int_array({0, 3, 1, 2})}});
+    }
 
     if (pd_op_name == "pd_op.matmul_integer") {
         SPINE_EXPECT((node.OpDomain().empty() || node.OpDomain() == ::spacemit::framework::kOnnxDomainAlias) &&

@@ -129,6 +129,23 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"shape", Kind::kIntArray, true},
             {"dtype", Kind::kDataType},
             {"place", Kind::kPlace}};
+  if (op_name == "pd_op.exp")
+    return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.expm1")
+    return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.mish")
+    return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.round")
+    return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.shrink")
+    return {{"bias", Kind::kFloat},
+            {"lambd", Kind::kFloat},
+            {"precision", Kind::kString}};
+  if (op_name == "pd_op.sign")
+    return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.thresholded_relu")
+    return {{"alpha", Kind::kFloat},
+            {"precision", Kind::kString}};
   if (op_name == "pd_op.flatten")
     return {{"start_axis", Kind::kInt32},
             {"stop_axis", Kind::kInt32}};
@@ -287,6 +304,8 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
             {"precision", Kind::kString}};
   if (op_name == "pd_op.log")
     return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.log1p")
+    return {{"precision", Kind::kString}};
   if (op_name == "pd_op.log_softmax")
     return {{"axis", Kind::kInt32}};
   if (op_name == "pd_op.mean")
@@ -338,6 +357,23 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.tan")
     return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.deform_conv2d")
+    return {{"kernel_size", Kind::kInt64Array},
+            {"strides", Kind::kInt64Array},
+            {"paddings", Kind::kInt64Array},
+            {"dilations", Kind::kInt64Array},
+            {"data_format", Kind::kString}};
+  if (op_name == "pd_op.deform_conv2d_mmt4d")
+    return {{"kernel_size", Kind::kInt64Array},
+            {"strides", Kind::kInt64Array},
+            {"paddings", Kind::kInt64Array},
+            {"dilations", Kind::kInt64Array},
+            {"logical_weight_shape", Kind::kInt64Array},
+            {"mb", Kind::kInt64},
+            {"nb", Kind::kInt64},
+            {"kb", Kind::kInt64},
+            {"perm_inner", Kind::kBool},
+            {"data_format", Kind::kString}};
   if (op_name == "pd_op.grid_sample")
     return {{"mode", Kind::kString},
             {"padding_mode", Kind::kString},
@@ -356,6 +392,9 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.divide")
     return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.mod")
+    return {{"fmod", Kind::kInt32},
+            {"precision", Kind::kString}};
   if (op_name == "pd_op.einsum")
     return {{"equation", Kind::kString}};
   if (op_name == "pd_op.matmul")
@@ -986,6 +1025,7 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
       op_name == "pd_op.einsum" || op_name == "pd_op.matmul_integer" ||
       op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.lstm_recurrence" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
       op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
+      op_name == "pd_op.deform_conv2d" || op_name == "pd_op.deform_conv2d_mmt4d" ||
       op_name == "pd_op.pad" || op_name == "pd_op.tile" || op_name == "pd_op.grid_sample" ||
       op_name == "pd_op.gather" || op_name == "pd_op.gather_elements" ||
       op_name == "pd_op.logical_not" || op_name == "pd_op.logical_and" || op_name == "pd_op.logical_or" ||
@@ -1131,7 +1171,9 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.accuracy_check") return 2;
   if (op_name == "pd_op.atan2") return 2;
   if (op_name == "pd_op.bitwise_and") return 2;
+  if (op_name == "pd_op.bitwise_left_shift") return 2;
   if (op_name == "pd_op.bitwise_or") return 2;
+  if (op_name == "pd_op.bitwise_right_shift") return 2;
   if (op_name == "pd_op.bitwise_xor") return 2;
   if (op_name == "pd_op.conv1d") return 9;
   if (op_name == "pd_op.conv2d") return 9;
@@ -1139,6 +1181,13 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.conv3d") return 9;
   if (op_name == "pd_op.data") return 0;
   if (op_name == "pd_op.empty") return 0;
+  if (op_name == "pd_op.exp") return 5;
+  if (op_name == "pd_op.expm1") return 5;
+  if (op_name == "pd_op.mish") return 5;
+  if (op_name == "pd_op.round") return 5;
+  if (op_name == "pd_op.shrink") return 5;
+  if (op_name == "pd_op.sign") return 5;
+  if (op_name == "pd_op.thresholded_relu") return 5;
   if (op_name == "pd_op.full") return 0;
   if (op_name == "pd_op.gather_nd") return 2;
   if (op_name == "pd_op.gather") return 2;
@@ -1171,6 +1220,7 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.instance_norm") return 7;
   if (op_name == "pd_op.leaky_relu") return 5;
   if (op_name == "pd_op.log") return 5;
+  if (op_name == "pd_op.log1p") return 5;
   if (op_name == "pd_op.prelu") return 8;
   if (op_name == "pd_op.reciprocal") return 5;
   if (op_name == "pd_op.simplified_layer_norm") return 6;
@@ -1184,12 +1234,15 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.swish") return 5;
   if (op_name == "pd_op.tan") return 5;
   if (op_name == "pd_op.where") return 3;
+  if (op_name == "pd_op.deform_conv2d") return 4;
+  if (op_name == "pd_op.deform_conv2d_mmt4d") return 4;
   if (op_name == "pd_op.grid_sample") return 2;
   if (op_name == "pd_op.layer_norm") return 7;
   if (op_name == "pd_op.add") return 8;
   if (op_name == "pd_op.subtract") return 8;
   if (op_name == "pd_op.multiply") return 8;
   if (op_name == "pd_op.divide") return 8;
+  if (op_name == "pd_op.mod") return 8;
   if (op_name == "pd_op.elementwise_pow") return 2;
   if (op_name == "pd_op.equal") return 2;
   if (op_name == "pd_op.not_equal") return 2;
@@ -1268,8 +1321,10 @@ PD_DEFINE_GENERIC_OP(ArgminOp, "argmin");
 PD_DEFINE_GENERIC_OP(AssignValue_Op, "assign_value_");
 PD_DEFINE_GENERIC_OP(Atan2Op, "atan2");
 PD_DEFINE_GENERIC_OP(BitwiseAndOp, "bitwise_and");
+PD_DEFINE_GENERIC_OP(BitwiseLeftShiftOp, "bitwise_left_shift");
 PD_DEFINE_GENERIC_OP(BitwiseNotOp, "bitwise_not");
 PD_DEFINE_GENERIC_OP(BitwiseOrOp, "bitwise_or");
+PD_DEFINE_GENERIC_OP(BitwiseRightShiftOp, "bitwise_right_shift");
 PD_DEFINE_GENERIC_OP(BitwiseXorOp, "bitwise_xor");
 PD_DEFINE_GENERIC_OP(CastOp, "cast");
 PD_DEFINE_GENERIC_OP(ConcatOp, "concat");
@@ -1280,6 +1335,12 @@ PD_DEFINE_GENERIC_OP(Conv3dOp, "conv3d");
 PD_DEFINE_GENERIC_OP(DataOp, "data");
 PD_DEFINE_GENERIC_OP(EmptyOp, "empty");
 PD_DEFINE_GENERIC_OP(ExpOp, "exp");
+PD_DEFINE_GENERIC_OP(Expm1Op, "expm1");
+PD_DEFINE_GENERIC_OP(MishOp, "mish");
+PD_DEFINE_GENERIC_OP(RoundOp, "round");
+PD_DEFINE_GENERIC_OP(ShrinkOp, "shrink");
+PD_DEFINE_GENERIC_OP(SignOp, "sign");
+PD_DEFINE_GENERIC_OP(ThresholdedReluOp, "thresholded_relu");
 PD_DEFINE_GENERIC_OP(FlattenOp, "flatten");
 PD_DEFINE_GENERIC_OP(FlipOp, "flip");
 PD_DEFINE_GENERIC_OP(FullOp, "full");
@@ -1330,6 +1391,7 @@ PD_DEFINE_GENERIC_OP(GroupNormOp, "group_norm");
 PD_DEFINE_GENERIC_OP(InstanceNormOp, "instance_norm");
 PD_DEFINE_GENERIC_OP(LeakyReluOp, "leaky_relu");
 PD_DEFINE_GENERIC_OP(LogOp, "log");
+PD_DEFINE_GENERIC_OP(Log1pOp, "log1p");
 PD_DEFINE_GENERIC_OP(LogSoftmaxOp, "log_softmax");
 PD_DEFINE_GENERIC_OP(MeanOp, "mean");
 PD_DEFINE_GENERIC_OP(PadOp, "pad");
@@ -1346,13 +1408,19 @@ PD_DEFINE_GENERIC_OP(SoftsignOp, "softsign");
 PD_DEFINE_GENERIC_OP(SwishOp, "swish");
 PD_DEFINE_GENERIC_OP(TanOp, "tan");
 PD_DEFINE_GENERIC_OP(WhereOp, "where");
+PD_DEFINE_GENERIC_OP(DeformConv2dOp, "deform_conv2d");
+PD_DEFINE_GENERIC_OP(DeformConv2dMmt4dOp, "deform_conv2d_mmt4d");
 PD_DEFINE_GENERIC_OP(GridSampleOp, "grid_sample");
 PD_DEFINE_GENERIC_OP(LayerNormOp, "layer_norm");
 PD_DEFINE_GENERIC_OP(AddOp, "add");
-PD_DEFINE_GENERIC_OP(AddNOp, "add_n");
+PD_DEFINE_GENERIC_OP(SumNOp, "sum_n");
+PD_DEFINE_GENERIC_OP(MeanNOp, "mean_n");
+PD_DEFINE_GENERIC_OP(MaxNOp, "max_n");
+PD_DEFINE_GENERIC_OP(MinNOp, "min_n");
 PD_DEFINE_GENERIC_OP(SubtractOp, "subtract");
 PD_DEFINE_GENERIC_OP(MultiplyOp, "multiply");
 PD_DEFINE_GENERIC_OP(DivideOp, "divide");
+PD_DEFINE_GENERIC_OP(ModOp, "mod");
 PD_DEFINE_GENERIC_OP(ElementwisePowOp, "elementwise_pow");
 PD_DEFINE_GENERIC_OP(EqualOp, "equal");
 PD_DEFINE_GENERIC_OP(NotEqualOp, "not_equal");
@@ -1420,8 +1488,10 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ArgminOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AssignValue_Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Atan2Op)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseAndOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseLeftShiftOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseNotOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseOrOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseRightShiftOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::BitwiseXorOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::CastOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ConcatOp)
@@ -1432,6 +1502,12 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Conv3dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DataOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::EmptyOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ExpOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Expm1Op)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MishOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::RoundOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ShrinkOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SignOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ThresholdedReluOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FlattenOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FlipOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::FullOp)
@@ -1482,6 +1558,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GroupNormOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::InstanceNormOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LeakyReluOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::Log1pOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LogSoftmaxOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MeanOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::PadOp)
@@ -1498,13 +1575,19 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SoftsignOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwishOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::TanOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::WhereOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DeformConv2dOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DeformConv2dMmt4dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GridSampleOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LayerNormOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AddOp)
-IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AddNOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SumNOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MeanNOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MaxNOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MinNOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SubtractOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::MultiplyOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DivideOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ModOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::ElementwisePowOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::EqualOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::NotEqualOp)
@@ -1560,8 +1643,10 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(AssignValue_Op) \
   X(Atan2Op) \
   X(BitwiseAndOp) \
+  X(BitwiseLeftShiftOp) \
   X(BitwiseNotOp) \
   X(BitwiseOrOp) \
+  X(BitwiseRightShiftOp) \
   X(BitwiseXorOp) \
   X(CastOp) \
   X(ConcatOp) \
@@ -1572,6 +1657,12 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(DataOp) \
   X(EmptyOp) \
   X(ExpOp) \
+  X(Expm1Op) \
+  X(MishOp) \
+  X(RoundOp) \
+  X(ShrinkOp) \
+  X(SignOp) \
+  X(ThresholdedReluOp) \
   X(FlattenOp) \
   X(FlipOp) \
   X(FullOp) \
@@ -1622,6 +1713,7 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(InstanceNormOp) \
   X(LeakyReluOp) \
   X(LogOp) \
+  X(Log1pOp) \
   X(LogSoftmaxOp) \
   X(MeanOp) \
   X(PadOp) \
@@ -1638,13 +1730,19 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(SwishOp) \
   X(TanOp) \
   X(WhereOp) \
+  X(DeformConv2dOp) \
+  X(DeformConv2dMmt4dOp) \
   X(GridSampleOp) \
   X(LayerNormOp) \
   X(AddOp) \
-  X(AddNOp) \
+  X(SumNOp) \
+  X(MeanNOp) \
+  X(MaxNOp) \
+  X(MinNOp) \
   X(SubtractOp) \
   X(MultiplyOp) \
   X(DivideOp) \
+  X(ModOp) \
   X(ElementwisePowOp) \
   X(EqualOp) \
   X(NotEqualOp) \

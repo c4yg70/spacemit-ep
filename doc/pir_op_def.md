@@ -1,6 +1,6 @@
 # PIR 算子定义
 
-本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **183 个 `pd_op.*`**。其中 **136** 个由 `ops.yaml` 生成，**42** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
+本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **202 个 `pd_op.*`**。其中 **153** 个由 `ops.yaml` 生成，**44** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
 `SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
 
@@ -26,11 +26,12 @@ MatMul 绑定原节点的结果和来源信息。
 | --- | --- | --- | --- |
 | `pd_op.abs` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素取绝对值。 |
 | `pd_op.add` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 按广播规则相加。 |
-| `pd_op.add_n` | `x[]` → `out` | 无 | 对输入列表逐元素求和。 |
 | `pd_op.atan2` | `x, y` → `out` | 无 | 以 `x` 为纵坐标、`y` 为横坐标，求带象限的角。 |
 | `pd_op.bitwise_and` | `x, y` → `out` | 无 | 逐元素按位与。 |
+| `pd_op.bitwise_left_shift` | `x, y` → `out` | 无 | 逐元素无符号逻辑左移（移位量大于等于位宽时置 `0`）。 |
 | `pd_op.bitwise_not` | `x` → `out` | 无 | 逐元素按位取反。 |
 | `pd_op.bitwise_or` | `x, y` → `out` | 无 | 逐元素按位或。 |
+| `pd_op.bitwise_right_shift` | `x, y` → `out` | 无 | 逐元素无符号逻辑右移（移位量大于等于位宽时置 `0`）。 |
 | `pd_op.bitwise_xor` | `x, y` → `out` | 无 | 逐元素按位异或。 |
 | `pd_op.cast` | `x` → `out` | `dtype: DataType` | 逐元素转为目标 `dtype`，保持形状。 |
 | `pd_op.ceil` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素向上取整。 |
@@ -43,7 +44,8 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.elu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `alpha: float = 1.0f`, `precision: str = "float"` | ELU 激活，`alpha` 缩放负半轴的指数支路。 |
 | `pd_op.equal` | `x, y` → `out` | 无 | 逐元素相等比较。 |
 | `pd_op.erf` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素误差函数。 |
-| `pd_op.exp` | `x` → `out` | 无 | 逐元素自然指数。 |
+| `pd_op.exp` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素自然指数。 |
+| `pd_op.expm1` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素计算 `exp(x) - 1`。 |
 | `pd_op.floor` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素向下取整。 |
 | `pd_op.floor_divide` | `x, y` → `out` | 无 | 逐元素相除后向下取整。 |
 | `pd_op.gelu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `approximate: bool = false`, `precision: str = "float"` | 高斯误差线性激活。YAML 的 `approximate` 为布尔值，Default 执行使用字符串 `"none"`（erf 公式）或 `"tanh"`。 [Default 一元算子] |
@@ -59,12 +61,18 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.less_than` | `x, y` → `out` | 无 | 逐元素小于比较。 |
 | `pd_op.less_equal` | `x, y` → `out` | 无 | 逐元素小于等于比较。 |
 | `pd_op.log` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素自然对数。 |
+| `pd_op.log1p` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素计算 `log(1 + x)`。 |
 | `pd_op.logical_and` | `x, y` → `out` | 无 | 逐元素逻辑与。 |
 | `pd_op.logical_not` | `x` → `out` | 无 | 逐元素逻辑非。 |
 | `pd_op.logical_or` | `x, y` → `out` | 无 | 逐元素逻辑或。 |
 | `pd_op.logical_xor` | `x, y` → `out` | 无 | 逐元素逻辑异或。 |
+| `pd_op.max_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型张量按广播规则逐元素取最大值（浮点遵循 PropagateNaN）。 |
 | `pd_op.maximum` | `x, y` → `out` | 无 | 按广播规则取两个值的较大值。 |
+| `pd_op.mean_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型浮点张量按广播规则逐元素求算术平均。 |
+| `pd_op.min_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型张量按广播规则逐元素取最小值（浮点遵循 PropagateNaN）。 |
 | `pd_op.minimum` | `x, y` → `out` | 无 | 按广播规则取两个值的较小值。 |
+| `pd_op.mish` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | Mish 激活：`x * tanh(softplus(x))`。 |
+| `pd_op.mod` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `fmod: int = 0`, `precision: str = "float"` | 按广播规则逐元素取模；`fmod=0` 为整数 floor 取模，`fmod=1` 为整数截断取模或浮点 `fmod`。 |
 | `pd_op.multiply` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 按广播规则相乘。 |
 | `pd_op.neg` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素取负。 |
 | `pd_op.not_equal` | `x, y` → `out` | 无 | 逐元素不等比较。 |
@@ -73,19 +81,24 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.reciprocal` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素倒数。 |
 | `pd_op.relu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素计算 `max(x, 0)`。 |
 | `pd_op.remainder` | `x, y` → `out` | 无 | 逐元素求余。 |
+| `pd_op.round` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素向最近偶数（RNE）舍入。 |
 | `pd_op.rsqrt` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素计算平方根的倒数。 |
 | `pd_op.scale` | `x` → `out` | `scale: Scalar = 1.0`\*, `bias: Scalar = 0.0`\*, `bias_after_scale: bool = true` | 计算 `x * scale + bias`。当 `bias_after_scale=false` 时计算 `(x + bias) * scale`。 |
 | `pd_op.selu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `scale: float = 1.0507009873554804934193349852946`, `alpha: float = 1.6732632423543772848170429916717`, `precision: str = "float"` | 由 `scale` 和 `alpha` 控制的 SELU 激活。 |
+| `pd_op.shrink` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `bias: float = 0.0`, `lambd: float = 0.5`, `precision: str = "float"` | 逐元素软阈值收缩：`x < -lambd` 取 `x + bias`，`x > lambd` 取 `x - bias`，否则 `0`。 |
 | `pd_op.sigmoid` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素计算 logistic sigmoid。 |
+| `pd_op.sign` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素符号函数（正数 `1`、负数 `-1`、零及浮点 NaN 为 `0`）。 |
 | `pd_op.sin` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素正弦。 |
 | `pd_op.sinh` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素双曲正弦。 |
 | `pd_op.softplus` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `beta: double = 1.0`, `threshold: double = 20.0`, `precision: str = "float"` | 带 `beta` 和 `threshold` 的平滑整流。 |
 | `pd_op.softsign` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 计算 `x / (1 + abs(x))`。 |
 | `pd_op.sqrt` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素平方根。 |
 | `pd_op.subtract` | `x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 按广播规则相减。 |
+| `pd_op.sum_n` | `x[]` → `out` | 无 | 对 `N >= 1` 个同型浮点张量按广播规则逐元素求和。 |
 | `pd_op.swish` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 计算 `x * sigmoid(x)`。Default 的推理属性 `beta` 可将 sigmoid 的输入改为 `beta * x`，缺省为 `1`。 [Default 一元算子] |
 | `pd_op.tan` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素正切。 |
 | `pd_op.tanh` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `precision: str = "float"` | 逐元素双曲正切。 |
+| `pd_op.thresholded_relu` | `x, x_scale, x_zp, out_scale, out_zp` → `out` | `alpha: float = 1.0`, `precision: str = "float"` | 阈值 ReLU：`x > alpha` 保留 `x`，否则输出 `0`。 |
 | `pd_op.where` | `condition, x, y` → `out` | 无 | 三个输入按尾轴进行多向广播，按布尔 `condition` 在同型的 `x`、`y` 中逐元素选择，保持数据类型。 |
 
 ### 归约与归一化
@@ -146,6 +159,8 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.gather_elements` | `x, index` → `out` | `axis: int64_t = 0` | 与输入同秩的逐元素索引采集：在 `axis` 维用 `index` 对应位置的值（支持负索引）替换坐标，输出形状与 `index` 相同。 |
 | `pd_op.gather_nd` | `x, index` → `out` | 无 | 由 `index` 最后一维的坐标组索引输入切片。 |
 | `pd_op.scatter_nd` | `x, index, updates` → `out` | 无 | 把 `updates` 写到 `index` 指定的输入位置。 |
+| `pd_op.deform_conv2d` | `x, filter, offset, bias` → `out` | `kernel_size, strides, paddings, dilations, data_format` | Default 二维可变形卷积。X、offset、Y 采用 NHWC，常量 filter 采用 OIHW，bias 统一为 FP32 向量，省略时补零。padding 按上、左、下、右排列。 |
+| `pd_op.deform_conv2d_mmt4d` | `x, packed_filter, offset, bias` → `out` | 上述几何及 `logical_weight_shape, mb, nb, kb, perm_inner` | 专化时保留原 OIHW 形状。预打包权重的末两轴由 perm_inner 决定。运行期按输出位置分块，将双线性采样值直接写入 MMT4D 左矩阵。 |
 | `pd_op.grid_sample` | `x, grid` → `out` | `mode: str = "bilinear"`, `padding_mode: str = "zeros"`, `align_corners: bool = true`, `data_format: str = "NCHW"` | 二维双线性或最近邻采样。X 和 out 同为 NCHW 或 NHWC，out 的批次、通道和类型取自 X，高宽取自 `grid[N,Hout,Wout,2]`。网格尾轴为 (x,y)。ONNX 导入显式写入其缺省值 `align_corners=false`。 |
 | `pd_op.depth_to_space` | `x` → `out` | `blocksize: int64_t`, `mode: str = "DCR"`, `data_format: str = "NCHW"`, `out_shape: int64_t[] = {}` | 按 `blocksize` 把通道数据重排到两个空间轴，排列由 `mode` 选择。 |
 | `pd_op.resize1d` | `x` → `out` | `out_shape: int64_t[]`, `data_format: str = "NWC"`, `mode: str = "nearest"`, `coordinate_transformation_mode: str = "half_pixel"`, `nearest_mode: str = "round_prefer_floor"` | 在一维空间轴上重采样，目标尺寸来自 `out_shape`。 |
@@ -188,7 +203,7 @@ MatMul 绑定原节点的结果和来源信息。
 
 ### 导入和构造的实际表示
 
-- 张量列表构造形式以 `builtin.combine` 的单个 `VectorType` 值传给 `pd_op.concat` 或 `pd_op.add_n`。导入形式可把列表元素直接排成操作数。通用 `pd_op.split` 构造路径返回一个含分段成员的 `VectorType` 值，可用 `builtin.slice` 或 `builtin.split` 读取。导入形式每段一个结果，分段属性为 `split`、`num` 或 `num_outputs`，后者表示向上取整的段长和可能更短的尾段。兼容定义 `pd_op.split_with_num` 的通用构造沿用单结果回退，调用方可指定向量结果类型。 [通用构造] [SpineGraph 导入器] [CINN 兼容改写]
+- 张量列表构造形式以 `builtin.combine` 的单个 `VectorType` 值传给 `pd_op.concat`。导入形式可把列表元素直接排成操作数。通用 `pd_op.split` 构造路径返回一个含分段成员的 `VectorType` 值，可用 `builtin.slice` 或 `builtin.split` 读取。导入形式每段一个结果，分段属性为 `split`、`num` 或 `num_outputs`，后者表示向上取整的段长和可能更短的尾段。兼容定义 `pd_op.split_with_num` 的通用构造沿用单结果回退，调用方可指定向量结果类型。 [通用构造] [SpineGraph 导入器] [CINN 兼容改写]
 - 直接构造时，星号参数按声明顺序成为操作数。例如 `pd_op.scale(x, scale, bias)` 显式传值时两个标量都可物化，省略时构造器补标量 `scale=1` 和属性 `bias=0`。用于承载标量的 `pd_op.full` 本身由生成器直接写入 `shape`、`value`、`dtype`、`place` 属性。导入形式可把 `reshape` 的 `shape`、`squeeze` 或 `unsqueeze` 的 `axis` 以及常量归约 `axis` 留在属性里。`reshape` 的 `result_axis_roles` 若显式存在，其长度等于结果秩，每项取 `AxisRole` 枚举之一。空数组描述零秩结果，省略属性表示由分析推导。 [通用构造] [SpineGraph 导入器] [Reshape 轴角色]
 - `pd_op.assign_value` 的 `values` 长度必须为 1 或等于结果元素数。`shape=[]` 产生一个标量，含零长维的形状允许空列表。静态和符号推断可读取一维 INT32/INT64 结果作为参数。编译器把可解析的 view 参数折入属性，把用作数据的结果放进 `pd_op.module_init` 统一物化。TileCompiler 对物化张量沿用各维长度为正的约束。 [字面量读取] [初始化准备]
 - 通用定义中的计算模式 `precision` 为 `"float"` 或 `"int8"`，张量元素类型由各个 SSA 值的类型给出。Conv、MatMul 和归一化等固定槽位形式会补空操作数。例如普通的无偏置浮点 Conv/MatMul 会保留空偏置槽和空编码槽。逐元素浮点形式保留实际操作数，编码一元形式统一为 `(x, x_scale, x_zp, out_scale, out_zp)`，编码二元形式统一为 `(x, y, x_scale, x_zp, y_scale, y_zp, out_scale, out_zp)`。其中 `clip` 的 `min`、`max`，以及编码 `mean`、`sum` 的 `axis` 保留为属性。Conv/MatMul 的 `out_dtype` 可显式选择 INT8 计算的 F16/F32 实值结果，此时两个输出编码槽留空。 [通用构造] [量化操作数] [QDQ 表示]
@@ -233,7 +248,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.col_sum` | `packed_weight, feature_zp → correction` | `weight_format: str` | 对已打包的 i8 权重求每个输出通道的 `-feature_zp * sum(weight)` 修正，保留通道块内轴，外层 group/tap 等独立块域展平。结果为 `i32[blocks, nb]`。 |
 | `pd_op.colsum_colscale_hp` | `weight, bias, in_scale, weight_scale, out_scale, in_zp, out_zp → hp_bias, hp_scale` | `channels: i64`、`weight_format: str` | 从已打包 i8 权重及实值 bias/scale 生成两条 `f16[channels]`。scale 为 `in_scale * weight_scale / out_scale`，bias 折入 `-in_zp * sum(weight) * scale + bias / out_scale + out_zp`。输出仅包含逻辑通道。 |
 
-`col_sum` 的 `weight_format` 接收 `"nc_kh_kw_nb"`、`"nc_kc_nb_kb"`、`"nc_kc_kb_nb"`、`"nc_kc_kw_nb_kb"`、`"nc_kc_kh_kw_nb_kb"`。`colsum_colscale_hp` 接收 `"nc_kc_nb_kb"` 和 `"nc_kc_kh_kw_nb_kb"`，支持前置 group 轴，输入和输出 zero point 均为 i8 标量，bias 为逻辑 F32 通道向量。 [Spine 构造与推断] [HP 准备内核] [QDQ 表示]
+`col_sum` 的 `weight_format` 接收 `"nc_kh_kw_nb"`、`"nc_kh_kw_m_nb"`、`"nc_kc_nb_kb"`、`"nc_kc_kb_nb"`、`"nc_kc_kw_nb_kb"`、`"nc_kc_kh_kw_nb_kb"`（其中 `"nc_kh_kw_m_nb"` 对分组 depthwise 权重 `[nc,kh,kw,m,nb]` 归约 `kh,kw` 并输出 `i32[nc, m*nb]`）。`colsum_colscale_hp` 接收 `"nc_kc_nb_kb"` 和 `"nc_kc_kh_kw_nb_kb"`，支持前置 group 轴，输入和输出 zero point 均为 i8 标量，bias 为逻辑 F32 通道向量。 [Spine 构造与推断] [HP 准备内核] [QDQ 表示]
 
 ### 卷积与矩阵乘算法
 
@@ -246,11 +261,12 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.conv1d_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, perm_inner, precision` | 将一维卷积窗口展开后做分块矩阵乘。 |
 | `pd_op.conv2d_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, perm_inner, precision` | 将二维卷积窗口展开后做分块矩阵乘。 |
 | `pd_op.conv3d_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, perm_inner, precision` | 将三维卷积窗口展开后做分块矩阵乘。 |
-| `pd_op.conv2d_im2col_mmt4d_with_binary` | 上述固定九项，再接 `residual, residual_scale, residual_zp, output_scale, output_zp → out` | 继承二维 im2col 属性，要求 `binary_type="add"` | 融合 INT8 卷积和残差相加。结果为与残差同类型同形状的四维 I8 张量，复用残差存储并形成新的 SSA 值。 |
+| `pd_op.conv2d_im2col_mmt4d_with_binary` | 上述固定九项，再接 `residual, residual_scale, residual_zp, output_scale, output_zp → out` | 继承二维 im2col 属性，要求 `binary_type="add"` | 融合 INT8 卷积和残差相加。无副作用，`residual` 只读，输出独立分配的同类型同形状四维 I8 张量，使用不含 `InplaceADD` 的标准 epilogue。 |
 | `pd_op.conv2d_expand_im2col_mmt4d` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, precision` | 接收已完成轴移动、补值和通道对齐的 NHWC 输入。要求 `paddings=[0,0,0,0]`，`kernel_size` 是扩展后窗口，结果沿用输入元素类型。 |
 | `pd_op.conv1d_direct` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, precision` | 一维直接卷积，预打包权重保留 `kw` 轴。 |
 | `pd_op.conv2d_direct` | 上述固定九项 → `out` | 卷积几何、`mb, nb, kb, epilogue, group, precision` | 二维直接卷积，预打包权重保留 `kh, kw` 轴。 |
 | `pd_op.conv2d_dw` | 上述固定九项 → `out` | 卷积几何、`mb, nb, epilogue, precision` | 输入通道各自独立的二维 depthwise 卷积，消费 `[nc,kh,kw,nb]` 权重，结果沿用输入元素类型。 |
+| `pd_op.conv2d_gdw` | 上述固定九项 → `out` | 卷积几何、`mb, nb, multiplier, epilogue, precision` | 通道倍增 `multiplier ∈ {2, 4}` 的二维分组 depthwise 卷积（`group == cin`，`cout == cin * multiplier`），消费 `[nc,kh,kw,m,nb]` 权重，结果沿用输入元素类型；一维 NWC 同类卷积通过 `unsqueeze -> conv2d_gdw -> squeeze` 复用。 |
 | `pd_op.conv1d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NWC 上做一维分块转置卷积，计算后累加重叠窗口。 |
 | `pd_op.conv2d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NHWC 上做二维分块转置卷积，计算后累加重叠窗口。 |
 | `pd_op.conv3d_transpose_mmt4d` | `input, packed_weight, bias?, min?, max?, scale?, correction?, input_zp?, output_zp? → out` | 卷积几何、`mb, nb, kb, perm_inner, group, matrix_kernel, pack_pad_row` | 在 NDHWC 上做三维分块转置卷积，计算后累加重叠窗口。 |
@@ -261,7 +277,7 @@ MatMul 绑定原节点的结果和来源信息。
 
 ### 预打包权重
 
-所有结果均沿用权重的元素类型。符号 `G` 为组数，`OCg`、`ICg` 为组内通道数。正向卷积的逻辑权重首维为总输出通道数、次维为 `ICg`，转置卷积的逻辑权重首维为总输入通道数、次维为 `OCg`。除 depthwise 和普通 MatMul 的打包外，结果首轴为 `G`，包括单组情形。 [Spine 定义] [Spine 构造与推断]
+所有结果均沿用权重的元素类型。符号 `G` 为组数，`OCg`、`ICg` 为组内通道数。正向卷积的逻辑权重首维为总输出通道数、次维为 `ICg`，转置卷积的逻辑权重首维为总输入通道数、次维为 `OCg`。除 depthwise、grouped depthwise 和普通 MatMul 的打包外，结果首轴为 `G`，包括单组情形。 [Spine 定义] [Spine 构造与推断]
 
 | PIR 名称 | 操作数 → 结果 | 属性 | 语义 |
 | --- | --- | --- | --- |
@@ -271,6 +287,7 @@ MatMul 绑定原节点的结果和来源信息。
 | `pd_op.conv1d_direct_pack_weight` | `weight → packed_weight` | `nb, kb, group=1` | OIW → `[G,nc,kc,kw,nb,kb]`，K 分块只沿组内输入通道。 |
 | `pd_op.conv2d_direct_pack_weight` | `weight → packed_weight` | `nb, kb, group=1` | OIHW → `[G,nc,kc,kh,kw,nb,kb]`，K 分块只沿组内输入通道。 |
 | `pd_op.conv2d_dw_pack_weight` | `weight → packed_weight` | `nb` | `[IC,1,KH,KW]` 或 `[IC,KH,KW]` → `[ceil(IC/nb),KH,KW,nb]`，通道尾块补零。 |
+| `pd_op.conv2d_gdw_pack_weight` | `weight → packed_weight` | `nb, multiplier` | `[IC*M,1,KH,KW]` 或 `[IC*M,1,KW]`（一维 `KH=1`）→ `[ceil(IC/nb),KH,KW,M,nb]`，`M ∈ {2, 4}`，输入通道尾块补零。 |
 | `pd_op.conv1d_transpose_mmt4d_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group` | IOW → `[G,KW,ceil(OCg/nb),ceil(ICg/kb),nb,kb]`，每个窗口位置独立分块。 |
 | `pd_op.conv2d_transpose_mmt4d_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group` | IOHW → `[G,KH*KW,ceil(OCg/nb),ceil(ICg/kb),nb,kb]`。 |
 | `pd_op.conv3d_transpose_mmt4d_pack_weight` | `weight → packed_weight` | `nb, kb, perm_inner, group` | IODHW → `[G,KD*KH*KW,ceil(OCg/nb),ceil(ICg/kb),nb,kb]`。 |

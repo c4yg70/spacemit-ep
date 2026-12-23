@@ -136,12 +136,13 @@ void FinalizeConstantBindings(tile_compiler::SpineGraphImportResult & imported) 
 TargetSpecializationOptions DefaultSpecializationOptions(bool disable_float16_epilogue) {
     TargetSpecializationOptions options;
     options.disable_float16_epilogue = disable_float16_epilogue;
-    options.enable_inplace_conv_add = true;
+    options.enable_conv_add_fusion = true;
     auto & policy = options.algorithms;
     policy.conv_transpose = dialect::ir::OpSpecializationPolicy::ConvTransposePlan::kRuntimeNd;
     policy.real_conv_transpose_output = true;
     policy.dynamic_zero_point = true;
     policy.fp32_conv_reduction = true;
+    policy.deform_conv2d = dialect::ir::OpSpecializationPolicy::DeformConvPlan::kNative;
     policy.matmul.promote_vectors = true;
     policy.matmul.prepacked_transpose_a = true;
     policy.matmul.require_fixed_positive_rhs = true;
@@ -184,7 +185,7 @@ void RunPassesTargetSpecialization(tile_compiler::SpineGraphImportResult & impor
         pm.AddPass(graph.Bind(dialect::ir::CreateOpSpecializationPass(
             target, options.disable_float16_epilogue, options.algorithms)));
         pm.AddPass(graph.Bind(dialect::ir::CreateEpilogueFusionPass()));
-        if (options.enable_inplace_conv_add)
+        if (options.enable_conv_add_fusion)
             pm.AddPass(graph.Bind(dialect::ir::CreateConvAddFusionPass(target, options.disable_float16_epilogue)));
         pm.AddPass(graph.Bind(::pir::CreateGraphDeadCodeEliminationPass()));
         pm.AddPass(graph.Bind(::pir::CreateCommonSubexpressionEliminationPass()));

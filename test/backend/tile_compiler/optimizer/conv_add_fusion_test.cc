@@ -188,7 +188,7 @@ TEST(OptimizerConvAddFusion, QuantizedPointwiseConvPreservesBothEncodings) {
         const bool narrow = DefaultTestCapabilities().VlenBits() == 256;
         EXPECT_EQ(pir::IntAttr(op, "nb"), narrow ? 16 : 32);
         EXPECT_EQ(pir::IntAttr(op, "kb"), narrow ? 8 : 16);
-        EXPECT_EQ(pir::IntAttr(op, "epilogue"), 480);
+        EXPECT_EQ(pir::IntAttr(op, "epilogue"), 224);
     }
 }
 
@@ -200,34 +200,38 @@ TEST(OptimizerConvAddFusion, TileCompilerKeepsAnExecutableUnfusedGraph) {
     EXPECT_EQ(Find(imported, "pd_op.add").size(), 1u);
 }
 
-TEST(OptimizerConvAddFusion, TargetOptionsControlInplaceFusionAfterSharedFrontend) {
+TEST(OptimizerConvAddFusion, TargetOptionsControlConvAddFusionAfterSharedFrontend) {
     auto source = MakeResidualGraph();
-    for (const bool enable_inplace : { false, true }) {
-        SCOPED_TRACE(enable_inplace);
+    for (const bool enable_fusion : { false, true }) {
+        SCOPED_TRACE(enable_fusion);
         auto imported = cinn::tile_compiler::SpineGraphImporter::ImportForAnalysis(*source.graph, source.data);
         cinn::tile_compiler::FrontendPassOptions frontend_options;
         frontend_options.qdq.bindings = { pir::QdqBinding::ExtendedPointwise };
         cinn::tile_compiler::RunPassesFrontendCommon(imported, frontend_options);
         cinn::hlir::framework::TargetSpecializationOptions target_options;
-        target_options.enable_inplace_conv_add = enable_inplace;
+        target_options.enable_conv_add_fusion = enable_fusion;
         cinn::hlir::framework::RunPassesTargetSpecialization(imported, DefaultTestTarget(), target_options);
         auto * output = imported.outputs.front().defining_op();
         ASSERT_NE(output, nullptr);
-        EXPECT_EQ(output->name(), enable_inplace ? "pd_op.conv2d_im2col_mmt4d_with_binary" : "pd_op.add");
-        EXPECT_EQ(Find(imported, "pd_op.conv2d_im2col_mmt4d").size(), enable_inplace ? 0u : 1u);
+        EXPECT_EQ(output->name(), enable_fusion ? "pd_op.conv2d_im2col_mmt4d_with_binary" : "pd_op.add");
+        EXPECT_EQ(Find(imported, "pd_op.conv2d_im2col_mmt4d").size(), enable_fusion ? 0u : 1u);
         EXPECT_EQ(Find(imported, "pd_op.module_init").size(), 1u);
         EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
     }
 }
 
-TEST(OptimizerConvAddFusion, ExportedResidualPreventsDestructiveFusion) {
-    auto source   = MakeResidualGraph(false, true);
-    auto imported = OptimizeResidual(source, true);
-    EXPECT_TRUE(Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary").empty());
-    EXPECT_EQ(Find(imported, "pd_op.add").size(), 1u);
+TEST(OptimizerConvAddFusion, ExportedResidualFusesWithoutMutatingResidual) {
+    auto       source   = MakeResidualGraph(false, true);
+    auto       imported = OptimizeResidual(source, true);
+    const auto fused    = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
+    ASSERT_EQ(fused.size(), 1u);
+    EXPECT_TRUE(Find(imported, "pd_op.add").empty());
+    EXPECT_EQ(Output(imported, "y"), fused.front()->result(0));
+    EXPECT_EQ(Output(imported, "residual_q"), fused.front()->operand_source(9));
+    EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
 }
 
-TEST(OptimizerConvAddFusion, MovingFeatureReadDoesNotCrossAnEarlierInplaceWrite) {
+TEST(OptimizerConvAddFusion, PureSsaAllowsFusionAcrossSiblingBranches) {
     SpineGraphTestBuilder b("conv_add_feature_versions");
     InitializerData       data;
     const SpineDims       shape{ 1, 2, 3, 3 };
@@ -286,27 +290,20 @@ TEST(OptimizerConvAddFusion, MovingFeatureReadDoesNotCrossAnEarlierInplaceWrite)
     auto * main_conv = main_add->operand_source(0).defining_op();
     ASSERT_EQ(main_conv->name(), "pd_op.conv2d_im2col_mmt4d");
     ASSERT_EQ(early_add->operand_source(1), main_conv->operand_source(0));
-    const auto main_output = Output(imported, "y");
-    // Establish a valid schedule: main reads the old feature, then early Add
-    // overwrites it. Moving main to its Add would read the overwritten version.
     early_add->MoveTo(imported.program->block(), *main_add);
     ASSERT_TRUE(Before(main_conv, early_add));
     ASSERT_TRUE(Before(early_add, main_add));
     ASSERT_TRUE(HasValidSsaOrder(*imported.program->block()));
     RunResidualPass(imported, cinn::dialect::ir::CreateConvAddFusionPass(DefaultTestTarget()));
     const auto fused = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
-    ASSERT_EQ(fused.size(), 1u);
-    ASSERT_EQ(Output(imported, "early_out"), fused.front()->result(0));
-    const auto remaining_adds  = Find(imported, "pd_op.add");
-    const auto remaining_convs = Find(imported, "pd_op.conv2d_im2col_mmt4d");
-    ASSERT_EQ(remaining_adds.size(), 1u);
-    ASSERT_EQ(remaining_convs.size(), 1u);
-    ASSERT_EQ(remaining_adds.front(), main_add);
-    ASSERT_EQ(remaining_convs.front(), main_conv);
-    EXPECT_EQ(Output(imported, "y"), main_output);
-    EXPECT_EQ(main_add->operand_source(0).defining_op(), main_conv);
-    EXPECT_EQ(fused.front()->operand_source(9), main_conv->operand_source(0));
-    EXPECT_TRUE(Before(main_conv, fused.front()));
+    ASSERT_EQ(fused.size(), 2u);
+    EXPECT_TRUE(Find(imported, "pd_op.add").empty());
+    EXPECT_TRUE(Find(imported, "pd_op.conv2d_im2col_mmt4d").empty());
+    EXPECT_EQ(Output(imported, "early_out").defining_op()->name(), "pd_op.conv2d_im2col_mmt4d_with_binary");
+    EXPECT_EQ(Output(imported, "y").defining_op()->name(), "pd_op.conv2d_im2col_mmt4d_with_binary");
+    EXPECT_EQ(Output(imported, "early_out").defining_op()->operand_source(9),
+              Output(imported, "y").defining_op()->operand_source(0));
+    EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
 }
 
 TEST(OptimizerConvAddFusion, DisabledHpKeepsOrdinaryResidualFusion) {
@@ -315,7 +312,7 @@ TEST(OptimizerConvAddFusion, DisabledHpKeepsOrdinaryResidualFusion) {
     const auto fused    = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
     ASSERT_EQ(fused.size(), 1u);
     EXPECT_EQ(pir::IntAttr(fused.front(), "mb"), DefaultTestCapabilities().VlenBits() == 256 ? 8 : 16);
-    EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), 396);
+    EXPECT_EQ(pir::IntAttr(fused.front(), "epilogue"), 140);
 }
 
 TEST(OptimizerConvAddFusion, UnsafeFinalAddScaleRejectsHp) {
@@ -326,38 +323,40 @@ TEST(OptimizerConvAddFusion, UnsafeFinalAddScaleRejectsHp) {
     auto * output     = Output(imported, "y").defining_op();
     ASSERT_NE(output, nullptr);
     ASSERT_EQ(output->name(), "pd_op.conv2d_im2col_mmt4d_with_binary");
-    EXPECT_EQ(pir::IntAttr(output, "epilogue"), 396);
+    EXPECT_EQ(pir::IntAttr(output, "epilogue"), 140);
 }
 
 TEST(OptimizerConvAddFusion, SafeScaleAllowsHpThrough256InputChannels) {
-    using cinn::hlir::framework::DecideConvInplaceAddTile;
+    using cinn::hlir::framework::DecideConvAddTile;
     const auto caps     = DefaultTestCapabilities();
-    const auto at_limit = DecideConvInplaceAddTile(caps, 256, true, false);
+    const auto at_limit = DecideConvAddTile(caps, 256, true, false);
     ASSERT_TRUE(at_limit);
     EXPECT_TRUE(at_limit->hp_epilogue);
 
-    const auto above_limit = DecideConvInplaceAddTile(caps, 257, true, false);
+    const auto above_limit = DecideConvAddTile(caps, 257, true, false);
     ASSERT_TRUE(above_limit);
     EXPECT_FALSE(above_limit->hp_epilogue);
 }
 
-TEST(OptimizerConvAddFusion, LateViewReaderPreventsDestructiveFusion) {
+TEST(OptimizerConvAddFusion, LateViewReaderStillAllowsOutOfPlaceFusion) {
     auto   source   = MakeResidualGraph(false, false, ResidualUse::View);
     auto   imported = PrepareResidual(source);
     auto * add      = Output(imported, "y").defining_op();
     auto * observer = Output(imported, "observed").defining_op();
     ASSERT_EQ(add->name(), "pd_op.add");
     ASSERT_EQ(observer->name(), "pd_op.cast");
-    ASSERT_EQ(pir::ExactViewRoot(observer->operand_source(0)), add->operand_source(1));
-    // The view may be formed early; its actual memory reader must run after
-    // Add to make overwriting this old residual version illegal.
+    const auto residual = add->operand_source(1);
+    ASSERT_EQ(pir::ExactViewRoot(observer->operand_source(0)), residual);
     observer->MoveTo(imported.program->block(), imported.program->block()->end());
     ASSERT_TRUE(Before(add, observer));
     ASSERT_TRUE(HasValidSsaOrder(*imported.program->block()));
     RunResidualPass(imported, cinn::dialect::ir::CreateConvAddFusionPass(DefaultTestTarget()));
-    ASSERT_TRUE(Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary").empty());
-    EXPECT_EQ(Output(imported, "y"), add->result(0));
-    EXPECT_EQ(pir::ExactViewRoot(observer->operand_source(0)), add->operand_source(1));
+    const auto fused = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
+    ASSERT_EQ(fused.size(), 1u);
+    EXPECT_EQ(Output(imported, "y"), fused.front()->result(0));
+    EXPECT_EQ(fused.front()->operand_source(9), residual);
+    EXPECT_EQ(pir::ExactViewRoot(observer->operand_source(0)), residual);
+    EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
 }
 
 TEST(OptimizerConvAddFusion, UnsupportedGeometryAndUnknownShapesStayUnfused) {
@@ -369,18 +368,58 @@ TEST(OptimizerConvAddFusion, UnsupportedGeometryAndUnknownShapesStayUnfused) {
     }
 }
 
-TEST(OptimizerConvAddFusion, CseKeepsObservedResidualIndependentOfWritableStorage) {
+TEST(OptimizerConvAddFusion, CseDeduplicatesSharedResidualProducer) {
     auto       source   = MakeResidualGraph(false, false, ResidualUse::Duplicate);
     auto       imported = OptimizeResidual(source, true);
     const auto fused    = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
     ASSERT_EQ(fused.size(), 1u);
     auto * observer = Output(imported, "observed").defining_op();
     ASSERT_EQ(observer->name(), "pd_op.cast");
-    const auto writable = fused.front()->operand_source(9), observed = observer->operand_source(0);
-    ASSERT_EQ(writable.defining_op()->name(), "pd_op.quantize_linear");
-    ASSERT_EQ(observed.defining_op()->name(), "pd_op.quantize_linear");
-    EXPECT_NE(pir::InplaceStorageRoot(writable), pir::InplaceStorageRoot(observed));
-    EXPECT_EQ(writable.defining_op()->operand_source(0), observed.defining_op()->operand_source(0));
+    EXPECT_EQ(fused.front()->operand_source(9), observer->operand_source(0));
     EXPECT_EQ(Output(imported, "y"), fused.front()->result(0));
+}
+
+TEST(OptimizerConvAddFusion, SelfResidualGraphInputFusesSafely) {
+    SpineGraphTestBuilder b("conv_add_self_residual");
+    InitializerData       data;
+    const SpineDims       shape{ 1, 3, 5, 4 };
+    b.AddInput("x", shape, core::dtype::kInt8);
+    b.AddInitializer("w", { 4, 4, 1, 1 }, core::dtype::kInt8);
+    b.AddInitializer("bias", { 4 }, core::dtype::kFloat32);
+    data["w"]           = Bytes(std::vector<int8_t>(16, 1));
+    data["bias"]        = Bytes(std::vector<float>(4, .0625f));
+    const auto encoding = [&](const std::string & name, float scale, int8_t zero) {
+        b.AddInitializer(name + "s", {}, core::dtype::kFloat32);
+        b.AddInitializer(name + "z", {}, core::dtype::kInt8);
+        data[name + "s"] = Bytes<float>({ scale });
+        data[name + "z"] = Bytes<int8_t>({ zero });
+    };
+    encoding("x", .125f, 3);
+    encoding("w", .5f, 0);
+    encoding("c", .5f, -3);
+    encoding("y", .125f, -8);
+    b.AddTensor("xdq", shape, core::dtype::kFloat32);
+    b.AddTensor("wdq", { 4, 4, 1, 1 }, core::dtype::kFloat32);
+    b.AddTensor("conv_real", shape, core::dtype::kFloat32);
+    b.AddTensor("conv_q", shape, core::dtype::kInt8);
+    b.AddTensor("conv_dq", shape, core::dtype::kFloat32);
+    b.AddTensor("sum", shape, core::dtype::kFloat32);
+    b.AddOutput("y", shape, core::dtype::kInt8);
+    b.AddNode("decode_x", "DequantizeLinear", { "x", "xs", "xz" }, { "xdq" });
+    b.AddNode("decode_w", "DequantizeLinear", { "w", "ws", "wz" }, { "wdq" });
+    auto & conv     = b.AddNode("conv", "Conv", { "xdq", "wdq", "bias" }, { "conv_real" });
+    conv.OpDomain() = framework::kMSInternalNHWCDomain;
+    b.AddNode("encode_conv", "QuantizeLinear", { "conv_real", "cs", "cz" }, { "conv_q" });
+    b.AddNode("decode_conv", "DequantizeLinear", { "conv_q", "cs", "cz" }, { "conv_dq" });
+    b.AddNode("add", "Add", { "conv_dq", "xdq" }, { "sum" });
+    b.AddNode("encode_output", "QuantizeLinear", { "sum", "ys", "yz" }, { "y" });
+    ResidualGraph source{ b.Build(), std::move(data) };
+    auto          imported = OptimizeResidual(source, true);
+    const auto    fused    = Find(imported, "pd_op.conv2d_im2col_mmt4d_with_binary");
+    ASSERT_EQ(fused.size(), 1u);
+    EXPECT_EQ(fused.front()->operand_source(0), imported.inputs.front());
+    EXPECT_EQ(fused.front()->operand_source(9), imported.inputs.front());
+    EXPECT_EQ(Output(imported, "y"), fused.front()->result(0));
+    EXPECT_TRUE(HasValidSsaOrder(*imported.program->block()));
 }
 }  // namespace spacemit::optimizer_test

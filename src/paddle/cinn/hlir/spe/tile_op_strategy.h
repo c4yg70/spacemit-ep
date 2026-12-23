@@ -40,6 +40,8 @@ class ColSumColScaleHpOp;
 class Conv2dDirectOp;
 class Conv2dDwOp;
 class Conv2dDwPackWeightOp;
+class Conv2dGdwOp;
+class Conv2dGdwPackWeightOp;
 class Conv2dMmt4dPackWeightOp;
 class Conv2dDirectPackWeightOp;
 class MatmulMmt4dPackWeightOp;
@@ -202,6 +204,9 @@ void VerifyBlockAccess(const OpTileInvocation &   invocation,
                        uint32_t                   access_id,
                        const NormalizedWindow2D & normalized);
 
+// Prove an additional lowering invariant on the invocation's frozen coverage grid.
+void VerifyInvocationPredicate(const OpTileInvocation & invocation, const ir::Expr & predicate);
+
 // Target, frozen schedule and preparation state. All geometry belongs to the
 // explicit invocation, never to an operation/tensor-name lookup in context.
 struct TileLoweringContext {
@@ -224,6 +229,9 @@ struct TileLoweringContext {
     // entry. An op appends computed preparation here and returns its tile body.
     std::vector<ir::stmt::StmtRef> *           worker_prepare{ nullptr };
     std::optional<framework::WorkerBatchRange> worker_batches;
+    // Floating GeluErf precision policy: false (default) selects QuickGelu
+    // (precision_mode = 1); true selects exact GeluErf (precision_mode = 0).
+    bool                                       disable_quick_gelu{ false };
 
     /// Per-worker TCM (shared buffer) capacity in bytes, read directly off the
     /// target's backend handle (`spert::backend_info(...).shared_mem_size`) — the
@@ -389,23 +397,25 @@ ir::Expr MakeSpeEpilogueUpdate(const ir::Expr & previous, std::string field_path
 /// Build the nested `spe_unary_config` ir::Call for a parameterized unary.
 /// Clip carries explicit scalar min/max expressions, swish carries a fixed alpha = 1.0,
 /// HardSigmoid carries slope/offset, and HardSwish carries canonical 1/6, 0.5.
-/// GELU carries an explicit precision mode: floating erf GELU must not inherit
-/// the RVV null-config QuickGELU default. The tanh variant ignores this config.
+/// GELU carries an explicit precision mode: floating GeluErf defaults to
+/// QuickGELU (mode 1) unless `disable_quick_gelu` requests exact erf (mode 0).
+/// The tanh variant ignores this config.
 /// Plain elementwise unaries have no config and pass a placeholder expr instead
 /// — codegen renders it as nullptr.
 ///
-/// The `precision_mode` value that selects the library's table form. It is only
-/// defined for the quantized integer unary kernels.
-constexpr int64_t kSpeUnaryTableMode = 1;
+/// The `precision_mode` value that selects the library's table form for
+/// quantized integer unary kernels, and QuickGELU for floating GeluErf.
+constexpr int64_t kSpeUnaryTableMode     = 1;
+constexpr int64_t kSpeUnaryQuickGeluMode = 1;
 
 /// `precision_mode` is the site's request for one of the two implementations the
 /// library offers for the same op. A QUANTIZED (int8 -> int8) site asks for mode 1,
 /// which the library realizes as a 256-entry table over the int8 codes: the table
 /// is built from the very polynomial mode 0 evaluates per element, so the two are
-/// bit-identical and the table is pure savings. Every other site keeps mode 0,
-/// where the flag picks between two different floating-point approximations
-/// rather than a cheaper equal one. See MakeSpineUnaryConfig in
-/// spacemit_epc_core.h for the ABI-level contract.
+/// bit-identical and the table is pure savings. Floating `GeluErf` asks for mode 1
+/// (QuickGELU) by default and falls back to mode 0 (exact erf) when
+/// `SPACEMIT_EP_DISABLE_QUICK_GELU=1`. Every other floating site keeps mode 0.
+/// See MakeSpineUnaryConfig in spacemit_epc_core.h for the ABI-level contract.
 ir::Expr MakeSpeUnaryConfig(const std::string & kind, const std::vector<ir::Expr> & operands,
                             int64_t precision_mode = 0);
 
@@ -438,6 +448,10 @@ ir::stmt::BlockRef LowerConv2dDirect(const OpTileInvocation & invocation, const 
 /// pd_op.conv2d_dw: copy the [KH,KW,nb] weight block into scratch and run
 /// spe_conv2d_dw_nc DIRECTLY over the input (row table, no feature staging).
 ir::stmt::BlockRef LowerDwConv(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
+
+/// pd_op.conv2d_gdw: copy the [KH,KW,M,nb] weight block into scratch and run
+/// spe_conv2d_gdw_nc DIRECTLY over the input (row table, no feature staging).
+ir::stmt::BlockRef LowerGdwConv(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
 /// NHWC Resize: direct full-image gather into a tiled output, no feature staging.
 ir::stmt::BlockRef LowerResize2d(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
@@ -488,6 +502,9 @@ ir::stmt::BlockRef LowerConv2dDirectPackWeight(const OpTileInvocation & invocati
 
 /// pd_op.conv2d_dw_pack_weight: spe_conv2d_dw_pack_weight ([ic,kh,kw] -> [nc,kh,kw,nb]).
 ir::stmt::BlockRef LowerConv2dDwPackWeight(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
+
+/// pd_op.conv2d_gdw_pack_weight: spe_conv2d_gdw_pack_weight ([oc,1,(kh,)kw] -> [nc,kh,kw,m,nb]).
+ir::stmt::BlockRef LowerConv2dGdwPackWeight(const OpTileInvocation & invocation, const TileLoweringContext & ctx);
 
 /// pd_op.matmul_mmt4d_pack_weight: spe_pack (generic, perm selects [nc,kc,nb,kb]).
 ir::stmt::BlockRef LowerMatmulPackWeight(const OpTileInvocation & invocation, const TileLoweringContext & ctx);

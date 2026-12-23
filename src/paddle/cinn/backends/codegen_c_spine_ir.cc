@@ -1704,6 +1704,24 @@ void CodeGenCSpine::EmitUnaryConfigExpression(const ir::Call * op) {
                 "(spe_unary_op::HardSwish, 0.0f, 0.0f, 1.0f / 6.0f, 0.5f, " + mode + "))";
         return;
     }
+    if (kind == "shrink") {
+        PADDLE_ENFORCE_EQ(op->read_args.size(), 2u,
+                          ::common::errors::InvalidArgument("shrink config expects bias and lambd"));
+        str_ += std::string(kSpineTemp) + "(" + kSpineUnaryConfig + "(spe_unary_op::Shrink, 0.0f, 0.0f, ";
+        IrPrinter::Visit(op->read_args[0]);
+        str_ += ", ";
+        IrPrinter::Visit(op->read_args[1]);
+        str_ += ", " + mode + "))";
+        return;
+    }
+    if (kind == "thresholded_relu") {
+        PADDLE_ENFORCE_EQ(op->read_args.size(), 1u,
+                          ::common::errors::InvalidArgument("thresholded_relu config expects alpha"));
+        str_ += std::string(kSpineTemp) + "(" + kSpineUnaryConfig + "(spe_unary_op::ThresholdedRelu, 0.0f, 0.0f, ";
+        IrPrinter::Visit(op->read_args[0]);
+        str_ += ", 0.0f, " + mode + "))";
+        return;
+    }
     PADDLE_THROW(::common::errors::InvalidArgument("unknown spe_unary_config kind '%s'", kind));
 }
 

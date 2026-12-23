@@ -7,6 +7,13 @@
 namespace spacemit::operator_impl::detail {
 inline std::array<int64_t, 5> PackedCorrectionShape(const SpineTensorInfo & weight, const std::string & format) {
     const auto & dims = weight.shape;
+    if (format == "nc_kh_kw_m_nb") {
+        SPINE_EXPECT(dims.size() == 5, "Default invalid GDW packed correction weight");
+        for (auto extent : dims) {
+            SPINE_EXPECT(extent > 0, "Default correction weight requires positive extents");
+        }
+        return { dims[0], 1, Multiply(dims[1], dims[2]), Multiply(dims[3], dims[4]), 1 };
+    }
     const size_t rank = format == "nc_kc_kh_kw_nb_kb" ? 6 : format == "nc_kc_kw_nb_kb" ? 5 : 4;
     SPINE_EXPECT(dims.size() >= rank && (format == "nc_kc_nb_kb" || dims.size() <= rank + 1),
                  "Default invalid packed correction weight");

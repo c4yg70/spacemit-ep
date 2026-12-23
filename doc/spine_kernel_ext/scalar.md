@@ -1,5 +1,9 @@
 通用内核的标量参考实现
 
+[`spe_deform_im2col_pack_2d`](../okf-helper/references/nn.md#spe_deform_im2col_pack_2d)
+按输出像素和采样点计算四邻双线性权重，以 FP32 累加后写入 A。K 维以通道为最内轴，
+不同采样点可以共享同一 KB 块。支持 FP16 M8/M16 和 FP32 M8，KB 均为 8。
+
 QDQ 使用有符号 i8 边界和 f32 量化参数。
 
 - 逐张量 Q/DQ、二元和一元量化以及浮点一元算子使用二维扩展。逐轴 Q/DQ 沿用公开的 spekernel API。
@@ -24,6 +28,9 @@ QDQ 使用有符号 i8 边界和 f32 量化参数。
   窗口组合有 3×3 s1/s2、5×5 s1/s2、7×7 s1 及 3×3 s1 d2。
   `spe_conv2d_dw_nc_common` 为任意正值运行时参数 `(kh, kw, sh, sw, dh, dw)` 导出对应的 NB16/32/64/128 参考实现。
   两者共用行表、打包权重和通道尾部约定。
+- `spe_conv2d_gdw_pack_weight` 与 `spe_conv2d_gdw_nc` 面向通道倍增 `mult ∈ {2, 4}` 的分组 depthwise 卷积。
+  打包将 `[IC*M,1,KH,KW]` 转为 `[NC,KH,KW,M,NB]` 并补零尾块；计算内核复用 20 参运行时几何行表 ABI，导出 FP32 `NB ∈ {16, 32}` 与 FP16/INT8 `NB ∈ {16, 32, 64}`（共 16 个实例）。
+  输出、偏置和量化缩放按逻辑通道 `cc*M+m` 寻址，INT8 `cols_sum` 按块内解交错 `[M, NB]` 寻址。单测目标 `spacemit_spekernel_ext_gdw_unit_test` 覆盖标量参考与产物选择约定。
 
 ## 二维逐元素算子族
 
@@ -31,6 +38,7 @@ QDQ 使用有符号 i8 边界和 f32 量化参数。
 具体实例、编码顺序、别名及兼容约束见[完整 OKF 约定](../okf-helper/references/pointwise_2d.md)。
 标量一元量化每个矩形只构建一次 LUT，普通二元算子仅在 MUL_ADD 时读取原输出。不使用公开的逐行派发封装。
 `spe_binary_2d` 新增同类型 FP32/FP16 的 `GegluErf`、`GegluTanh` 与 `Swiglu` 实例，均严格要求输入同形（拒绝广播），并在 FP32 域完成 `gelu(x) * gate` / `swish(x) * gate` 后窄化一次到输出类型。
+此外，`spe_unary_2d` 新增 `Expm1`/`Log1p`/`Round`/`Mish`/`ThresholdedRelu`（FP32/FP16）与 `Sign`/`Shrink`（FP32/FP16 与 8 种整数）；`spe_binary_2d` 新增 `ModFloor`（8 种整数）与 `ModTrunc`（8 种整数与 FP32/FP16）；`spe_bitwise_binary_2d` 新增无符号整数 `ShiftLeft`/`ShiftRight`；新增 `spe_nary_2d.cc` 提供 `Sum`/`Mean`（FP32/FP16）与 `Max`/`Min`（10 种类型，浮点 PropagateNaN）。
 
 `spe_cast_2d<int32_t/int64_t, bool>` 每个输出写一个字节，零写 `0`，非零写 `1`。输入输出的字节行距彼此独立。
 

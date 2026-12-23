@@ -24,6 +24,11 @@
 
 ### 构建
 
+构建时，CMake 按目标平台下载并校验 [spine-runtime 0.7.6](https://github.com/spacemit-com/spine-runtime/releases/tag/0.7.6)。
+x86_64 主工程和 RISC-V 子工程分别选择对应的包，OpenHarmony 使用独立的 musl 版本。
+本地开发可传 `-DSPINE_RUNTIME_SOURCE_DIR=/path/to/spine-runtime`，从已初始化子模块的独立源码树构建共享库。
+两种方式都只用于构建。安装和部署时需另外提供 SpeRT，见[发布包使用说明](Release_README.md#包形态与目录)。
+
 EP 使用预编译或已安装的 ONNX Runtime SDK。
 未设置 `ONNXRUNTIME_INSTALL_DIR` 时，CMake 会按目标平台自动从 `cmake/deps.txt` 下载对应架构的
 预编译 SDK（`rv64`、`rv64-ohos`、`x86_64`）。如需使用本地自定义 SDK，可将 `ONNXRUNTIME_INSTALL_DIR`
@@ -31,7 +36,7 @@ EP 使用预编译或已安装的 ONNX Runtime SDK。
 以下命令均从仓库根目录执行。将 `TOOLCHAIN_ROOT` 设为 RISC-V 工具链根目录，然后初始化子模块。
 
 ```bash
-git submodule update --init --recursive
+git submodule update --init thirdparty/spine-kernel
 ```
 
 #### RISC-V 64 交叉编译
@@ -113,7 +118,7 @@ bash scripts/release-package-spacemit-ort.sh riscv64 Release
 ```
 
 发布包包含 SDK 头文件、EP/ORT 库、示例和 Python wheel；仅当输入 ORT SDK 带有 perf 工具时，
-才会将它复制到发布包的 `bin/`。发布包同时携带 `libspacemit_core.so`，其中包含匹配的 SpeRT 运行时。
+才会将它复制到发布包的 `bin/`。发布包中的 `libspacemit_core.so` 动态链接外部 `libspert.so.1`。
 
 发布包包含本仓库构建的 [onnx_test_runner](tools/onnx_test_runner/README.md)，
 只依赖 ORT 公共 SDK 和 ONNX/protobuf，支持 CPU 或标准 plugin EP 精度测试，不使用 ORT 内部测试源码。
@@ -152,9 +157,9 @@ git -C thirdparty/spine-kernel status --short
 | `SPACEMIT_EP_BUILD_DUMP_IO_TENSOR` | `ON` | 启用 IO 张量导出功能 |
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE` | `ON` | 启用内核调试 Profile |
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL` | `OFF` | 启用详细 Profile |
-| `SPACEMIT_EP_BUILD_WITH_MEMORY_OPT` | `ON` | 启用内存复用优化 |
 | `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR` | `OFF` | 在 x86 主机构建中启用可选 MLIR 后端 |
 | `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 集成 llama.cpp LLM 引擎 |
+| `SPACEMIT_EP_DEPS_SOURCE` | `AUTO` | 依赖下载源：`AUTO`（Nexus 优先自动回退外部源）、`NEXUS`（仅使用 Nexus）、`UPSTREAM`（仅使用外部源） |
 
 主项目固定构建 CINN 编译器、ONNX Runtime EP 和独立 EPC runtime，配置时自动获取匹配的预编译 ORT SDK（或使用 `ONNXRUNTIME_INSTALL_DIR` 覆盖）。
 x86 构建还需要 RISC-V 工具链，用于编译器运行库包；设备库由内部 `cmake/spine_ccpkg_runtime` 子工程构建，不引入设备 ORT/ONNX/CINN。
@@ -163,25 +168,24 @@ Python wheel 仍由 `SPACEMIT_EP_BUILD_PYTHON` 和 `SPACEMIT_EP_BUILD_EPC_PYTHON
 
 ## 外部依赖
 
-SpacemiT 内部依赖通过 `git submodule`（位于 `thirdparty/`）管理；其余第三方库与预编译 ONNX Runtime SDK 通过 `cmake/deps.txt` + FetchContent 管理。
+`spine-kernel` 和可选的 `spine-mlir` 通过 Git 子模块管理。预编译 SpeRT、ONNX Runtime SDK 及第三方源码依赖通过 `cmake/deps.txt` + FetchContent/ExternalProject 管理。
+
+`cmake/deps.txt` 采用 `name;url1|url2;sha1` 三列格式，全部条目均在第二列通过 `|` 同时提供内网 Nexus（在前）与外部源（在后）链接。默认 `SPACEMIT_EP_DEPS_SOURCE=AUTO` 会按序自动回退；内网构建和 GitLab CI 可显式传入 `-DSPACEMIT_EP_DEPS_SOURCE=NEXUS` 仅从 Nexus 拉取，外网环境可传入 `-DSPACEMIT_EP_DEPS_SOURCE=UPSTREAM` 仅从外部源拉取。
 
 ### 更新子模块版本
 
 将某个子模块切换到新的 commit / tag / branch。先将 `SUBMODULE_REVISION` 设置为目标版本，
-以下以 `spine-runtime` 为例：
+以下以 `spine-kernel` 为例：
 
 ```bash
-SUBMODULE_PATH=thirdparty/spine-runtime
+SUBMODULE_PATH=thirdparty/spine-kernel
 git -C "$SUBMODULE_PATH" fetch
 git -C "$SUBMODULE_PATH" checkout "$SUBMODULE_REVISION"
 git add "$SUBMODULE_PATH"
 pre-commit run && git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 ```
 
-架构信息由 `spine-runtime` 提供。更新其子模块 `spine-tcm` 时，先在 `spine-runtime`
-仓库提交新的嵌套 gitlink，再在本仓库更新并提交 `thirdparty/spine-runtime` gitlink。
-
-同时需更新 `cmake/spacemit_extern.cmake` 中对应的注释（如有）。
+升级 SpeRT 时同步更新 `cmake/deps.txt` 中三个目标包的下载地址和校验值。
 
 关键依赖：
 
@@ -189,7 +193,7 @@ pre-commit run && git commit -m "Update $SUBMODULE_PATH to $SUBMODULE_REVISION"
 |------|------|------|------|
 | **onnxruntime** | 1.31.1+spacemit.a0 | FetchContent | 预编译 ONNX Runtime SDK（`cmake/deps.txt`） |
 | **spine-kernel** | 内部 | submodule | SpacemiT 高性能 RVV 内核库 |
-| **spine-runtime** | 内部 | submodule | 执行运行时及架构信息（递归包含 spine-tcm） |
+| **spine-runtime** | 0.7.6 | FetchContent | 执行运行时及架构信息，部署时由系统或外部安装提供 |
 | fmt | 11.2.0 | FetchContent | 格式化库 |
 | abseil-cpp | 20250512.0 | FetchContent | Google 基础库 |
 | googletest | 1.17.0 | FetchContent | 单元测试框架 |
@@ -213,7 +217,7 @@ cmake --build "$BUILD_DIR" --target spacemit_ep_test_framework spacemit_ep_test_
 framework_test="$BUILD_DIR/test/framework/spacemit_ep_test_framework"
 default_test="$BUILD_DIR/test/backend/default/spacemit_ep_test_backend_default"
 "$framework_test" --gtest_filter='DefaultShapeBucketOptions.*'
-cases='DefaultPartition.*:DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperatorManager.*:OperatorReshapeShapeDerived.*'
+cases='DefaultPartition.*:DefaultExecutionStages.*:DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperatorManager.*:OperatorReshapeShapeDerived.*'
 "$default_test" --gtest_filter="$cases" --gtest_list_tests
 "$default_test" --gtest_filter="$cases"
 ```
@@ -223,7 +227,8 @@ cases='DefaultPartition.*:DefaultShapeCache.*:RuntimeMemoryPlan.*:DefaultOperato
 | [DefaultShapeBucketOptions](../test/framework/spine_executor_factory_test.cc) | 缺省容量为 5。检查显式选项覆盖环境变量，拒绝零、负数和格式错误。 |
 | [DefaultPartition](../test/backend/default/runtime/default_tensor_layout_test.cc) | 编译返回时所有副本共享常量。静态副本已有输出形状和存储，动态副本能在失败后恢复而不重复打包。 |
 | [DefaultShapeCache](../test/backend/default/runtime/default_tensor_layout_test.cc) | 第二个输入变化也要换计划。验证 LRU、扩容后旧签名的地址、相同输出宽度下的不同 padding 和独立的共享算子状态。 |
-| [RuntimeMemoryPlan](../test/backend/default/runtime/runtime_memory_plan_test.cc) | 检查生命周期复用、空分配和块边界。将位置应用到新的描述符，并拒绝跨度或生命周期变化。 |
+| [DefaultExecutionStages](../test/backend/default/runtime/default_tensor_layout_test.cc) | 检查深度优先分支顺序、共享直接前驱的同层执行、多输入汇合、同层存储隔离、动态形状、重复输出重绑和协作算子异常退出。 |
+| [RuntimeMemoryPlan](../test/backend/default/runtime/runtime_memory_plan_test.cc) | 检查单 Arena 离线多策略排布、高水位几何扩容、拓扑身份校验、零字节与溢出边界。 |
 | [DefaultOperatorManager](../test/backend/default/runtime/operator_manager_test.cc) | 检查首次类型组合、后续目标和槽位不变性、调度资源变化及绑定失败后的不可执行状态。 |
 | [OperatorReshapeShapeDerived](../test/backend/default/operator/tensor/slice_test.cc) | 在地址和形状相同时只改形状向量的值，检查输出元数据。非法目标应使本次形状准备失败，后续合法请求应能重建。 |
 

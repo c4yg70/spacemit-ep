@@ -10,8 +10,11 @@ namespace cinn::tile_compiler {
 void FrontendOptimizer::Optimize(SpineGraphImportResult & imported, const common::Target & target,
                                  bool disable_float16_epilogue, int64_t dense_accuracy_level) {
     RunPassesFrontendCommon(imported, DefaultFrontendOptions(dense_accuracy_level));
-    hlir::framework::RunPassesTargetSpecialization(
-        imported, target, hlir::framework::DefaultSpecializationOptions(disable_float16_epilogue));
+    auto options = hlir::framework::DefaultSpecializationOptions(disable_float16_epilogue);
+    if (dense_accuracy_level == 0) {
+        options.algorithms.deform_conv2d = dialect::ir::OpSpecializationPolicy::DeformConvPlan::kFloat32;
+    }
+    hlir::framework::RunPassesTargetSpecialization(imported, target, options);
 }
 
 }  // namespace cinn::tile_compiler

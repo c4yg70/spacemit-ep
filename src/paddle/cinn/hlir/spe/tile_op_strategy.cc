@@ -708,6 +708,9 @@ ir::stmt::BlockRef LowerOp(const OpTileInvocation & invocation, const TileLoweri
     if (op->isa<::paddle::dialect::Conv2dDwOp>()) {
         return LowerDwConv(invocation, ctx);
     }
+    if (op->isa<::paddle::dialect::Conv2dGdwOp>()) {
+        return LowerGdwConv(invocation, ctx);
+    }
     if (op->isa<::paddle::dialect::Pool2DAvgOp>()) {
         return LowerPool2dAvg(invocation, ctx);
     }
@@ -759,6 +762,11 @@ ir::stmt::BlockRef LowerOp(const OpTileInvocation & invocation, const TileLoweri
     // Depthwise weight pack (pd_op.conv2d_dw_pack_weight), hoisted by PrepackHoist.
     if (const auto pack = op->dyn_cast<::paddle::dialect::Conv2dDwPackWeightOp>()) {
         return LowerConv2dDwPackWeight(invocation, ctx);
+    }
+
+    // Grouped depthwise weight pack (pd_op.conv2d_gdw_pack_weight), hoisted by PrepackHoist.
+    if (const auto pack = op->dyn_cast<::paddle::dialect::Conv2dGdwPackWeightOp>()) {
+        return LowerConv2dGdwPackWeight(invocation, ctx);
     }
 
     // Matmul rhs pack (pd_op.matmul_mmt4d_pack_weight): the rank-2 rhs packs

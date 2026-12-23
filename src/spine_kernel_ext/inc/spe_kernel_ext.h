@@ -19,6 +19,14 @@
 
 namespace mlir::speir::spekernel_ext {
 
+// One NHWC image and its NHWC (dy, dx) maps. Spatial pitches are in bytes.
+// The caller validates geometry and reserves [ceil(K/KB), MB, KB] for 0 < rows <= MB.
+struct DeformPack2D {
+    int64_t ih, iw, channels, ow;
+    int64_t kh, kw, sh, sw, dh, dw, pad_top, pad_left;
+    int64_t x_h_bytes, x_w_bytes, offset_h_bytes, offset_w_bytes;
+};
+
 // The reduction axis is always N. NC reduces the rows of [N,C], CN
 // reduces the columns of [C,N]. Both accept (c, n) in that order and write
 // c results. Offsets and strides are bytes. out_stride[0] steps results.
@@ -90,15 +98,25 @@ enum class spe_logical_op : int64_t {
 };
 
 enum class spe_bitwise_op : int64_t {
-    Not = 0,
-    And = 1,
-    Or  = 2,
-    Xor = 3,
+    Not        = 0,
+    And        = 1,
+    Or         = 2,
+    Xor        = 3,
+    ShiftLeft  = 4,
+    ShiftRight = 5,
 };
 
 }  // namespace mlir::speir::spekernel_ext
 
 namespace mlir::speir::spekernel_ext::scalar {
+
+template <typename T, int MB, int KB>
+void spe_deform_im2col_pack_2d(const T *            image,
+                               const T *            offsets,
+                               const DeformPack2D & geometry,
+                               int64_t              first_pixel,
+                               int64_t              rows,
+                               T *                  packed_a);
 
 template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
 void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
@@ -342,6 +360,23 @@ void spe_bitwise_binary_2d(void *  lhs,
                            int64_t x2,
                            int64_t x3);
 
+// Pointwise N-ary 2D views: byte offsets/row pitches, contiguous columns.
+// Each input k in [0, num_inputs) broadcasts (in_rows[k], in_cols[k]) to
+// (out_rows, out_cols). Sum/Mean support float/_spe_fp16_ (FP32 accumulation);
+// Max/Min support float/_spe_fp16_ (PropagateNaN) and 8 integer types.
+template <typename T, spekernel::spe_nary_op op>
+void spe_nary_2d(const void * const * inputs,
+                 const int64_t *      in_offsets,
+                 const int64_t *      in_strides,
+                 const int64_t *      in_rows,
+                 const int64_t *      in_cols,
+                 int64_t              num_inputs,
+                 void *               out,
+                 int64_t              out_offset,
+                 int64_t              out_stride,
+                 int64_t              out_rows,
+                 int64_t              out_cols);
+
 template <typename in_type, typename out_type>
 void spe_quantize_2d(void *  in,
                      int64_t in_offset,
@@ -467,6 +502,28 @@ void spe_conv2d_dw_nc_common(const T * const * input_rows,
                              void *            epilogue,
                              void *            pad);
 
+template <typename T, size_t nb, size_t mult, size_t epilogue_type>
+void spe_conv2d_gdw_nc(const T * const * input_rows,
+                       void *            weight,
+                       void *            out,
+                       int64_t           input_row_count,
+                       int64_t           valid_w_begin,
+                       int64_t           valid_w_end,
+                       int64_t           iw_stride,
+                       int64_t           cin,
+                       int64_t           oh,
+                       int64_t           ow,
+                       int64_t           oh_stride,
+                       int64_t           ow_stride,
+                       int64_t           kh,
+                       int64_t           kw,
+                       int64_t           sh,
+                       int64_t           sw,
+                       int64_t           dh,
+                       int64_t           dw,
+                       void *            epilogue,
+                       void *            pad);
+
 template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw, size_t epilogue_type>
 void spe_pool2d_avg_nc(const T * const * input_rows,
                        void *            out,
@@ -496,6 +553,15 @@ void spe_pool2d_max_nc(const T * const * input_rows,
 
 template <typename T>
 void spe_conv2d_dw_pack_weight(void * weight, void * packed, int64_t ic, int64_t kh, int64_t kw, int64_t nb);
+
+template <typename T>
+void spe_conv2d_gdw_pack_weight(void *  weight,
+                                void *  packed,
+                                int64_t ic,
+                                int64_t kh,
+                                int64_t kw,
+                                int64_t nb,
+                                int64_t multiplier);
 
 // A grouped conv is `group` INDEPENDENT problems sharing one weight tensor:
 // `ic` is the PER-GROUP input channel count (the weight's own dim 1) and `oc`
@@ -1003,6 +1069,14 @@ void spe_layernorm_quantize_nc(void *  in,
 
 namespace mlir::speir::spekernel_ext::rvv {
 
+template <typename T, int MB, int KB>
+void spe_deform_im2col_pack_2d(const T *            image,
+                               const T *            offsets,
+                               const DeformPack2D & geometry,
+                               int64_t              first_pixel,
+                               int64_t              rows,
+                               T *                  packed_a);
+
 template <typename in_type, typename out_type, spekernel::spe_reduce_op op>
 void spe_reduce_nc(MEMREF_ARGDEF_STRIDEN_CXX(in_type, in, 2),
                    MEMREF_ARGDEF_STRIDEN_CXX(out_type, out, 2),
@@ -1250,6 +1324,23 @@ void spe_bitwise_binary_2d(void *  lhs,
                            int64_t x2,
                            int64_t x3);
 
+// Pointwise N-ary 2D views: byte offsets/row pitches, contiguous columns.
+// Each input k in [0, num_inputs) broadcasts (in_rows[k], in_cols[k]) to
+// (out_rows, out_cols). Sum/Mean support float/_spe_fp16_ (FP32 accumulation);
+// Max/Min support float/_spe_fp16_ (PropagateNaN) and 8 integer types.
+template <typename T, spekernel::spe_nary_op op>
+void spe_nary_2d(const void * const * inputs,
+                 const int64_t *      in_offsets,
+                 const int64_t *      in_strides,
+                 const int64_t *      in_rows,
+                 const int64_t *      in_cols,
+                 int64_t              num_inputs,
+                 void *               out,
+                 int64_t              out_offset,
+                 int64_t              out_stride,
+                 int64_t              out_rows,
+                 int64_t              out_cols);
+
 template <typename in_type, typename out_type>
 void spe_quantize_2d(void *  in,
                      int64_t in_offset,
@@ -1434,6 +1525,28 @@ void spe_conv2d_dw_nc_common(const T * const * input_rows,
                              int64_t           dw,
                              void *            epilogue,
                              void *            pad);
+
+template <typename T, size_t nb, size_t mult, size_t epilogue_type>
+void spe_conv2d_gdw_nc(const T * const * input_rows,
+                       void *            weight,
+                       void *            out,
+                       int64_t           input_row_count,
+                       int64_t           valid_w_begin,
+                       int64_t           valid_w_end,
+                       int64_t           iw_stride,
+                       int64_t           cin,
+                       int64_t           oh,
+                       int64_t           ow,
+                       int64_t           oh_stride,
+                       int64_t           ow_stride,
+                       int64_t           kh,
+                       int64_t           kw,
+                       int64_t           sh,
+                       int64_t           sw,
+                       int64_t           dh,
+                       int64_t           dw,
+                       void *            epilogue,
+                       void *            pad);
 
 template <typename T, size_t nb, size_t kh, size_t kw, size_t sh, size_t sw, size_t dh, size_t dw, size_t epilogue_type>
 void spe_pool2d_avg_nc(const T * const * input_rows,

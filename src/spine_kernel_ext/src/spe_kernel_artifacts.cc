@@ -27,6 +27,7 @@ using mlir::speir::spekernel::spe_kernel_block_m16n32k8;
 using mlir::speir::spekernel::spe_kernel_block_m4n16k8;
 using mlir::speir::spekernel::spe_kernel_block_m8n16k8;
 using mlir::speir::spekernel::spe_kernel_block_m8n32k8;
+using mlir::speir::spekernel::spe_nary_op;
 using mlir::speir::spekernel::spe_reduce_op;
 using mlir::speir::spekernel::spe_unary_op;
 
@@ -177,6 +178,15 @@ void RetainScalarKernels() {
     SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON_SCALAR, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
     SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON_SCALAR, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
 #undef RETAIN_DEPTHWISE_COMMON_SCALAR
+#define RETAIN_GDW_SCALAR(T, EPILOGUE, NB, MULT) \
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE>>();
+    SPE_GDW_FP32_INSTANCES(RETAIN_GDW_SCALAR)
+    SPE_GDW_FP16_INSTANCES(RETAIN_GDW_SCALAR)
+    SPE_GDW_INT8_INSTANCES(RETAIN_GDW_SCALAR)
+#undef RETAIN_GDW_SCALAR
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<float>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<_spe_fp16_>>();
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_conv2d_gdw_pack_weight<int8_t>>();
     SPE_REDUCE_NUMERIC_TYPES(RETAIN_NUMERIC_REDUCTIONS, scalar)
     SPE_REDUCE_QUANTIZE_INSTANCES(RETAIN_QUANTIZED_REDUCE, scalar)
     RetainKernel<&mlir::speir::spekernel::scalar::spe_im2col_pack_2d<1, 1, 8, 8, 3, 4, 2, 2, 1, 1>>();
@@ -572,6 +582,12 @@ void RetainRvvExtensionKernels() {
     SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON, _spe_fp16_, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP)
     SPE_DEPTHWISE_COMMON_INSTANCES(RETAIN_DEPTHWISE_COMMON, int8_t, EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT)
 #undef RETAIN_DEPTHWISE_COMMON
+#define RETAIN_GDW_RVV(T, EPILOGUE, NB, MULT) \
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_gdw_nc<T, NB, MULT, EPILOGUE>>();
+    SPE_GDW_FP32_INSTANCES(RETAIN_GDW_RVV)
+    SPE_GDW_FP16_INSTANCES(RETAIN_GDW_RVV)
+    SPE_GDW_INT8_INSTANCES(RETAIN_GDW_RVV)
+#undef RETAIN_GDW_RVV
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 8, 8>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_conv2d_direct_pack<int8_t, 16, 16>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_col_scale<float, float>>();
@@ -1127,9 +1143,28 @@ int SpeKernelBitwiseOpId(std::string_view semantic) {
     return ::spacemit::core::BitwiseOpcode<mlir::speir::spekernel_ext::spe_bitwise_op>(semantic);
 }
 
+int SpeKernelNaryOpId(std::string_view semantic) {
+    if (semantic == "pd_op.sum_n") {
+        return static_cast<int>(spe_nary_op::Sum);
+    }
+    if (semantic == "pd_op.mean_n") {
+        return static_cast<int>(spe_nary_op::Mean);
+    }
+    if (semantic == "pd_op.max_n") {
+        return static_cast<int>(spe_nary_op::Max);
+    }
+    if (semantic == "pd_op.min_n") {
+        return static_cast<int>(spe_nary_op::Min);
+    }
+    return static_cast<int>(spe_nary_op::NARY_NONE);
+}
+
 int SpeKernelBinaryOpId(std::string_view semantic) {
     if (semantic == "pd_op.geglu_tanh") {
         return static_cast<int>(spe_binary_op::GegluTanh);
+    }
+    if (semantic == "pd_op.mod_trunc") {
+        return static_cast<int>(spe_binary_op::ModTrunc);
     }
     return ::spacemit::core::BinaryOpcode<spe_binary_op>(semantic);
 }
@@ -1337,6 +1372,18 @@ SpeKernelNs SelectSpeConv2dDwPackWeightNs(SpeKernelTarget, int dtype) {
     return Extension();
 }
 
+bool SupportsSpeConv2dGdwPackWeight(int dtype) {
+    return dtype == DType(SpeKernelDType::kFloat32) || dtype == DType(SpeKernelDType::kFloat16) ||
+           dtype == DType(SpeKernelDType::kInt8);
+}
+
+SpeKernelNs SelectSpeConv2dGdwPackWeightNs(SpeKernelTarget, int dtype) {
+    if (!SupportsSpeConv2dGdwPackWeight(dtype)) {
+        throw std::invalid_argument("unregistered grouped depthwise weight dtype");
+    }
+    return Extension();
+}
+
 SpeKernelNs SelectSpeIm2col2dNcNs(SpeKernelTarget arch, int dtype, int kh, int kw, int sh, int sw) {
     static constexpr std::array kArtifacts = {
         Artifact(SpeKernelArch::kRvv, 0, DType(SpeKernelDType::kInt8), 1, 1, 1, 1),
@@ -1458,6 +1505,19 @@ SpeKernelNs SelectSpePoolNdAvgQuantizeNcNs(SpeKernelTarget target, int dtype) {
 #if defined(SPINE_KERNEL_ARTIFACTS_HAS_RVV)
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_poolnd_avg_quantize_nc<int8_t>>();
 #endif
+    static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0) };
+    return SelectExtensionKernelArtifact(target, kArtifacts);
+}
+
+SpeKernelNs SelectSpeDeformIm2colPack2dNs(SpeKernelTarget target, int dtype, int mb, int kb, int64_t channels) {
+    const bool half = dtype == DType(SpeKernelDType::kFloat16);
+    if ((!half && dtype != DType(SpeKernelDType::kFloat32)) || kb != 8 || (mb != 8 && !(half && mb == 16)) ||
+        channels <= 0) {
+        throw std::invalid_argument("unregistered deformable im2col pack");
+    }
+    if (channels % kb) {
+        return Extension();
+    }
     static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0) };
     return SelectExtensionKernelArtifact(target, kArtifacts);
 }
@@ -1692,6 +1752,28 @@ SpeKernelNs SelectSpeConv2dDwNcCommonNs(SpeKernelTarget arch, int dtype, int nb,
     if (ArchInfo(arch).fields.core_ext_info.fields.rvv &&
         nb > DepthwiseLmul2Capacity(VectorInfo(arch) * 8, DepthwiseElementBits(dtype, epilogue))) {
         throw std::invalid_argument("depthwise NB exceeds the target LMUL=2 capacity");
+    }
+    return { SpeKernelScope::kSpeKernelExt, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
+}
+
+bool SupportsSpeConv2dGdwNc(int dtype, int nb, int mult, uint64_t epilogue) {
+    const int bits = DepthwiseElementBits(dtype, epilogue);
+    if (bits == 0 || !IsGdwChannelBlock(nb) || !IsGdwMultiplier(mult)) {
+        return false;
+    }
+    if (bits == 32 && nb > 32) {
+        return false;
+    }
+    return true;
+}
+
+SpeKernelNs SelectSpeConv2dGdwNcNs(SpeKernelTarget arch, int dtype, int nb, int mult, uint64_t epilogue) {
+    if (!SupportsSpeConv2dGdwNc(dtype, nb, mult, epilogue)) {
+        throw std::invalid_argument("unsupported grouped depthwise kernel signature");
+    }
+    const int bits = DepthwiseElementBits(dtype, epilogue);
+    if (ArchInfo(arch).fields.core_ext_info.fields.rvv && nb > GdwChannelCapacity(VectorInfo(arch) * 8, bits)) {
+        throw std::invalid_argument("grouped depthwise NB exceeds the target capacity");
     }
     return { SpeKernelScope::kSpeKernelExt, HasRvv(arch) ? SpeKernelArch::kRvv : SpeKernelArch::kScalar };
 }
@@ -2443,6 +2525,66 @@ bool SupportsSpeUnary2D(int in_dtype, int out_dtype, int op) {
                         static_cast<int>(spe_unary_op::Abs)),
         std::make_tuple(DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64),
                         static_cast<int>(spe_unary_op::Abs)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Expm1)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Expm1)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Log1p)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Log1p)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Round)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Round)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Mish)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Mish)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::ThresholdedRelu)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::ThresholdedRelu)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64),
+                        static_cast<int>(spe_unary_op::Shrink)),
     };
     return std::find(scalar_instances.begin(), scalar_instances.end(), requested) != scalar_instances.end();
 }
@@ -2557,6 +2699,58 @@ SpeKernelNs SelectSpeUnary2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype
                         static_cast<int>(spe_unary_op::Abs)),
         std::make_tuple(DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64),
                         static_cast<int>(spe_unary_op::Abs)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Round)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Round)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Mish)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Mish)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::ThresholdedRelu)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::ThresholdedRelu)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64),
+                        static_cast<int>(spe_unary_op::Sign)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_unary_op::Shrink)),
+        std::make_tuple(DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64),
+                        static_cast<int>(spe_unary_op::Shrink)),
     };
     if (HasRvv(arch)) {
         for (const auto & entry : rvv_instances) {
@@ -2659,6 +2853,42 @@ bool SupportsSpeBinary2D(int lhs_dtype, int rhs_dtype, int out_dtype, int op) {
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::GegluTanh)),
         std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::Swiglu)),
+        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
+                        DType(SpeKernelDType::kFloat32), static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kFloat16), DType(SpeKernelDType::kFloat16),
+                        DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::ModTrunc)),
     };
     return std::find(scalar_instances.begin(), scalar_instances.end(), requested) != scalar_instances.end();
 }
@@ -2711,6 +2941,38 @@ SpeKernelNs SelectSpeBinary2DNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dty
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::Swiglu)),
         std::make_tuple(DType(SpeKernelDType::kFloat32), DType(SpeKernelDType::kFloat32),
                         DType(SpeKernelDType::kFloat16), static_cast<int>(spe_binary_op::MUL)),
+        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64),
+                        static_cast<int>(spe_binary_op::ModFloor)),
+        std::make_tuple(DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8), DType(SpeKernelDType::kInt8),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8), DType(SpeKernelDType::kUInt8),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16), DType(SpeKernelDType::kInt16),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16), DType(SpeKernelDType::kUInt16),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32), DType(SpeKernelDType::kInt32),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32), DType(SpeKernelDType::kUInt32),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64), DType(SpeKernelDType::kInt64),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
+        std::make_tuple(DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64), DType(SpeKernelDType::kUInt64),
+                        static_cast<int>(spe_binary_op::ModTrunc)),
     };
     if (HasRvv(arch)) {
         for (const auto & entry : rvv_instances) {
@@ -2730,6 +2992,11 @@ constexpr bool IsScalarCastDType(int dtype) {
            dtype == DType(SpeKernelDType::kUInt32) || dtype == DType(SpeKernelDType::kInt64) ||
            dtype == DType(SpeKernelDType::kUInt64) || dtype == DType(SpeKernelDType::kFloat16) ||
            dtype == DType(SpeKernelDType::kFloat32) || dtype == DType(SpeKernelDType::kFloat64);
+}
+
+constexpr bool IsUnsignedIntegerKernelDType(int dtype) {
+    return dtype == DType(SpeKernelDType::kUInt8) || dtype == DType(SpeKernelDType::kUInt16) ||
+           dtype == DType(SpeKernelDType::kUInt32) || dtype == DType(SpeKernelDType::kUInt64);
 }
 
 constexpr bool IsIntegerKernelDType(int dtype) {
@@ -2847,10 +3114,35 @@ SpeKernelNs SelectSpeBitwiseUnary2DNs(SpeKernelTarget arch, int dtype, int op) {
 
 SpeKernelNs SelectSpeBitwiseBinary2DNs(SpeKernelTarget arch, int dtype, int op) {
     using mlir::speir::spekernel_ext::spe_bitwise_op;
-    if (!IsIntegerKernelDType(dtype) ||
-        (op != static_cast<int>(spe_bitwise_op::And) && op != static_cast<int>(spe_bitwise_op::Or) &&
-         op != static_cast<int>(spe_bitwise_op::Xor))) {
+    const bool is_logic = op == static_cast<int>(spe_bitwise_op::And) || op == static_cast<int>(spe_bitwise_op::Or) ||
+                          op == static_cast<int>(spe_bitwise_op::Xor);
+    const bool is_shift =
+        op == static_cast<int>(spe_bitwise_op::ShiftLeft) || op == static_cast<int>(spe_bitwise_op::ShiftRight);
+    if ((is_logic && !IsIntegerKernelDType(dtype)) || (is_shift && !IsUnsignedIntegerKernelDType(dtype)) ||
+        (!is_logic && !is_shift)) {
         throw std::invalid_argument("unsupported ext spe_bitwise_binary_2d instance");
+    }
+    if (HasRvv(arch)) {
+        return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
+    }
+    return Extension();
+}
+
+bool SupportsSpeNary2D(int dtype, int op) {
+    const auto kind     = static_cast<spe_nary_op>(op);
+    const bool is_float = dtype == DType(SpeKernelDType::kFloat32) || dtype == DType(SpeKernelDType::kFloat16);
+    if (kind == spe_nary_op::Sum || kind == spe_nary_op::Mean) {
+        return is_float;
+    }
+    if (kind == spe_nary_op::Max || kind == spe_nary_op::Min) {
+        return is_float || IsIntegerKernelDType(dtype);
+    }
+    return false;
+}
+
+SpeKernelNs SelectSpeNary2DNs(SpeKernelTarget arch, int dtype, int op) {
+    if (!SupportsSpeNary2D(dtype, op)) {
+        throw std::invalid_argument("unsupported ext spe_nary_2d instance");
     }
     if (HasRvv(arch)) {
         return { SpeKernelScope::kSpeKernelExt, SpeKernelArch::kRvv };
@@ -3269,6 +3561,72 @@ void RetainPointwise2DKernels() {
     RETAIN_EXT_ABS_SCALAR(uint64_t)
 #undef RETAIN_EXT_ABS_SCALAR
 
+#define RETAIN_EXT_UNARY_SCALAR(T, OP) \
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d<T, T, spe_unary_op::OP>>();
+#define RETAIN_EXT_UNARY_SCALAR_FLOAT(OP) \
+    RETAIN_EXT_UNARY_SCALAR(float, OP)    \
+    RETAIN_EXT_UNARY_SCALAR(_spe_fp16_, OP)
+#define RETAIN_EXT_UNARY_SCALAR_TEN(OP)   \
+    RETAIN_EXT_UNARY_SCALAR_FLOAT(OP)     \
+    RETAIN_EXT_UNARY_SCALAR(int8_t, OP)   \
+    RETAIN_EXT_UNARY_SCALAR(uint8_t, OP)  \
+    RETAIN_EXT_UNARY_SCALAR(int16_t, OP)  \
+    RETAIN_EXT_UNARY_SCALAR(uint16_t, OP) \
+    RETAIN_EXT_UNARY_SCALAR(int32_t, OP)  \
+    RETAIN_EXT_UNARY_SCALAR(uint32_t, OP) \
+    RETAIN_EXT_UNARY_SCALAR(int64_t, OP)  \
+    RETAIN_EXT_UNARY_SCALAR(uint64_t, OP)
+    RETAIN_EXT_UNARY_SCALAR_FLOAT(Expm1)
+    RETAIN_EXT_UNARY_SCALAR_FLOAT(Log1p)
+    RETAIN_EXT_UNARY_SCALAR_FLOAT(Round)
+    RETAIN_EXT_UNARY_SCALAR_FLOAT(Mish)
+    RETAIN_EXT_UNARY_SCALAR_FLOAT(ThresholdedRelu)
+    RETAIN_EXT_UNARY_SCALAR_TEN(Sign)
+    RETAIN_EXT_UNARY_SCALAR_TEN(Shrink)
+#undef RETAIN_EXT_UNARY_SCALAR_TEN
+#undef RETAIN_EXT_UNARY_SCALAR_FLOAT
+#undef RETAIN_EXT_UNARY_SCALAR
+
+#define RETAIN_EXT_MOD_SCALAR(T, OP) \
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_binary_2d<T, T, T, spe_binary_op::OP>>();
+#define RETAIN_EXT_MOD_SCALAR_INT(OP)   \
+    RETAIN_EXT_MOD_SCALAR(int8_t, OP)   \
+    RETAIN_EXT_MOD_SCALAR(uint8_t, OP)  \
+    RETAIN_EXT_MOD_SCALAR(int16_t, OP)  \
+    RETAIN_EXT_MOD_SCALAR(uint16_t, OP) \
+    RETAIN_EXT_MOD_SCALAR(int32_t, OP)  \
+    RETAIN_EXT_MOD_SCALAR(uint32_t, OP) \
+    RETAIN_EXT_MOD_SCALAR(int64_t, OP)  \
+    RETAIN_EXT_MOD_SCALAR(uint64_t, OP)
+    RETAIN_EXT_MOD_SCALAR_INT(ModFloor)
+    RETAIN_EXT_MOD_SCALAR_INT(ModTrunc)
+    RETAIN_EXT_MOD_SCALAR(float, ModTrunc)
+    RETAIN_EXT_MOD_SCALAR(_spe_fp16_, ModTrunc)
+#undef RETAIN_EXT_MOD_SCALAR_INT
+#undef RETAIN_EXT_MOD_SCALAR
+
+#define RETAIN_EXT_NARY_SCALAR(T, OP) \
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_nary_2d<T, spe_nary_op::OP>>();
+    RETAIN_EXT_NARY_SCALAR(float, Sum)
+    RETAIN_EXT_NARY_SCALAR(_spe_fp16_, Sum)
+    RETAIN_EXT_NARY_SCALAR(float, Mean)
+    RETAIN_EXT_NARY_SCALAR(_spe_fp16_, Mean)
+#define RETAIN_EXT_NARY_EXTREMA_SCALAR(T) \
+    RETAIN_EXT_NARY_SCALAR(T, Max)        \
+    RETAIN_EXT_NARY_SCALAR(T, Min)
+    RETAIN_EXT_NARY_EXTREMA_SCALAR(float)
+    RETAIN_EXT_NARY_EXTREMA_SCALAR(_spe_fp16_)
+    RETAIN_EXT_NARY_EXTREMA_SCALAR(int8_t)
+    RETAIN_EXT_NARY_EXTREMA_SCALAR(uint8_t)
+    RETAIN_EXT_NARY_EXTREMA_SCALAR(int16_t)
+    RETAIN_EXT_NARY_EXTREMA_SCALAR(uint16_t)
+    RETAIN_EXT_NARY_EXTREMA_SCALAR(int32_t)
+    RETAIN_EXT_NARY_EXTREMA_SCALAR(uint32_t)
+    RETAIN_EXT_NARY_EXTREMA_SCALAR(int64_t)
+    RETAIN_EXT_NARY_EXTREMA_SCALAR(uint64_t)
+#undef RETAIN_EXT_NARY_EXTREMA_SCALAR
+#undef RETAIN_EXT_NARY_SCALAR
+
 #define RETAIN_EXT_CAST_SCALAR_PAIR(I, O) RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_cast_2d<I, O>>();
 #define RETAIN_EXT_CAST_SCALAR_FROM(I)         \
     RETAIN_EXT_CAST_SCALAR_PAIR(I, bool)       \
@@ -3339,6 +3697,16 @@ void RetainPointwise2DKernels() {
     RETAIN_EXT_BITWISE_SCALAR(int64_t)
     RETAIN_EXT_BITWISE_SCALAR(uint64_t)
 #undef RETAIN_EXT_BITWISE_SCALAR
+#define RETAIN_EXT_BITSHIFT_SCALAR(T)                                        \
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_bitwise_binary_2d< \
+        T, mlir::speir::spekernel_ext::spe_bitwise_op::ShiftLeft>>();        \
+    RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_bitwise_binary_2d< \
+        T, mlir::speir::spekernel_ext::spe_bitwise_op::ShiftRight>>();
+    RETAIN_EXT_BITSHIFT_SCALAR(uint8_t)
+    RETAIN_EXT_BITSHIFT_SCALAR(uint16_t)
+    RETAIN_EXT_BITSHIFT_SCALAR(uint32_t)
+    RETAIN_EXT_BITSHIFT_SCALAR(uint64_t)
+#undef RETAIN_EXT_BITSHIFT_SCALAR
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Relu>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::LeakyRelu>>();
     RetainKernel<&mlir::speir::spekernel_ext::scalar::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Tanh>>();
@@ -3482,6 +3850,67 @@ void RetainPointwise2DKernels() {
     RETAIN_EXT_ABS_RVV(uint64_t)
 #undef RETAIN_EXT_ABS_RVV
 
+#define RETAIN_EXT_UNARY_RVV(T, OP) \
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d<T, T, spe_unary_op::OP>>();
+#define RETAIN_EXT_UNARY_RVV_FLOAT(OP) \
+    RETAIN_EXT_UNARY_RVV(float, OP)    \
+    RETAIN_EXT_UNARY_RVV(_spe_fp16_, OP)
+#define RETAIN_EXT_UNARY_RVV_TEN(OP)   \
+    RETAIN_EXT_UNARY_RVV_FLOAT(OP)     \
+    RETAIN_EXT_UNARY_RVV(int8_t, OP)   \
+    RETAIN_EXT_UNARY_RVV(uint8_t, OP)  \
+    RETAIN_EXT_UNARY_RVV(int16_t, OP)  \
+    RETAIN_EXT_UNARY_RVV(uint16_t, OP) \
+    RETAIN_EXT_UNARY_RVV(int32_t, OP)  \
+    RETAIN_EXT_UNARY_RVV(uint32_t, OP) \
+    RETAIN_EXT_UNARY_RVV(int64_t, OP)  \
+    RETAIN_EXT_UNARY_RVV(uint64_t, OP)
+    RETAIN_EXT_UNARY_RVV_FLOAT(Round)
+    RETAIN_EXT_UNARY_RVV_FLOAT(Mish)
+    RETAIN_EXT_UNARY_RVV_FLOAT(ThresholdedRelu)
+    RETAIN_EXT_UNARY_RVV_TEN(Sign)
+    RETAIN_EXT_UNARY_RVV_TEN(Shrink)
+#undef RETAIN_EXT_UNARY_RVV_TEN
+#undef RETAIN_EXT_UNARY_RVV_FLOAT
+#undef RETAIN_EXT_UNARY_RVV
+
+#define RETAIN_EXT_MOD_RVV(T, OP) \
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_binary_2d<T, T, T, spe_binary_op::OP>>();
+#define RETAIN_EXT_MOD_RVV_INT(OP)   \
+    RETAIN_EXT_MOD_RVV(int8_t, OP)   \
+    RETAIN_EXT_MOD_RVV(uint8_t, OP)  \
+    RETAIN_EXT_MOD_RVV(int16_t, OP)  \
+    RETAIN_EXT_MOD_RVV(uint16_t, OP) \
+    RETAIN_EXT_MOD_RVV(int32_t, OP)  \
+    RETAIN_EXT_MOD_RVV(uint32_t, OP) \
+    RETAIN_EXT_MOD_RVV(int64_t, OP)  \
+    RETAIN_EXT_MOD_RVV(uint64_t, OP)
+    RETAIN_EXT_MOD_RVV_INT(ModFloor)
+    RETAIN_EXT_MOD_RVV_INT(ModTrunc)
+#undef RETAIN_EXT_MOD_RVV_INT
+#undef RETAIN_EXT_MOD_RVV
+
+#define RETAIN_EXT_NARY_RVV(T, OP) RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_nary_2d<T, spe_nary_op::OP>>();
+    RETAIN_EXT_NARY_RVV(float, Sum)
+    RETAIN_EXT_NARY_RVV(_spe_fp16_, Sum)
+    RETAIN_EXT_NARY_RVV(float, Mean)
+    RETAIN_EXT_NARY_RVV(_spe_fp16_, Mean)
+#define RETAIN_EXT_NARY_EXTREMA_RVV(T) \
+    RETAIN_EXT_NARY_RVV(T, Max)        \
+    RETAIN_EXT_NARY_RVV(T, Min)
+    RETAIN_EXT_NARY_EXTREMA_RVV(float)
+    RETAIN_EXT_NARY_EXTREMA_RVV(_spe_fp16_)
+    RETAIN_EXT_NARY_EXTREMA_RVV(int8_t)
+    RETAIN_EXT_NARY_EXTREMA_RVV(uint8_t)
+    RETAIN_EXT_NARY_EXTREMA_RVV(int16_t)
+    RETAIN_EXT_NARY_EXTREMA_RVV(uint16_t)
+    RETAIN_EXT_NARY_EXTREMA_RVV(int32_t)
+    RETAIN_EXT_NARY_EXTREMA_RVV(uint32_t)
+    RETAIN_EXT_NARY_EXTREMA_RVV(int64_t)
+    RETAIN_EXT_NARY_EXTREMA_RVV(uint64_t)
+#undef RETAIN_EXT_NARY_EXTREMA_RVV
+#undef RETAIN_EXT_NARY_RVV
+
 #define RETAIN_EXT_CAST_RVV_PAIR(I, O) RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_cast_2d<I, O>>();
 #define RETAIN_EXT_CAST_RVV_FROM(I)         \
     RETAIN_EXT_CAST_RVV_PAIR(I, bool)       \
@@ -3552,6 +3981,16 @@ void RetainPointwise2DKernels() {
     RETAIN_EXT_BITWISE_RVV(int64_t)
     RETAIN_EXT_BITWISE_RVV(uint64_t)
 #undef RETAIN_EXT_BITWISE_RVV
+#define RETAIN_EXT_BITSHIFT_RVV(T)                                        \
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_bitwise_binary_2d< \
+        T, mlir::speir::spekernel_ext::spe_bitwise_op::ShiftLeft>>();     \
+    RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_bitwise_binary_2d< \
+        T, mlir::speir::spekernel_ext::spe_bitwise_op::ShiftRight>>();
+    RETAIN_EXT_BITSHIFT_RVV(uint8_t)
+    RETAIN_EXT_BITSHIFT_RVV(uint16_t)
+    RETAIN_EXT_BITSHIFT_RVV(uint32_t)
+    RETAIN_EXT_BITSHIFT_RVV(uint64_t)
+#undef RETAIN_EXT_BITSHIFT_RVV
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Relu>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::LeakyRelu>>();
     RetainKernel<&mlir::speir::spekernel_ext::rvv::spe_unary_2d_quantize<int8_t, int8_t, spe_unary_op::Tanh>>();
@@ -3796,6 +4235,72 @@ bool SupportsSpeMmt4d(SpeKernelTarget target,
     const auto   lookup =
         perm_inner ? scalar_kernels::get_spe_mmt4d_transb_function : scalar_kernels::get_spe_mmt4d_function;
     return lookup(0, type, type, type, { mb, nb, kb }, false, epilogue) != nullptr;
+}
+
+bool SupportsSpeMmt4dAdd(SpeKernelTarget target,
+                         int             dtype,
+                         int             out,
+                         int             mb,
+                         int             nb,
+                         int             kb,
+                         bool            perm_inner,
+                         uint64_t        epilogue) {
+    if (perm_inner || out != dtype || (epilogue & (1u << mlir::speir::spekernel::spe_epilogue_type::InplaceADD))) {
+        return false;
+    }
+    using mlir::speir::ConstPackedPtr;
+    using mlir::speir::PackedPtr;
+    using mlir::speir::Tile2D;
+    using mlir::speir::spekernel::spe_mmt4d_operands_t;
+    if (dtype == DType(SpeKernelDType::kInt8)) {
+        const bool ime1 = mb == 8 && nb == 16 && kb == 8 &&
+                          (epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT ||
+                           epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT);
+        const bool ime2_ordinary =
+            mb == 16 && nb == 32 && kb == 16 && epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP_REQUANT;
+        const bool ime2_hp =
+            mb == 32 && nb == 32 && kb == 16 && epilogue == EPILOGUE_TYPE_HP_ADD_BIAS_MINMAXCLIP_REQUANT;
+        if (!ime1 && !ime2_ordinary && !ime2_hp) {
+            return false;
+        }
+        if (ime1) {
+            static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme1, 32) };
+            if (SelectKernelArtifact(target, artifacts).arch != SpeKernelArch::kScalar) {
+                return true;
+            }
+            return scalar_kernels::get_spe_mmt4d_add_quantize_function_v2(
+                       0,
+                       typeid(spe_mmt4d_operands_t<ConstPackedPtr<int8_t, Tile2D<8, 8>>,
+                                                   ConstPackedPtr<int8_t, Tile2D<16, 8>>,
+                                                   PackedPtr<int8_t, Tile2D<1, 1>>>),
+                       epilogue) != nullptr;
+        }
+        static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme2, 128) };
+        if (SelectKernelArtifact(target, artifacts).arch != SpeKernelArch::kScalar) {
+            return true;
+        }
+        const std::type_index operands =
+            ime2_hp ?
+                typeid(spe_mmt4d_operands_t<ConstPackedPtr<int8_t, Tile2D<32, 16>>,
+                                            ConstPackedPtr<int8_t, Tile2D<32, 16>>, PackedPtr<int8_t, Tile2D<1, 1>>>) :
+                typeid(spe_mmt4d_operands_t<ConstPackedPtr<int8_t, Tile2D<16, 16>>,
+                                            ConstPackedPtr<int8_t, Tile2D<32, 16>>, PackedPtr<int8_t, Tile2D<1, 1>>>);
+        return scalar_kernels::get_spe_mmt4d_add_quantize_function_v2(0, operands, epilogue) != nullptr;
+    }
+    if (dtype == DType(SpeKernelDType::kFloat16) && mb == 16 && nb == 32 && kb == 8 &&
+        epilogue == EPILOGUE_TYPE_ADD_BIAS_MINMAXCLIP) {
+        static constexpr std::array artifacts = { Artifact(SpeKernelArch::kIme2, 128) };
+        if (SelectKernelArtifact(target, artifacts).arch != SpeKernelArch::kScalar) {
+            return true;
+        }
+        return scalar_kernels::get_spe_mmt4d_add_function_v2(
+                   0,
+                   typeid(spe_mmt4d_operands_t<ConstPackedPtr<_spe_fp16_, Tile2D<16, 8>>,
+                                               ConstPackedPtr<_spe_fp16_, Tile2D<32, 8>>,
+                                               PackedPtr<_spe_fp16_, Tile2D<1, 1>>>),
+                   epilogue) != nullptr;
+    }
+    return false;
 }
 
 bool SupportsSpeDirectConv2d(SpeKernelTarget target,

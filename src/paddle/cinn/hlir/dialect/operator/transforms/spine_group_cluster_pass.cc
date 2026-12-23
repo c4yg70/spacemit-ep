@@ -118,10 +118,18 @@ int64_t GroupChannelAlignment(const std::vector<Operation *> & ops) {
         }
         PADDLE_ENFORCE_GT(nb, 0, ::common::errors::InvalidArgument("operation '%s' has non-positive nb=%lld",
                                                                    op->name().c_str(), nb));
-        const int64_t divisor = std::gcd(alignment, nb);
-        PADDLE_ENFORCE_LE(alignment / divisor, std::numeric_limits<int64_t>::max() / nb,
+        int64_t member_align = nb;
+        if (const auto gdw = op->dyn_cast<::paddle::dialect::Conv2dGdwOp>()) {
+            const int64_t mult = gdw.multiplier();
+            PADDLE_ENFORCE_GT(mult, 0, ::common::errors::InvalidArgument("conv2d_gdw multiplier must be positive"));
+            PADDLE_ENFORCE_LE(member_align, std::numeric_limits<int64_t>::max() / mult,
+                              ::common::errors::InvalidArgument("group channel alignment overflows int64"));
+            member_align *= mult;
+        }
+        const int64_t divisor = std::gcd(alignment, member_align);
+        PADDLE_ENFORCE_LE(alignment / divisor, std::numeric_limits<int64_t>::max() / member_align,
                           ::common::errors::InvalidArgument("group channel alignment overflows int64"));
-        alignment = alignment / divisor * nb;
+        alignment = alignment / divisor * member_align;
     }
     return alignment;
 }
@@ -1042,8 +1050,9 @@ void RunGroupCluster(::pir::Program *                      program,
                         std::optional<cinn::hlir::spe::FeatureSource> feature_source;
                         const std::string & op_name = cinn::hlir::framework::pir::CompatibleInfo::OpName(*plan.source_op);
                         if (op_name == "conv2d_transpose_mmt4d" || op_name == "conv2d_im2col_mmt4d" || op_name == "conv2d_direct" || op_name == "conv2d_dw" ||
-                            op_name == "pool2d_avg" || op_name == "pool2d_max" || op_name == "permute_single_axis" ||
-                            op_name == "matmul_mmt4d_constant" || op_name == "layer_norm") {
+                            op_name == "conv2d_gdw" || op_name == "pool2d_avg" || op_name == "pool2d_max" ||
+                            op_name == "permute_single_axis" || op_name == "matmul_mmt4d_constant" ||
+                            op_name == "layer_norm") {
                             const auto  feature  = plan.source_op->operand_source(0);
                             Operation * producer = feature.defining_op();
                             bool        internal = producer != nullptr && candidate_members.count(producer) != 0;
@@ -1140,7 +1149,8 @@ void RunGroupCluster(::pir::Program *                      program,
                                 }
                                 cached.setup_tcm_write_bytes = declared->setup_tcm_write_bytes;
                                 cached.scheduled_read_operands = declared->scheduled_read_operands;
-                                if (op_name == "conv2d_dw" || op_name == "pool2d_avg" || op_name == "pool2d_max") {
+                                if (op_name == "conv2d_dw" || op_name == "conv2d_gdw" || op_name == "pool2d_avg" ||
+                                    op_name == "pool2d_max") {
                                     cached.feature_plan = declared->plan;
                                     cached.feature_plan->loop = decision;
                                 }

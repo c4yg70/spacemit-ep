@@ -15,6 +15,7 @@ struct FrontendPassOptions {
     Inference inference{Inference::kAroundStructure};
     bool fp32_attention_to_fp16{false};
     ::pir::QdqPolicy qdq;
+    bool move_attention_casts{false};
 };
 
 FrontendPassOptions DefaultFrontendOptions(int64_t dense_accuracy_level);

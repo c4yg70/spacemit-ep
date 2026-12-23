@@ -12,6 +12,7 @@ spine_add_executable(
   operator/convolution/conv_expand_test.cc
   operator/convolution/conv_test.cc
   operator/convolution/conv_transpose_test.cc
+  operator/convolution/deform_conv_test.cc
   operator/matmul/einsum_test.cc
   operator/matmul/matmul_test.cc
   operator/normalization/layernorm_test.cc
@@ -22,6 +23,7 @@ spine_add_executable(
   operator/pointwise/binary_test.cc
   operator/pointwise/compare_test.cc
   operator/pointwise/logical_bitwise_test.cc
+  operator/pointwise/nary_test.cc
   operator/pointwise/unary_test.cc
   operator/pointwise/where_test.cc
   operator/pooling/pool_test.cc

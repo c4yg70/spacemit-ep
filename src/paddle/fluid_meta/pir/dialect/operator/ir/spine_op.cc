@@ -87,6 +87,10 @@ const char * Conv2dDwOp::attributes_name[Conv2dDwOp::attributes_num]   = { "mb",
                                                                            "strides",     "paddings", "dilations",
                                                                            "kernel_size", "epilogue", "output_channels",
                                                                            "precision" };
+const char * Conv2dGdwOp::attributes_name[Conv2dGdwOp::attributes_num] = { "mb",          "nb",          "multiplier",
+                                                                           "data_format", "strides",     "paddings",
+                                                                           "dilations",   "kernel_size", "epilogue",
+                                                                           "output_channels", "precision" };
 const char * Pool1DAvgOp::attributes_name[Pool1DAvgOp::attributes_num] = {
     "mb",        "nb",          "kernel_size", "strides", "paddings", "dilations", "count_include_pad",
     "ceil_mode", "data_format", "precision", "padding_algorithm"
@@ -119,7 +123,8 @@ const char * Conv2dMmt4dPackWeightOp::attributes_name[Conv2dMmt4dPackWeightOp::a
 };
 const char * Conv1dDirectPackWeightOp::attributes_name[Conv1dDirectPackWeightOp::attributes_num] = { "nb", "kb", "group" };
 const char * Conv2dDirectPackWeightOp::attributes_name[Conv2dDirectPackWeightOp::attributes_num] = { "nb", "kb", "group" };
-const char * Conv2dDwPackWeightOp::attributes_name[Conv2dDwPackWeightOp::attributes_num] = { "nb" };
+const char * Conv2dDwPackWeightOp::attributes_name[Conv2dDwPackWeightOp::attributes_num]   = { "nb" };
+const char * Conv2dGdwPackWeightOp::attributes_name[Conv2dGdwPackWeightOp::attributes_num] = { "nb", "multiplier" };
 const char * MatmulMmt4dConstantOp::attributes_name[MatmulMmt4dConstantOp::attributes_num]       = {
     "mb", "nb", "kb", "epilogue", "transB", "perm_inner", "precision", "transA"
 };
@@ -400,14 +405,27 @@ Types ConvMeta(const std::string & name, Inputs inputs, pir::AttributeMap & attr
     const bool last = format == "NWC" || format == "NHWC" || format == "NDHWC";
     const auto channels = shape[last ? shape.size() - 1 : 1];
     auto weight = ReadInt64Array(attrs, "logical_weight_shape");
-    const auto group = Int(attrs, "group", name == Conv2dDwOp::name() ?
-                              (weight.empty() ? channels : weight[0]) : 1);
+    int64_t group = 1;
+    if (name == Conv2dGdwOp::name()) {
+        const auto multiplier = Int(attrs, "multiplier");
+        const auto oc         = Int(attrs, "output_channels");
+        SPINE_EXPECT((multiplier == 2 || multiplier == 4) && oc > 0 && oc % multiplier == 0,
+                     "Algorithm Conv2dGdw multiplier/output_channels is invalid");
+        if (!weight.empty()) {
+            SPINE_EXPECT(weight.size() == 4 && weight[0] == oc && weight[1] == 1,
+                         "Algorithm Conv2dGdw logical_weight_shape is invalid");
+        }
+        group = oc / multiplier;
+    } else {
+        group = Int(attrs, "group", name == Conv2dDwOp::name() ? (weight.empty() ? channels : weight[0]) : 1);
+    }
     SPINE_EXPECT(group > 0 && group <= std::numeric_limits<int>::max(), "Algorithm Conv group is invalid");
     // Expanded windows consume padded input and the expanded kernel. The
     // original weight metadata still describes the unexpanded source.
     if (weight.empty() || name == Conv2dExpandIm2colMmt4dOp::name()) {
         const auto kernels = ReadInt64Array(attrs, "kernel_size");
-        weight = { Int(attrs, "output_channels"), channels < 0 ? -1 : channels / group };
+        weight = { Int(attrs, "output_channels"),
+                   name == Conv2dGdwOp::name() ? int64_t{ 1 } : (channels < 0 ? -1 : channels / group) };
         weight.insert(weight.end(), kernels.begin(), kernels.end());
     }
     SPINE_EXPECT(weight.size() == shape.size() && (channels < 0 || weight[1] < 0 ||
@@ -422,7 +440,7 @@ Types ConvMeta(const std::string & name, Inputs inputs, pir::AttributeMap & attr
     if (name == Conv2dIm2colMmt4dWithBinaryOp::name()) {
         SPINE_EXPECT(inputs.size() == 14 && inputs[9] &&
                      inputs[9].type().cast<DenseTensorType>().dims() == output.dims(),
-                     "inplace Conv Add redispatch requires equal residual/output shapes; recompile a broadcasting graph");
+                     "Conv Add redispatch requires equal residual/output shapes; recompile a broadcasting graph");
     }
     return AlgorithmResult(inputs[0], ::common::vectorize(output.dims()));
 }
@@ -544,6 +562,7 @@ DEFINE_ALGORITHM_META(Conv2dExpandIm2colMmt4dOp, ConvMeta)
 DEFINE_ALGORITHM_META(Conv1dDirectOp, ConvMeta)
 DEFINE_ALGORITHM_META(Conv2dDirectOp, ConvMeta)
 DEFINE_ALGORITHM_META(Conv2dDwOp, ConvMeta)
+DEFINE_ALGORITHM_META(Conv2dGdwOp, ConvMeta)
 DEFINE_ALGORITHM_META(Conv2dTransposeMmt4dOp, ConvTransposeMeta)
 DEFINE_ALGORITHM_META(Conv1dTransposeMmt4dOp, ConvTransposeMeta)
 DEFINE_ALGORITHM_META(Conv3dTransposeMmt4dOp, ConvTransposeMeta)
@@ -846,8 +865,12 @@ void ColSumOp::Build(pir::Builder &           builder,
     PADDLE_ENFORCE_EQ(static_cast<bool>(type) && type.dtype().isa<pir::Int8Type>(), true,
                       ::common::errors::InvalidArgument("col_sum requires packed dense i8 weights"));
     int64_t rank = 4, nb_axis = -1;
+    bool    gdw_packed = false;
     if (weight_format == "nc_kh_kw_nb" || weight_format == "nc_kc_kb_nb") {
         nb_axis = 3;
+    } else if (weight_format == "nc_kh_kw_m_nb") {
+        rank       = 5;
+        gdw_packed = true;
     } else if (weight_format == "nc_kc_nb_kb") {
         nb_axis = 2;
     } else if (weight_format == "nc_kc_kw_nb_kb") {
@@ -862,9 +885,11 @@ void ColSumOp::Build(pir::Builder &           builder,
     // Contiguous outer prefixes (group and optionally tap) are independent
     // block domains. Flatten them without changing the reduction domain.
     const int64_t extra = static_cast<int64_t>(type.dims().size()) - rank;
-    PADDLE_ENFORCE_EQ(extra >= 0 && (weight_format == "nc_kc_nb_kb" || extra <= 1), true,
+    PADDLE_ENFORCE_EQ(extra >= 0 && (gdw_packed ? extra == 0 : (weight_format == "nc_kc_nb_kb" || extra <= 1)), true,
                       ::common::errors::InvalidArgument("col_sum weight rank does not match weight_format"));
-    nb_axis += extra;
+    if (!gdw_packed) {
+        nb_axis += extra;
+    }
     rank += extra;
     for (int64_t axis = 0; axis < rank; ++axis) {
         PADDLE_ENFORCE_GT(type.dims()[axis], 0,
@@ -874,6 +899,9 @@ void ColSumOp::Build(pir::Builder &           builder,
     for (int64_t axis = 0; axis <= extra; ++axis) {
         blocks = ::common::conv_transpose::CheckedProduct({blocks, type.dims()[axis]}, "correction blocks");
     }
+    const int64_t col_width = gdw_packed
+        ? ::common::conv_transpose::CheckedProduct({ type.dims()[3], type.dims()[4] }, "gdw correction cols")
+        : type.dims()[nb_axis];
     const auto zp_type = feature_zp ? feature_zp.type().dyn_cast<DenseTensorType>() : DenseTensorType{};
     PADDLE_ENFORCE_EQ(static_cast<bool>(zp_type) && zp_type.dtype().isa<pir::Int8Type>(), true,
                       ::common::errors::InvalidArgument("col_sum feature zero-point must be dense i8"));
@@ -884,7 +912,7 @@ void ColSumOp::Build(pir::Builder &           builder,
     argument.AddInput(packed_weight);
     argument.AddInput(feature_zp);
     argument.AddOutput(DenseTensorType::get(pir::IrContext::Instance(), pir::Int32Type::get(pir::IrContext::Instance()),
-                                            ::common::make_ddim({ blocks, type.dims()[nb_axis] })));
+                                            ::common::make_ddim({ blocks, col_width })));
     argument.AddAttribute("weight_format", pir::StrAttribute::get(pir::IrContext::Instance(), weight_format));
 }
 
@@ -1081,21 +1109,21 @@ void Conv2dIm2colMmt4dWithBinaryOp::Build(pir::Builder &                  builde
                                           const pir::AttributeMap &       attributes,
                                           pir::Type                       result_type) {
     PADDLE_ENFORCE_EQ(operands.size(), kOperandCount,
-                      ::common::errors::InvalidArgument("inplace Conv Add requires fourteen operands"));
+                      ::common::errors::InvalidArgument("Conv Add requires fourteen operands"));
     const auto binary = attributes.find("binary_type");
     PADDLE_ENFORCE_EQ(binary != attributes.end() && binary->second.isa<pir::StrAttribute>() &&
                           binary->second.dyn_cast<pir::StrAttribute>().AsString() == "add",
-                      true, ::common::errors::InvalidArgument("inplace Conv binary_type must be add"));
+                      true, ::common::errors::InvalidArgument("Conv Add binary_type must be add"));
     const auto output = result_type.dyn_cast<DenseTensorType>();
     PADDLE_ENFORCE_EQ(output && output.dtype().isa<pir::Int8Type>() && output.dims().size() == 4, true,
-                      ::common::errors::InvalidArgument("inplace Conv Add requires rank-four INT8 output"));
+                      ::common::errors::InvalidArgument("Conv Add requires rank-four INT8 output"));
     for (auto slot : { 0U, 1U, kResidual }) {
         const auto type = operands[slot] ? operands[slot].type().dyn_cast<DenseTensorType>() : DenseTensorType{};
         PADDLE_ENFORCE_EQ(type && type.dtype().isa<pir::Int8Type>(), true,
-                          ::common::errors::InvalidArgument("inplace Conv Add data must be INT8"));
+                          ::common::errors::InvalidArgument("Conv Add data must be INT8"));
     }
     PADDLE_ENFORCE_EQ(operands[kResidual].type() == result_type, true,
-                      ::common::errors::InvalidArgument("inplace Conv Add does not broadcast its residual"));
+                      ::common::errors::InvalidArgument("Conv Add does not broadcast its residual"));
     for (auto value : operands) {
         argument.AddInput(value);
     }
@@ -1840,6 +1868,217 @@ bool Conv2dDwPackWeightOp::InferSymbolicShape(pir::InferSymbolicShapeContext * i
     }
     if (w.size() == 4) {
         SetSymShape(infer_context, result(0), { SymCeilDiv(w[0], nb()), w[2], w[3], SymC(nb()) });  // [nc, kh, kw, nb]
+        return true;
+    }
+    return false;
+}
+
+// ---- Conv2dGdwOp -----------------------------------------------------------
+
+void Conv2dGdwOp::Build(pir::Builder &               builder,   // NOLINT
+                        pir::OperationArgument &     argument,  // NOLINT
+                        pir::Value                   input,
+                        pir::Value                   weight,
+                        pir::Value                   bias,
+                        pir::Value                   min,
+                        pir::Value                   max,
+                        pir::Value                   pad,
+                        const std::vector<int64_t> & output_shape,
+                        int64_t                      mb,
+                        int64_t                      nb,
+                        int64_t                      multiplier,
+                        const std::string &          data_format,
+                        const std::vector<int64_t> & strides,
+                        const std::vector<int64_t> & paddings,
+                        const std::vector<int64_t> & dilations,
+                        const std::vector<int64_t> & kernel_size,
+                        int64_t                      epilogue,
+                        pir::Value                   scale,
+                        pir::Value                   col_sum,
+                        pir::Value                   out_zp,
+                        const std::string &          precision) {
+    PADDLE_ENFORCE_EQ(data_format, std::string("NHWC"),
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw requires NHWC data_format"));
+    PADDLE_ENFORCE_EQ(multiplier == 2 || multiplier == 4, true,
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw multiplier must be 2 or 4"));
+    PADDLE_ENFORCE_EQ(mb > 0 && nb > 0, true,
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw mb and nb must be positive"));
+    PADDLE_ENFORCE_EQ(output_shape.size(), 4U,
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw output shape must have rank 4"));
+    PADDLE_ENFORCE_EQ(strides.size() == 2U && dilations.size() == 2U && kernel_size.size() == 2U &&
+                          paddings.size() == 4U,
+                      true, ::common::errors::InvalidArgument("pd_op.conv2d_gdw geometry rank mismatch"));
+    for (int i = 0; i < 2; ++i) {
+        PADDLE_ENFORCE_EQ(strides[i] > 0 && dilations[i] > 0 && kernel_size[i] > 0, true,
+                          ::common::errors::InvalidArgument("pd_op.conv2d_gdw strides/dilations/kernel must be positive"));
+    }
+    for (int i = 0; i < 4; ++i) {
+        PADDLE_ENFORCE_GE(paddings[i], 0,
+                          ::common::errors::InvalidArgument("pd_op.conv2d_gdw paddings must be non-negative"));
+    }
+    const int64_t output_channels = ResolveConvOutputChannels(output_shape, data_format);
+    PADDLE_ENFORCE_EQ(output_channels % multiplier, 0,
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw output_channels must divide by multiplier"));
+    const int64_t ic = output_channels / multiplier;
+    const int64_t nc = CeilDiv(ic, nb);
+
+    const auto input_type = input.type().dyn_cast<DenseTensorType>();
+    PADDLE_ENFORCE_EQ(static_cast<bool>(input_type) && input_type.dims().size() == 4, true,
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw input must be a rank-4 dense tensor"));
+    PADDLE_ENFORCE_EQ(input_type.dtype().isa<pir::Float32Type>() || input_type.dtype().isa<pir::Float16Type>() ||
+                          input_type.dtype().isa<pir::Int8Type>(),
+                      true, ::common::errors::InvalidArgument("pd_op.conv2d_gdw supports f32/f16/i8"));
+    PADDLE_ENFORCE_EQ(precision == "int8", input_type.dtype().isa<pir::Int8Type>(),
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw precision must match input dtype"));
+    PADDLE_ENFORCE_EQ(input_type.dims()[3] < 0 || input_type.dims()[3] == ic, true,
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw input channels must equal output_channels / multiplier"));
+
+    const auto weight_type = weight ? weight.type().dyn_cast<DenseTensorType>() : DenseTensorType{};
+    const std::vector<int64_t> expected_weight_dims{ nc, kernel_size[0], kernel_size[1], multiplier, nb };
+    PADDLE_ENFORCE_EQ(static_cast<bool>(weight_type) && weight_type.dtype() == input_type.dtype() &&
+                          ::common::vectorize<int64_t>(weight_type.dims()) == expected_weight_dims,
+                      true,
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw packed_weight must be [nc,kh,kw,m,nb]"));
+
+    if (bias) {
+        const auto bias_type = bias.type().dyn_cast<DenseTensorType>();
+        const std::vector<int64_t> expected_bias_dims{ output_channels };
+        PADDLE_ENFORCE_EQ(static_cast<bool>(bias_type) && bias_type.dtype().isa<pir::Float32Type>() &&
+                              ::common::vectorize<int64_t>(bias_type.dims()) == expected_bias_dims,
+                          true, ::common::errors::InvalidArgument("pd_op.conv2d_gdw bias must be f32[output_channels]"));
+    }
+
+    for (auto bound : { min, max }) {
+        if (!bound) continue;
+        const auto bt = bound.type().dyn_cast<DenseTensorType>();
+        const bool ok_dtype = bt && (bt.dtype().isa<pir::Float32Type>() || bt.dtype().isa<pir::Float16Type>() ||
+                                     bt.dtype().isa<pir::Int8Type>() || bt.dtype().isa<pir::Int32Type>());
+        PADDLE_ENFORCE_EQ(ok_dtype && ::common::product(bt.dims()) == 1, true,
+                          ::common::errors::InvalidArgument("pd_op.conv2d_gdw clip bounds must be scalar"));
+    }
+
+    if (pad) {
+        const auto pad_type = pad.type().dyn_cast<DenseTensorType>();
+        PADDLE_ENFORCE_EQ(static_cast<bool>(pad_type) && pad_type.dtype() == input_type.dtype() &&
+                              ::common::product(pad_type.dims()) >= nc * nb,
+                          true,
+                          ::common::errors::InvalidArgument("pd_op.conv2d_gdw pad must cover nc * nb input channels"));
+    }
+
+    const int64_t expected_epilogue =
+        precision == "int8" ? (SpineEpilogue::kAddBiasRelu | SpineEpilogue::kRequant) : SpineEpilogue::kAddBiasRelu;
+    PADDLE_ENFORCE_EQ(epilogue, expected_epilogue,
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw epilogue does not match precision"));
+
+    argument.AddInput(input);
+    argument.AddInput(weight);
+    argument.AddInput(bias);
+    argument.AddInput(min);
+    argument.AddInput(max);
+    argument.AddInput(pad);
+    AddAlgorithmQuantization(argument, input, scale, col_sum, out_zp, precision, epilogue, bias);
+    if (precision == "int8") {
+        const auto scale_dims = ::common::vectorize<int64_t>(scale.type().cast<DenseTensorType>().dims());
+        const auto col_dims   = ::common::vectorize<int64_t>(col_sum.type().cast<DenseTensorType>().dims());
+        const auto zp_type    = out_zp.type().cast<DenseTensorType>();
+        const std::vector<int64_t> expected_scale_dims{ output_channels };
+        const std::vector<int64_t> expected_col_dims{ nc, multiplier * nb };
+        PADDLE_ENFORCE_EQ(scale_dims == expected_scale_dims, true,
+                          ::common::errors::InvalidArgument("pd_op.conv2d_gdw int8 scale must be f32[output_channels]"));
+        PADDLE_ENFORCE_EQ(col_dims == expected_col_dims, true,
+                          ::common::errors::InvalidArgument("pd_op.conv2d_gdw int8 col_sum must be i32[nc, m*nb]"));
+        PADDLE_ENFORCE_EQ(::common::product(zp_type.dims()), 1,
+                          ::common::errors::InvalidArgument("pd_op.conv2d_gdw int8 out_zp must be scalar i8"));
+    }
+
+    auto output_type = DenseTensorType::get(::pir::IrContext::Instance(), input_type.dtype(),
+                                            ::common::make_ddim(output_shape), input_type.data_layout(),
+                                            input_type.lod(), input_type.offset());
+    argument.AddOutput(output_type);
+
+    argument.AddAttribute("mb", ::pir::Int64Attribute::get(::pir::IrContext::Instance(), mb));
+    argument.AddAttribute("nb", ::pir::Int64Attribute::get(::pir::IrContext::Instance(), nb));
+    argument.AddAttribute("multiplier", ::pir::Int64Attribute::get(::pir::IrContext::Instance(), multiplier));
+    argument.AddAttribute("data_format", ::pir::StrAttribute::get(::pir::IrContext::Instance(), data_format));
+    argument.AddAttribute("strides", MakeInt64Array(strides));
+    argument.AddAttribute("paddings", MakeInt64Array(paddings));
+    argument.AddAttribute("dilations", MakeInt64Array(dilations));
+    argument.AddAttribute("kernel_size", MakeInt64Array(kernel_size));
+    argument.AddAttribute("epilogue", ::pir::Int64Attribute::get(::pir::IrContext::Instance(), epilogue));
+    argument.AddAttribute("output_channels",
+                          ::pir::Int64Attribute::get(::pir::IrContext::Instance(), output_channels));
+    (void) builder;
+}
+
+std::string Conv2dGdwOp::precision() const { return ReadStrAttr(*operation(), "precision"); }
+int64_t Conv2dGdwOp::mb() const { return ReadInt64Attr(*operation(), "mb"); }
+int64_t Conv2dGdwOp::nb() const { return ReadInt64Attr(*operation(), "nb"); }
+int64_t Conv2dGdwOp::multiplier() const { return ReadInt64Attr(*operation(), "multiplier"); }
+std::string Conv2dGdwOp::data_format() const { return ReadStrAttr(*operation(), "data_format"); }
+std::vector<int64_t> Conv2dGdwOp::strides() const { return ReadInt64Array(*operation(), "strides"); }
+std::vector<int64_t> Conv2dGdwOp::paddings() const { return ReadInt64Array(*operation(), "paddings"); }
+std::vector<int64_t> Conv2dGdwOp::dilations() const { return ReadInt64Array(*operation(), "dilations"); }
+std::vector<int64_t> Conv2dGdwOp::kernel_size() const { return ReadInt64Array(*operation(), "kernel_size"); }
+int64_t Conv2dGdwOp::epilogue() const { return ReadInt64Attr(*operation(), "epilogue"); }
+int64_t Conv2dGdwOp::output_channels() const { return ReadInt64Attr(*operation(), "output_channels"); }
+
+bool Conv2dGdwOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
+    return InferConvAlgorithmShape(operation(), infer_context);
+}
+
+// ---- Conv2dGdwPackWeightOp --------------------------------------------------
+
+void Conv2dGdwPackWeightOp::Build(pir::Builder &           builder,   // NOLINT
+                                  pir::OperationArgument & argument,  // NOLINT
+                                  pir::Value               weight,
+                                  int64_t                  nb,
+                                  int64_t                  multiplier) {
+    argument.AddInput(weight);
+
+    const auto weight_type = weight.type().dyn_cast<DenseTensorType>();
+    PADDLE_ENFORCE_EQ(static_cast<bool>(weight_type), true,
+                      ::common::errors::InvalidArgument("pd_op.conv2d_gdw_pack_weight must be a dense tensor"));
+    PADDLE_ENFORCE_EQ(weight_type.dtype().isa<pir::Float32Type>() || weight_type.dtype().isa<pir::Float16Type>() ||
+                          weight_type.dtype().isa<pir::Int8Type>(),
+                      true, ::common::errors::InvalidArgument("pd_op.conv2d_gdw_pack_weight supports f32/f16/i8"));
+    const auto dims = ::common::vectorize<int64_t>(weight_type.dims());
+    PADDLE_ENFORCE_EQ((dims.size() == 3U || dims.size() == 4U) && dims[1] == 1, true,
+                      ::common::errors::InvalidArgument(
+                          "grouped depthwise weight must be [oc,1,kh,kw] or [oc,1,kw]"));
+    PADDLE_ENFORCE_GT(nb, 0, ::common::errors::InvalidArgument("nb must be positive"));
+    PADDLE_ENFORCE_EQ(multiplier == 2 || multiplier == 4, true,
+                      ::common::errors::InvalidArgument("grouped depthwise multiplier must be 2 or 4"));
+    PADDLE_ENFORCE_EQ(dims[0] > 0 && dims[0] % multiplier == 0, true,
+                      ::common::errors::InvalidArgument("grouped depthwise weight oc must be positive and divisible by multiplier"));
+
+    const int64_t ic = dims[0] / multiplier;
+    const int64_t kh = dims.size() == 4U ? dims[2] : 1;
+    const int64_t kw = dims.back();
+    PADDLE_ENFORCE_EQ(kh > 0 && kw > 0, true,
+                      ::common::errors::InvalidArgument("grouped depthwise kernel dimensions must be positive"));
+    const int64_t nc = CeilDiv(ic, nb);
+    auto output_type = DenseTensorType::get(::pir::IrContext::Instance(), weight_type.dtype(),
+                                            ::common::make_ddim({ nc, kh, kw, multiplier, nb }),
+                                            weight_type.data_layout(), weight_type.lod(), weight_type.offset());
+    argument.AddOutput(output_type);
+
+    argument.AddAttribute("nb", ::pir::Int64Attribute::get(::pir::IrContext::Instance(), nb));
+    argument.AddAttribute("multiplier", ::pir::Int64Attribute::get(::pir::IrContext::Instance(), multiplier));
+    (void) builder;
+}
+
+int64_t Conv2dGdwPackWeightOp::nb() const { return ReadInt64Attr(*operation(), "nb"); }
+int64_t Conv2dGdwPackWeightOp::multiplier() const { return ReadInt64Attr(*operation(), "multiplier"); }
+
+bool Conv2dGdwPackWeightOp::InferSymbolicShape(pir::InferSymbolicShapeContext * infer_context) {
+    const auto w = GetSymShape(infer_context, operand_source(0));  // [oc, 1, kw] or [oc, 1, kh, kw]
+    const int64_t m = multiplier();
+    if (w.size() == 3) {
+        SetSymShape(infer_context, result(0), { SymCeilDiv(w[0] / SymC(m), nb()), SymC(1), w[2], SymC(m), SymC(nb()) });
+        return true;
+    }
+    if (w.size() == 4) {
+        SetSymShape(infer_context, result(0), { SymCeilDiv(w[0] / SymC(m), nb()), w[2], w[3], SymC(m), SymC(nb()) });
         return true;
     }
     return false;
@@ -3197,6 +3436,8 @@ IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv1dDirectOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dDirectOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dDwOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dDwPackWeightOp)
+IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dGdwOp)
+IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Conv2dGdwPackWeightOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Pool2DAvgOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::Pool2DMaxOp)
 IR_DEFINE_EXPLICIT_TYPE_ID(paddle::dialect::PoolNdGlobalAvgOp)

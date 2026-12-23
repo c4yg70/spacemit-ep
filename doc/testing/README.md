@@ -83,6 +83,10 @@ build/x86_64/Debug/test/backend/default/spacemit_ep_test_backend_default --gtest
 | [`CooperatesOnlyWhenShardedKvFitsPerWorker`](../../test/backend/default/operator/attention/attention_test.cc) | 3 个逻辑任务、序列长 145、Dq 11、Dv 19，在 20 KiB 预算下核对协作计划和参考输出 | 重绑至 128 KiB 或 1 KiB 检查恢复独立计划。这两次只断言计划名 |
 | `CooperativeTilesCanShareOnePhysicalWorker` | 两个逻辑任务共用一个物理工作线程，核对同步完成和输出 | 验证该网格的执行进展，不能据此推断目标机加速 |
 
+运行 `spacemit_ep_test_contrib_ops --gtest_filter=SharedAttentionWorkspace.CooperativeValuePackingPreservesHeadOrderAndTail`
+统计实际全宽打包调用，检查单个物理工作线程承载四个逻辑任务、面板数达到或超过任务数、序列尾行、面板补零及输出保护区。
+全宽分支需要 K3 IME2。该用例在 Dv=160 时最大分片仍能放入暂存，Dv=161 时仅部分任务能放下，必须统一回退。
+
 确认过滤器实际命中用例。若要证明[协作计算](../tile_compiler/operator_call.md#default-attention-schedule)确实执行，
 在 `attention_impl.cc` 的 `Cooperative` 内记录 QK 和 PV 两处 `worker.sync()` 的到达情况。
 按头和查询块核对参与者，包括没有分到输出行的任务。仅看 `DispatchName()` 无法排除运行时回退。

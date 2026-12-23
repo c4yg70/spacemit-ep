@@ -69,6 +69,14 @@
   inplace: (x -> out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
   traits: paddle::dialect::ForwardOnlyTrait, pir::BinaryElementWiseTrait
+- op: bitwise_left_shift
+  args: (Tensor x, Tensor y)
+  output: Tensor(out)
+  infer_meta: {func: ElementwiseInferMeta, spmd_rule: ElementwiseBinaryInferSpmd}
+  kernel: {func: bitwise_left_shift, backend: x}
+  inplace: (x -> out)
+  traits: paddle::dialect::ForwardOnlyTrait, pir::BinaryElementWiseTrait
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
 - op: bitwise_not
   args: (Tensor x)
   output: Tensor(out)
@@ -82,6 +90,14 @@
   output: Tensor(out)
   infer_meta: {func: ElementwiseInferMeta, spmd_rule: ElementwiseBinaryInferSpmd}
   kernel: {func: bitwise_or, backend: x}
+  inplace: (x -> out)
+  traits: paddle::dialect::ForwardOnlyTrait, pir::BinaryElementWiseTrait
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+- op: bitwise_right_shift
+  args: (Tensor x, Tensor y)
+  output: Tensor(out)
+  infer_meta: {func: ElementwiseInferMeta, spmd_rule: ElementwiseBinaryInferSpmd}
+  kernel: {func: bitwise_right_shift, backend: x}
   inplace: (x -> out)
   traits: paddle::dialect::ForwardOnlyTrait, pir::BinaryElementWiseTrait
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
@@ -173,12 +189,60 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   traits: paddle::dialect::ForwardOnlyTrait
 - op: exp
-  args: (Tensor x)
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, str precision="float")
   output: Tensor(out)
   infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
   kernel: {func: exp}
   inplace: (x -> out)
   backward: exp_grad
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+  traits: pir::UnaryElementWiseTrait
+- op: expm1
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, str precision="float")
+  output: Tensor(out)
+  infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
+  kernel: {func: expm1}
+  inplace: (x -> out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+  traits: pir::UnaryElementWiseTrait
+- op: mish
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, str precision="float")
+  output: Tensor(out)
+  infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
+  kernel: {func: mish}
+  inplace: (x -> out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+  traits: pir::UnaryElementWiseTrait
+- op: round
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, str precision="float")
+  output: Tensor(out)
+  infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
+  kernel: {func: round}
+  inplace: (x -> out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+  traits: pir::UnaryElementWiseTrait
+- op: shrink
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, float bias = 0.0, float lambd = 0.5, str precision="float")
+  output: Tensor(out)
+  infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
+  kernel: {func: shrink}
+  inplace: (x -> out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+  traits: pir::UnaryElementWiseTrait
+- op: sign
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, str precision="float")
+  output: Tensor(out)
+  infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
+  kernel: {func: sign}
+  inplace: (x -> out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+  traits: pir::UnaryElementWiseTrait
+- op: thresholded_relu
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, float alpha = 1.0, str precision="float")
+  output: Tensor(out)
+  infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
+  kernel: {func: thresholded_relu}
+  inplace: (x -> out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
   traits: pir::UnaryElementWiseTrait
 - op: flatten
@@ -619,6 +683,14 @@
   backward: log_grad
   interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
   traits: pir::UnaryElementWiseTrait
+- op: log1p
+  args: (Tensor x, Tensor x_scale, Tensor x_zp, Tensor out_scale, Tensor out_zp, str precision="float")
+  output: Tensor(out)
+  infer_meta: {func: UnchangedInferMeta, spmd_rule: ElementwiseUnaryInferSpmd}
+  kernel: {func: log1p}
+  inplace: (x -> out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface, paddle::dialect::LayoutTransformationInterface
+  traits: pir::UnaryElementWiseTrait
 - op: log_softmax
   args: (Tensor x, int axis = -1)
   output: Tensor(out)
@@ -752,6 +824,18 @@
   inplace: (x -> out)
   backward: where_grad
   interfaces: paddle::dialect::InferSymbolicShapeInterface
+- op: deform_conv2d
+  args: (Tensor x, Tensor filter, Tensor offset, Tensor bias, int64_t[] kernel_size, int64_t[] strides, int64_t[] paddings, int64_t[] dilations, str data_format)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+  infer_meta: {func: DeformConv2dInferMeta}
+  kernel: {func: deform_conv2d}
+- op: deform_conv2d_mmt4d
+  args: (Tensor x, Tensor packed_filter, Tensor offset, Tensor bias, int64_t[] kernel_size, int64_t[] strides, int64_t[] paddings, int64_t[] dilations, int64_t[] logical_weight_shape, int64_t mb, int64_t nb, int64_t kb, bool perm_inner, str data_format)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+  infer_meta: {func: DeformConv2dInferMeta}
+  kernel: {func: deform_conv2d_mmt4d}
 - op: grid_sample
   args: (Tensor x, Tensor grid, str mode = "bilinear", str padding_mode = "zeros", bool align_corners
     = true, str data_format = "NCHW")
@@ -775,12 +859,30 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: ElementwiseInferMeta}
   kernel: {func: add}
-- op: add_n
+- op: sum_n
   args: (Tensor[] x)
   output: Tensor(out)
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: ElementwiseInferMeta}
-  kernel: {func: add_n}
+  kernel: {func: sum_n}
+- op: mean_n
+  args: (Tensor[] x)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+  infer_meta: {func: ElementwiseInferMeta}
+  kernel: {func: mean_n}
+- op: max_n
+  args: (Tensor[] x)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+  infer_meta: {func: ElementwiseInferMeta}
+  kernel: {func: max_n}
+- op: min_n
+  args: (Tensor[] x)
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+  infer_meta: {func: ElementwiseInferMeta}
+  kernel: {func: min_n}
 - op: subtract
   args: (Tensor x, Tensor y, Tensor x_scale, Tensor x_zp, Tensor y_scale, Tensor y_zp, Tensor out_scale, Tensor out_zp, str precision="float")
   output: Tensor(out)
@@ -799,6 +901,12 @@
   interfaces: paddle::dialect::InferSymbolicShapeInterface
   infer_meta: {func: ElementwiseInferMeta}
   kernel: {func: divide}
+- op: mod
+  args: (Tensor x, Tensor y, Tensor x_scale, Tensor x_zp, Tensor y_scale, Tensor y_zp, Tensor out_scale, Tensor out_zp, int fmod = 0, str precision="float")
+  output: Tensor(out)
+  interfaces: paddle::dialect::InferSymbolicShapeInterface
+  infer_meta: {func: ElementwiseInferMeta}
+  kernel: {func: mod}
 - op: elementwise_pow
   args: (Tensor x, Tensor y)
   output: Tensor(out)

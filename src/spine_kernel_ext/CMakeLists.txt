@@ -19,13 +19,13 @@ if(NOT SPINE_KERNEL_ENABLE_IME2
   set(SPINE_KERNEL_EXT_IME2_SRCS)
 endif()
 
-# Embed the upstream runtime objects so the EP, EPC and JIT share one runtime.
 add_library(
   ${TARGET_NAME} SHARED
   src/spe_kernel_artifacts.cc
   ${SPINE_KERNEL_EXT_SCALAR_SRCS}
   ${SPINE_KERNEL_EXT_RVV_SRCS}
   ${SPINE_KERNEL_EXT_IME2_SRCS}
+  ../contrib_ops/deform_conv2d.cc
   ../contrib_ops/grid_sample.cc
   ../contrib_ops/rotary_embedding.cc
   ../contrib_ops/attention.cc
@@ -33,8 +33,7 @@ add_library(
   ../contrib_ops/swin_attention.cc
   ../contrib_ops/whole_operator_workspace.cc
   ../contrib_ops/yolo_decode.cc
-  ../contrib_ops/permute_expand_single_axis.cc
-  $<TARGET_OBJECTS:spert_objs>)
+  ../contrib_ops/permute_expand_single_axis.cc)
 spine_configure_core_target(${TARGET_NAME})
 
 target_include_directories(
@@ -52,6 +51,8 @@ target_compile_features(${TARGET_NAME} PRIVATE cxx_std_17)
 target_link_libraries(
   ${TARGET_NAME}
   PUBLIC $<BUILD_INTERFACE:spine::tensor_types>
+         $<BUILD_INTERFACE:${SPERT_TARGET}>
+         $<INSTALL_INTERFACE:spine-runtime::spert>
   PRIVATE -Wl,--whole-archive
           ${SPINE_KERNEL_TARGET}
           -Wl,--no-whole-archive
@@ -94,7 +95,8 @@ endif()
 set_target_properties(
   ${TARGET_NAME} PROPERTIES VERSION ${SPACEMIT_EP_VERSION}
                             SOVERSION ${SPACEMIT_EP_SOVERSION})
-set_target_properties(${TARGET_NAME} PROPERTIES INSTALL_RPATH "$ORIGIN")
+set_target_properties(${TARGET_NAME} PROPERTIES INSTALL_RPATH "$ORIGIN"
+                                                BUILD_WITH_INSTALL_RPATH ON)
 spine_apply_ohos_shared_link_options(${TARGET_NAME})
 
 if(SPINE_KERNEL_ENABLE_RVV AND SPINE_COMPILER_SUPPORT_RISCV_DEFINE_RVV)

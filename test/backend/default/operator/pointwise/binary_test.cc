@@ -9,7 +9,9 @@
 #include "pir_item_fixture.h"
 
 #include <cmath>
+#include <cstring>
 #include <gtest/gtest.h>
+#include <limits>
 
 namespace spacemit::test {
 namespace {
@@ -341,6 +343,134 @@ TEST(OperatorBinaryInt64, SupportsAddSubMulDivBroadcastAndRejectsTileCompiler) {
                 EXPECT_EQ(actual[i], expected) << "index " << i;
             }
         }
+    }
+}
+
+TEST(OperatorBinaryGlu, StandaloneSchemaAndGeometry) {
+    using namespace core::dtype;
+    for (const std::string op : { "SwiGLU", "GeGLU" }) {
+        SCOPED_TRACE(op);
+        const bool   swish   = op == "SwiGLU";
+        const int    version = swish ? 28 : 29;
+        GraphBuilder builder("glu_schema");
+        auto &       a     = builder.AddInput("a", { 2, 7 }, kFloat32);
+        auto &       b     = builder.AddInput("b", { 2, 7 }, kFloat32);
+        auto &       y     = builder.AddOutput("y", { 2, 7 }, kFloat32);
+        auto &       node  = builder.AddNode("glu", op, { "a", "b" }, { "y" });
+        auto         graph = builder.Build();
+        const auto   check = [&](bool expected_default, bool expected_tile) {
+            EXPECT_EQ(operator_impl::IsDefaultNodeSupported(node, *graph), expected_default);
+            EXPECT_EQ(backend::SpineTileCompilerCapability::Support(node), expected_tile);
+        };
+        node.SetSinceVersion(version - 1);
+        check(false, false);
+        node.SetSinceVersion(version);
+        check(true, true);
+        node.OpDomain() = "com.microsoft";
+        check(false, false);
+        node.OpDomain() = "ai.onnx";
+        check(true, true);
+        node.AddAttribute(swish ? "alpha" : "approximate", 1);
+        check(false, false);
+        node.Attributes().clear();
+        if (swish) {
+            node.AddAttribute("alpha", 0.5f);
+        } else {
+            node.AddAttribute("approximate", std::string("fast"));
+        }
+        check(false, false);
+        node.Attributes().clear();
+        node.AddAttribute("axis", 0);
+        check(false, false);
+        node.Attributes().clear();
+        b.SetType(kFloat16);
+        check(false, false);
+        a.SetType(kInt32);
+        b.SetType(kInt32);
+        y.SetType(kInt32);
+        check(false, false);
+        a.SetType(kFloat32);
+        b.SetType(kFloat32);
+        y.SetType(kFloat32);
+        b.SetDim({ 1, 7 });
+        check(false, false);
+        b.SetDim({ 2, 7 });
+        a.SetDim({ -1, 7 });
+        y.SetDim({ 3, 7 });
+        check(false, false);
+        y.SetDim({ -1, 7 });
+        check(true, false);
+        for (auto * tensor : { &a, &b, &y }) {
+            tensor->SetDim({ 1, 2, 3, 4, 5 });
+        }
+        check(true, false);
+    }
+}
+
+TEST(OperatorBinaryGlu, StandaloneNodesPreserveOrderAndAttributes) {
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        for (const std::string mode : { "swish", "none", "tanh" }) {
+            SCOPED_TRACE(mode);
+            const bool   swish = mode == "swish";
+            GraphBuilder builder("standalone_glu");
+            builder.AddInput("a", { -1, 7 }, dtype);
+            builder.AddInput("b", { -1, 7 }, dtype);
+            builder.AddOutput("y", { -1, 7 }, dtype);
+            auto & node = builder.AddNode("glu", swish ? "SwiGLU" : "GeGLU", { "a", "b" }, { "y" });
+            node.SetSinceVersion(swish ? 28 : 29);
+            if (swish) {
+                node.AddAttribute("alpha", 1.f);
+            } else {
+                node.AddAttribute("approximate", mode);
+            }
+            auto graph = builder.Build();
+            ASSERT_TRUE(operator_impl::IsDefaultNodeSupported(node, *graph));
+            std::vector<TensorMap> batches;
+            for (const auto & shape : {
+                     Dims{ 2, 7 },
+                     Dims{ 0, 7 },
+                     Dims{ 3, 7 }
+            }) {
+                batches.push_back({
+                    { "a", MakeTensor(dtype, shape, BinaryInputs(mode, shape, false)) },
+                    { "b", MakeTensor(dtype, shape, BinaryInputs(mode, shape, true))  }
+                });
+            }
+            const auto out = RunGraphSequence(std::move(graph), batches, {}, 2, "binary");
+            ASSERT_EQ(out.size(), batches.size());
+            for (size_t n = 0; n < out.size(); ++n) {
+                auto       expected = Values(batches[n].at("a"));
+                const auto b        = Values(batches[n].at("b"));
+                for (size_t i = 0; i < b.size(); ++i) {
+                    const double x    = expected[i];
+                    const double gelu = mode == "tanh" ? std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)) :
+                                                         std::erf(x / std::sqrt(2.0));
+                    expected[i]       = b[i] * (swish ? x / (1 + std::exp(-x)) : 0.5 * x * (1 + gelu));
+                }
+                const double tol = dtype == core::dtype::kFloat16 ? 2e-3 : 1e-5;
+                ExpectTensorNear(out[n].at("y"), dtype, batches[n].at("a").shape, expected, tol, tol);
+            }
+        }
+    }
+}
+
+TEST(OperatorBinaryGlu, DynamicInputsNeverBroadcast) {
+    GraphBuilder builder("dynamic_glu");
+    builder.AddInput("a", { -1, 7 }, core::dtype::kFloat32);
+    builder.AddInput("b", { -1, 7 }, core::dtype::kFloat32);
+    builder.AddOutput("y", { -1, 7 }, core::dtype::kFloat32);
+    builder.AddNode("glu", "SwiGLU", { "a", "b" }, { "y" }).SetSinceVersion(28);
+    const auto                   a = MakeTensor(core::dtype::kFloat32, { 2, 7 }, std::vector<double>(14, 1.));
+    const auto                   b = MakeTensor(core::dtype::kFloat32, { 1, 7 }, std::vector<double>(7, 1.));
+    const std::vector<TensorMap> batches{
+        { { "a", a }, { "b", a } },
+        { { "a", a }, { "b", b } }
+    };
+    try {
+        RunGraphSequence(builder.Build(), batches, {}, 2, "binary");
+        FAIL() << "SwiGLU broadcast the second input on re-dispatch";
+    } catch (const std::runtime_error & e) {
+        EXPECT_NE(std::string(e.what()).find("requires identical input shapes"), std::string::npos) << e.what();
     }
 }
 
@@ -777,6 +907,184 @@ TEST(OperatorBinarySwiGLU, SliceSplitSwiGLUDynamicStridedAndRejectsBroadcast) {
     EXPECT_THROW(items.Wire("pd_op.swiglu", { &i32_t, &i32_t }, { &i32_t })
                      ->KernelDispatch(operator_impl::NativeKernelOptions{}),
                  std::invalid_argument);
+}
+
+TEST(OperatorMod, ExecutesIntegerFloorTruncFloatAndQdqAndEdges) {
+    auto run_int_mod = [&]<typename T>(DType dtype, const std::vector<T> & lhs, const std::vector<T> & rhs, int fmod) {
+        const Dims lhs_shape{ 2, 4 };
+        const Dims rhs_shape{ 1, 4 };
+        Tensor     a{ dtype, lhs_shape, std::vector<uint8_t>(lhs.size() * sizeof(T)) };
+        Tensor     b{ dtype, rhs_shape, std::vector<uint8_t>(rhs.size() * sizeof(T)) };
+        std::memcpy(a.bytes.data(), lhs.data(), a.bytes.size());
+        std::memcpy(b.bytes.data(), rhs.data(), b.bytes.size());
+
+        GraphBuilder builder("mod_int");
+        builder.AddInput("a", lhs_shape, dtype);
+        builder.AddInput("b", rhs_shape, dtype);
+        builder.AddOutput("y", lhs_shape, dtype);
+        auto & node = builder.AddNode("mod", "Mod", { "a", "b" }, { "y" });
+        node.SetSinceVersion(13);
+        node.AddAttribute("fmod", fmod);
+
+        const auto     out = RunGraph(builder.Build(),
+                                      {
+                                      { "a", a },
+                                      { "b", b }
+        },
+                                      {}, 3, "binary");
+        std::vector<T> got(lhs.size());
+        std::memcpy(got.data(), out.at("y").bytes.data(), out.at("y").bytes.size());
+        for (size_t i = 0; i < lhs.size(); ++i) {
+            const T x = lhs[i];
+            const T y = rhs[i % 4];
+            T       ref{};
+            if constexpr (std::is_signed_v<T>) {
+                if (x == std::numeric_limits<T>::min() && y == T(-1)) {
+                    ref = T(0);
+                } else {
+                    const T rem = static_cast<T>(x % y);
+                    if (fmod == 0 && rem != T(0) && ((rem < T(0)) != (y < T(0)))) {
+                        ref = static_cast<T>(rem + y);
+                    } else {
+                        ref = rem;
+                    }
+                }
+            } else {
+                ref = static_cast<T>(x % y);
+            }
+            EXPECT_EQ(got[i], ref) << "fmod=" << fmod << " i=" << i;
+        }
+    };
+
+    for (int fmod : { 0, 1 }) {
+        run_int_mod.template operator()<int8_t>(core::dtype::kInt8, { -128, -7, -7, 7, 7, 0, 127, -1 },
+                                                { -1, 3, -3, -3 }, fmod);
+        run_int_mod.template operator()<uint8_t>(core::dtype::kUInt8, { 0, 7, 17, 255, 128, 13, 99, 250 },
+                                                 { 3, 5, 7, 11 }, fmod);
+        run_int_mod.template operator()<int16_t>(core::dtype::kInt16, { -32768, -7, -7, 7, 7, 0, 32767, -1 },
+                                                 { -1, 3, -3, -3 }, fmod);
+        run_int_mod.template operator()<uint16_t>(core::dtype::kUInt16, { 0, 7, 17, 65535, 32768, 13, 99, 50000 },
+                                                  { 3, 5, 7, 11 }, fmod);
+        run_int_mod.template operator()<int32_t>(core::dtype::kInt32, { INT32_MIN, -7, -7, 7, 7, 0, INT32_MAX, -1 },
+                                                 { -1, 3, -3, -3 }, fmod);
+        run_int_mod.template operator()<uint32_t>(
+            core::dtype::kUInt32, { 0u, 7u, 17u, UINT32_MAX, 1u << 31, 13u, 99u, 50000u }, { 3u, 5u, 7u, 11u }, fmod);
+        run_int_mod.template operator()<int64_t>(core::dtype::kInt64, { INT64_MIN, -7, -7, 7, 7, 0, INT64_MAX, -1 },
+                                                 { -1, 3, -3, -3 }, fmod);
+        run_int_mod.template operator()<uint64_t>(core::dtype::kUInt64,
+                                                  { 0ull, 7ull, 17ull, UINT64_MAX, 1ull << 62, 13ull, 99ull, 50000ull },
+                                                  { 3ull, 5ull, 7ull, 11ull }, fmod);
+    }
+
+    // Integer zero divisor throws invalid_argument.
+    {
+        GraphBuilder builder("mod_zero");
+        builder.AddInput("a", { 4 }, core::dtype::kInt32);
+        builder.AddInput("b", { 4 }, core::dtype::kInt32);
+        builder.AddOutput("y", { 4 }, core::dtype::kInt32);
+        builder.AddNode("mod", "Mod", { "a", "b" }, { "y" }).SetSinceVersion(13);
+        EXPECT_THROW(RunGraph(builder.Build(),
+                              {
+                                  { "a", MakeTensor(core::dtype::kInt32, { 4 }, { 1, 2, 3, 4 }) },
+                                  { "b", MakeTensor(core::dtype::kInt32, { 4 }, { 2, 0, 2, 2 }) }
+        },
+                              {}, 1),
+                     std::exception);
+    }
+
+    // Floating Mod(fmod=1) on F32 and F16 with non-commutative broadcast.
+    for (const auto dtype : { core::dtype::kFloat32, core::dtype::kFloat16 }) {
+        const Dims   a_shape{ 2, 1, 3 }, b_shape{ 1, 2, 3 }, out_shape{ 2, 2, 3 };
+        GraphBuilder builder("mod_float");
+        builder.AddInput("a", a_shape, dtype);
+        builder.AddInput("b", b_shape, dtype);
+        builder.AddOutput("y", out_shape, dtype);
+        auto & node = builder.AddNode("mod", "Mod", { "a", "b" }, { "y" });
+        node.SetSinceVersion(13);
+        node.AddAttribute("fmod", 1);
+
+        const std::vector<double> av{ -5.5, -2.25, 7.5, 4.25, -3.5, 0.0 };
+        const std::vector<double> bv{ 2.0, -1.5, 2.5, -2.0, 1.5, -2.5 };
+        const auto                at  = MakeTensor(dtype, a_shape, av);
+        const auto                bt  = MakeTensor(dtype, b_shape, bv);
+        const auto                avs = Values(at), bvs = Values(bt);
+        const auto                out = RunGraph(builder.Build(),
+                                                 {
+                                      { "a", at },
+                                      { "b", bt }
+        },
+                                                 {}, 3, "binary");
+        std::vector<double>       expected;
+        for (size_t i = 0; i < 2; ++i) {
+            for (size_t j = 0; j < 2; ++j) {
+                for (size_t k = 0; k < 3; ++k) {
+                    expected.push_back(std::fmod(avs[i * 3 + k], bvs[j * 3 + k]));
+                }
+            }
+        }
+        ExpectTensorNear(out.at("y"), dtype, out_shape, expected, dtype == core::dtype::kFloat16 ? 2e-3 : 1e-5);
+    }
+
+    // Floating Mod(fmod=1) fuses Default QDQ (DQ -> Mod(fmod=1) -> Q -> binary_int8).
+    {
+        const Dims   shape{ 2, 8 };
+        GraphBuilder builder("mod_qdq");
+        TensorMap    inits;
+        builder.AddInput("a", shape, core::dtype::kInt8);
+        builder.AddInput("b", shape, core::dtype::kInt8);
+        builder.AddTensor("af", shape, core::dtype::kFloat32);
+        builder.AddTensor("bf", shape, core::dtype::kFloat32);
+        builder.AddTensor("yf", shape, core::dtype::kFloat32);
+        builder.AddOutput("y", shape, core::dtype::kInt8);
+        AddInitializer(builder, inits, "as", core::dtype::kFloat32, {}, { 0.25 });
+        AddInitializer(builder, inits, "az", core::dtype::kInt8, {}, { 0 });
+        AddInitializer(builder, inits, "bs", core::dtype::kFloat32, {}, { 0.25 });
+        AddInitializer(builder, inits, "bz", core::dtype::kInt8, {}, { 0 });
+        AddInitializer(builder, inits, "ys", core::dtype::kFloat32, {}, { 0.125 });
+        AddInitializer(builder, inits, "yz", core::dtype::kInt8, {}, { 5 });
+        builder.AddNode("dqa", "DequantizeLinear", { "a", "as", "az" }, { "af" });
+        builder.AddNode("dqb", "DequantizeLinear", { "b", "bs", "bz" }, { "bf" });
+        auto & mod = builder.AddNode("mod", "Mod", { "af", "bf" }, { "yf" });
+        mod.SetSinceVersion(13);
+        mod.AddAttribute("fmod", 1);
+        builder.AddNode("qy", "QuantizeLinear", { "yf", "ys", "yz" }, { "y" });
+
+        std::vector<double> aq(16), bq(16), expected(16);
+        for (int i = 0; i < 16; ++i) {
+            aq[i]          = static_cast<double>((i - 8) * 3);
+            bq[i]          = static_cast<double>((i % 2 == 0 ? 1 : -1) * (4 + (i % 5)));
+            const double r = std::fmod(aq[i] * 0.25, bq[i] * 0.25);
+            expected[i]    = std::clamp(std::nearbyint(r / 0.125) + 5.0, -128.0, 127.0);
+        }
+        const auto out = RunGraph(builder.Build(),
+                                  {
+                                      { "a", MakeTensor(core::dtype::kInt8, shape, aq) },
+                                      { "b", MakeTensor(core::dtype::kInt8, shape, bq) }
+        },
+                                  inits, 2, "binary_int8");
+        ExpectTensorNear(out.at("y"), core::dtype::kInt8, shape, expected, 1.0);
+    }
+
+    // Capability rejection checks
+    auto cap_mod = [](DType dtype, int fmod, int opset) {
+        GraphBuilder b("cap_mod");
+        b.AddInput("a", { 2, 4 }, dtype);
+        b.AddInput("b", { 2, 4 }, dtype);
+        b.AddOutput("y", { 2, 4 }, dtype);
+        auto & n = b.AddNode("m", "Mod", { "a", "b" }, { "y" });
+        n.SetSinceVersion(opset);
+        n.AddAttribute("fmod", fmod);
+        auto g = b.Build();
+        return operator_impl::IsDefaultNodeSupported(*g->GetSpineNodes().front(), *g);
+    };
+    EXPECT_TRUE(cap_mod(core::dtype::kInt32, 0, 10));
+    EXPECT_TRUE(cap_mod(core::dtype::kFloat32, 1, 13));
+    EXPECT_FALSE(cap_mod(core::dtype::kFloat32, 0, 13));
+    EXPECT_FALSE(cap_mod(core::dtype::kFloat16, 0, 13));
+    EXPECT_FALSE(cap_mod(core::dtype::kFloat64, 1, 13));
+    EXPECT_FALSE(cap_mod(core::dtype::kBool, 0, 13));
+    EXPECT_FALSE(cap_mod(core::dtype::kInt32, 2, 13));
+    EXPECT_FALSE(cap_mod(core::dtype::kInt32, 0, 9));
 }
 
 INSTANTIATE_TEST_SUITE_P(AllOperations,

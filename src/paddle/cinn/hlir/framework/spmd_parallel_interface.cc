@@ -850,10 +850,13 @@ struct SpmdInterfaceRegistrar {
         // old silent fallback. Names are CompatibleInfo::OpName-resolved
         // ("pd_op.add" -> "elementwise_add"), the same key the lookup uses.
         for (const char * name :
-             { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "abs", "sigmoid", "tanh", "exp",
-               "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg",
+             { "elementwise_add", "subtract", "elementwise_mul", "divide", "mod", "relu", "abs", "sigmoid", "tanh",
+               "exp", "expm1", "round", "sign", "mish", "shrink", "thresholded_relu",
+               "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "log1p",
+               "neg",
                "softplus", "sin", "cos", "pow", "prelu", "geglu", "swiglu", "logical_not", "logical_and", "logical_or",
-               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor" }) {
+               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift",
+               "bitwise_right_shift" }) {
             RegisterSpmdParallelInterface(name, std::make_unique<IdentitySpmdParallelInterface>());
         }
         for (const char * name : { "reduce_sum", "reduce_mean", "reduce_max", "reduce_min", "reduce_prod" }) {
@@ -875,6 +878,7 @@ struct SpmdInterfaceRegistrar {
                                       std::make_unique<ConvAlgorithmSpmdParallelInterface>());
         RegisterSpmdParallelInterface("conv2d_direct", std::make_unique<ConvAlgorithmSpmdParallelInterface>());
         RegisterSpmdParallelInterface("conv2d_dw", std::make_unique<ConvAlgorithmSpmdParallelInterface>());
+        RegisterSpmdParallelInterface("conv2d_gdw", std::make_unique<ConvAlgorithmSpmdParallelInterface>());
         RegisterSpmdParallelInterface("pool2d", std::make_unique<PoolSpmdParallelInterface>());
         RegisterSpmdParallelInterface("pool2d_avg", std::make_unique<PoolAlgorithmSpmdParallelInterface>());
         RegisterSpmdParallelInterface("pool2d_max", std::make_unique<PoolAlgorithmSpmdParallelInterface>());
@@ -889,7 +893,8 @@ struct SpmdInterfaceRegistrar {
         RegisterSpmdParallelInterface("matmul_mmt4d_constant", std::make_unique<MatmulMmt4dSpmdParallelInterface>());
         RegisterSpmdParallelInterface("matmul_mmt4d", std::make_unique<MatmulSpmdParallelInterface>());
         for (const char * name : { "conv2d_transpose_mmt4d_pack_weight", "conv2d_mmt4d_pack_weight", "conv2d_direct_pack_weight",
-                                  "conv2d_dw_pack_weight", "matmul_mmt4d_pack_weight", "col_sum", "assign_value" }) {
+                                  "conv2d_dw_pack_weight", "conv2d_gdw_pack_weight", "matmul_mmt4d_pack_weight",
+                                  "col_sum", "assign_value" }) {
             RegisterSpmdParallelInterface(name, std::make_unique<InitPreparationSpmdParallelInterface>());
         }
         // Rank-changing layout ops are atomic: reshape/flatten read their full

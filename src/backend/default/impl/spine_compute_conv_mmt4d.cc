@@ -233,21 +233,27 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         if (!detail::ValidDenseConvPad(inputs[0], inputs[5], epilogue_.flags, Multiply(packed_.kc, config_.kb))) {
             SPINE_THROW_INVALID_ARGUMENT("Conv MMT4D pad requires an aligned K row or an INT8 DEQUANT scalar");
         }
-        matrix_kernel_ = detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, output.dtype, config_.mb, config_.nb,
-                                                   config_.kb, config_.perm_inner, epilogue_.flags);
+        if (epilogue_.residual_add) {
+            matrix_add_kernel_ =
+                detail::SelectMmt4dAddKernel(options.arch, inputs[0].dtype, output.dtype, config_.mb, config_.nb,
+                                             config_.kb, config_.perm_inner, epilogue_.flags);
+        } else {
+            matrix_kernel_ = detail::SelectMmt4dKernel(options.arch, inputs[0].dtype, output.dtype, config_.mb,
+                                                       config_.nb, config_.kb, config_.perm_inner, epilogue_.flags);
+        }
         pack_ =
             sk::get_spe_pack_function_v2(options.arch, detail::PackTileLayout(inputs[0].dtype, config_.mb, config_.kb));
         im2col_ = sk::get_spe_im2col_function(options.arch, packed_.bytes, config_.kernel.size());
         physical_im2col_.Initialize(inputs[0].dtype, options.arch, config_);
-        if (!matrix_kernel_ || !pack_ || !im2col_) {
+        if ((epilogue_.residual_add ? !matrix_add_kernel_ : !matrix_kernel_) || !pack_ || !im2col_) {
             SPINE_THROW_INVALID_ARGUMENT("native Conv MMT4D artifact unavailable");
         }
     }
 
     std::string_view Name() const override {
-        return epilogue_.inplace_add ? "conv_nd_mmt4d_int8_with_binary" :
-               quantized_            ? "conv_nd_mmt4d_int8" :
-                                       "conv_nd_mmt4d";
+        return epilogue_.residual_add ? "conv_nd_mmt4d_int8_with_binary" :
+               quantized_             ? "conv_nd_mmt4d_int8" :
+                                        "conv_nd_mmt4d";
     }
 
     size_t WorkspaceBytes() const override {
@@ -272,6 +278,9 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
         paddings_ = std::move(next_config.paddings);
         TensorBytes(inputs[0]);
         TensorBytes(output);
+        if (epilogue_.residual_add) {
+            TensorBytes(inputs[9]);
+        }
         const auto rank = config_.kernel.size();
         if (inputs[0].shape[0] != output.shape[0]) {
             SPINE_THROW_INVALID_ARGUMENT("packed Conv activation rank/batch mismatch");
@@ -294,11 +303,16 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
              !std::all_of(paddings_.begin(), paddings_.end(), [](int64_t v) { return v == 0; }));
         input_layout_  = detail::Layout(inputs[0]);
         output_layout_ = detail::Layout(output);
-        schedule_      = detail::MakeDenseSchedule(
+        if (epilogue_.residual_add) {
+            residual_layout_ = detail::Layout(inputs[9]);
+        }
+        const bool allow_a_cache = input_layout_.Compact() && output_layout_.Compact() &&
+                                   (!epilogue_.residual_add || residual_layout_.Compact());
+        schedule_ = detail::MakeDenseSchedule(
             m_, packed_.n, packed_.k, config_.groups, packed_.bytes,
             [&](int64_t, int64_t) { return epilogue_.MetadataBytes(); }, with_im2col_, config_, options,
             /*allow_shared_packed_a=*/false,
-            /*allow_a_cache=*/input_layout_.Compact() && output_layout_.Compact());
+            /*allow_a_cache=*/allow_a_cache);
         im2col_placement_ = detail::SelectConvIm2colPlacement(schedule_, with_im2col_);
         im2col_bytes_     = im2col_placement_ == detail::ConvIm2colPlacement::OutLoop ?
                                 Align(Multiply(Multiply(Multiply(config_.groups, m_), packed_.k), packed_.bytes)) :
@@ -308,7 +322,7 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
             (im2col_placement_ == detail::ConvIm2colPlacement::InLoop || (!with_im2col_ && !input_layout_.Compact())) ?
                 Align(Multiply(Multiply(schedule_.m_tile, packed_.k), packed_.bytes)) :
                 0;
-        if (!output_layout_.Compact() || !input_layout_.Compact()) {
+        if (!allow_a_cache) {
             schedule_.a_cache_bytes = 0;
         }
         if (m_) {
@@ -334,11 +348,10 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
             return;
         }
         if ((input_layout_.count && !detail::BufferData(inputs[0])) || !detail::BufferData(inputs[1]) ||
-            !detail::BufferData(outputs[0]) || !workspace || !detail::BufferData(inputs[5])) {
+            !detail::BufferData(outputs[0]) || !workspace || !detail::BufferData(inputs[5]) ||
+            (epilogue_.residual_add && !detail::BufferData(inputs[9]))) {
             SPINE_THROW_INVALID_ARGUMENT("missing prepared Conv MMT4D buffers");
         }
-        SPINE_EXPECT(!epilogue_.inplace_add || detail::BufferData(inputs[9]) == detail::BufferData(outputs[0]),
-                     "inplace Conv Add residual must share its output binding");
         auto * im2col_matrix = static_cast<uint8_t *>(workspace);
         if (im2col_placement_ == detail::ConvIm2colPlacement::OutLoop) {
             SPINE_EXPECT(context || worker_num == 1, "parallel outloop im2col requires a runtime barrier");
@@ -371,7 +384,10 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
             epilogue_.CopyGroup(metadata, g, inputs);
             int64_t previous_m = -1, previous_n = -1;
             auto    tile = [&](int64_t mi, int64_t ni) {
-                auto       rows         = std::min(schedule_.m_tile, output_layout_.RowRun(mi, range.m_end));
+                auto rows = std::min(schedule_.m_tile, output_layout_.RowRun(mi, range.m_end));
+                if (epilogue_.residual_add) {
+                    rows = std::min(rows, residual_layout_.RowRun(mi, range.m_end));
+                }
                 auto       linear_m     = mi;
                 const auto cols         = std::min(schedule_.n_tile, range.n_end - ni);
                 const auto packed_bytes = Multiply(CeilDivide(rows, config_.mb), packed_.a_row);
@@ -438,11 +454,22 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
                 }
                 previous_n = ni;
                 auto ep    = epilogue_.Bind(inputs, ni, config_.nb, metadata);
-                matrix_kernel_(a, 0, { packed_.a_row, packed_.a_block }, b, 0, { packed_.b_row, packed_.b_block },
-                                  detail::BufferData(outputs[0]),
-                                  output_layout_.Offset(linear_m * packed_.oc + g * packed_.n + ni),
-                                  { config_.mb * output_layout_.RowStride(), output_layout_.RowStride() }, rows, cols,
-                                  packed_.k, 0, 0, &ep);
+                if (epilogue_.residual_add) {
+                    matrix_add_kernel_(a, 0, { packed_.a_row, packed_.a_block }, b, 0,
+                                          { packed_.b_row, packed_.b_block }, detail::BufferData(inputs[9]),
+                                          residual_layout_.Offset(linear_m * packed_.oc + g * packed_.n + ni),
+                                          { config_.mb * residual_layout_.RowStride(), residual_layout_.RowStride() },
+                                          detail::BufferData(outputs[0]),
+                                          output_layout_.Offset(linear_m * packed_.oc + g * packed_.n + ni),
+                                          { config_.mb * output_layout_.RowStride(), output_layout_.RowStride() }, rows,
+                                          cols, packed_.k, 0, 0, &ep);
+                } else {
+                    matrix_kernel_(a, 0, { packed_.a_row, packed_.a_block }, b, 0, { packed_.b_row, packed_.b_block },
+                                      detail::BufferData(outputs[0]),
+                                      output_layout_.Offset(linear_m * packed_.oc + g * packed_.n + ni),
+                                      { config_.mb * output_layout_.RowStride(), output_layout_.RowStride() }, rows, cols,
+                                      packed_.k, 0, 0, &ep);
+                }
                 return rows;
             };
             if (schedule_.order == detail::DenseLoopOrder::MN) {
@@ -509,11 +536,12 @@ class SpineConvMmt4dDispatch final : public ComputeDispatch {
     const bool                                     quantized_;
     detail::AlgorithmEpilogue                      epilogue_;
     sk::spe_mmt4d_function_def                     matrix_kernel_;
+    sk::spe_mmt4d_add_function_def                 matrix_add_kernel_;
     sk::spe_pack_function_def                      pack_;
     detail::StridedIm2col                          physical_im2col_;
     decltype(sk::get_spe_im2col_function(0, 1, 2)) im2col_;
 
-    TensorLayout                input_layout_, output_layout_;
+    TensorLayout                input_layout_, output_layout_, residual_layout_;
     detail::DenseSchedule       schedule_;
     int64_t                     worker_bytes_{ 0 };
     bool                        with_im2col_{ false };
@@ -529,7 +557,7 @@ std::unique_ptr<ComputeDispatch> CreateConvMmt4dDispatch(const OperatorItem &   
                                                          const NativeKernelOptions &          options) {
     if (item.OpType() == "pd_op.conv2d_im2col_mmt4d_with_binary") {
         SPINE_EXPECT(inputs.size() == 14 && inputs[9].dtype == core::dtype::kInt8 && inputs[9].dtype == output.dtype,
-                     "inplace Conv Add requires the output dtype");
+                     "Conv Add requires the output dtype");
     }
     if (item.GetIntAttribute("nb") == 1) {
         SPINE_EXPECT(inputs.size() == 9 && inputs[0].dtype == core::dtype::kFloat32 &&

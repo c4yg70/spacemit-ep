@@ -54,6 +54,14 @@ std::unique_ptr<ComputeDispatch> SelectBinaryDispatch(const DispatchInputs & arg
         return CreateInt8BinaryDispatch(args.item, args.inputs, output, args.options);
     }
     ValidateDataSlots(args.item, 2);
-    return CreateBinaryDispatch(args.item.OpType(), args.inputs[0], args.inputs[1], output, args.options);
+    std::string kind = args.item.OpType();
+    if (kind == "pd_op.mod") {
+        const auto fmod = args.item.GetIntAttribute("fmod", 0);
+        SPINE_EXPECT(fmod == 0 || fmod == 1, "Default Mod fmod must be 0 or 1");
+        if (fmod == 1) {
+            kind = "pd_op.mod_trunc";
+        }
+    }
+    return CreateBinaryDispatch(kind, args.inputs[0], args.inputs[1], output, args.options);
 }
 }  // namespace spacemit::operator_impl

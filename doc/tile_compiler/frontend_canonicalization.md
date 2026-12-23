@@ -456,6 +456,17 @@ SE 不会吸收 Conv 和 Pool 尾处理中的激活函数。只有当激活属�
 可观察的中间结果及其来源链仍会保留。
 数值计算的 lowering 和准备数据的生命周期见 [op_strategy.md](op_strategy.md#pd_opse_module-prepared-attention-and-tiled-multiply)。
 
+## 保留换轴时的精度转换
+
+在 Default 的 FP32 Attention 降精度路径中，`AttentionPrecisionPass` 独立检查 Q、K、V 和输出。
+仅当换轴可直接表示为一次单轴移动，且保留长度大于 1 的连续末维时，输入在换轴前转为 FP16，输出在换轴后恢复 FP32。
+移动末轴的矩阵转置、末维为 1 或需要多步分解的置换均停止遍历。多步分解可能在中间步骤移动末轴。
+换轴与 Attention 之间可以有静态 Squeeze、Unsqueeze 或仅改变单例轴的 Reshape。没有符合条件的换轴时保持原有的转换位置。
+
+仅当中间值没有其他消费者且未导出时才移动。遇到算术、动态形状、未证明的视图或可观察的边界时停止。
+例如 K 上的 FP32 标量乘法仍在转换前执行。最终换轴的外部消费者与图输出都接收恢复后的 FP32 值。
+掩码继续使用原来的共享转换，闭合 QDQ 路径和模型已有的 Cast 保持原有处理。
+
 ## 四维加性掩码注意力
 
 现有 Attention 融合变换将私有的四维浮点 `QK -> [scale] -> Add -> Softmax -> PV` 核心子图识别为 `pd_op.attention`，第四个输入为 `attention_mask`。
@@ -562,7 +573,7 @@ TileCompiler 将推导推迟到输入绑定时，并使用共享绑定器。公�
 Stage2 将已解析的目标和 `TargetSpecializationOptions::algorithms` 传入特化变换。
 MatMul 策略分别控制向量升维、转置 A 的预打包、右操作数矩阵各维必须为固定正值的要求，以及量化初始化器的预打包检查。
 Conv 策略控制 FP32 单输出归约、ConvTranspose 方案和实数输出的 INT8 ConvTranspose。动态激活零点有独立开关。
-`DefaultSpecializationOptions` 还会启用原地 ConvAdd。`TileSpecializationOptions` 转发转储文件前缀。
+`DefaultSpecializationOptions` 还会启用 ConvAdd 融合（`enable_conv_add_fusion`）。`TileSpecializationOptions` 转发转储文件前缀。
 两者都保留调用方的 `disable_float16_epilogue` 设置。
 
 Default 和 TileCompiler 通过 `cinn::common::MakeSpacemiTTarget(executor.GetBackendHandle())` 选择前端目标。
@@ -818,6 +829,11 @@ Default 在 `spine_norm.cc` 中将这些 Item 与 LayerNorm 归为一组，使�
 本次未新增 TileCompiler 能力、SPMD 接口、lowering 实现或 CodeGen 调用。
 
 ## Slice 到 Split 规范化与 GeGLU / SwiGLU 融合
+
+标准域独立节点也可直接导入这两个 PIR。共享前端按 `(A, B)` 的顺序保留操作数，激活 A 后乘 B，禁止广播。
+`GeGLU`（opset 29）保留 `approximate`，默认 `none`，可选 `tanh`。
+`SwiGLU`（opset 28）仅接受缺省或值为 1 的浮点 `alpha`，导入时将其移除以匹配 `pd_op.swiglu` 的固定语义。
+Default 在动态维度绑定后复核两路输入与输出同形。TileCompiler 要求静态正尺寸且秩为 1 到 4。
 
 公共前端 `RunStructure` 新增三项与后端无关的通用变换，Default 与 TileCompiler 共用：
 

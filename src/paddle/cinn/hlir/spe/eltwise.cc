@@ -386,9 +386,12 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
         } else if (op->name() == "pd_op.swish") {
             reads.push_back(MakeSpeUnaryConfig("swish", {}, unary_precision_mode));
         } else if (op->name() == "pd_op.gelu") {
-            // RVV's null config selects QuickGELU, not the requested erf
-            // variant. Carry the same explicit precision policy as Swish.
-            reads.push_back(MakeSpeUnaryConfig("gelu", {}, unary_precision_mode));
+            const auto approximate = op->attribute("approximate");
+            const auto approx_str  = approximate ? approximate.dyn_cast<::pir::StrAttribute>() : nullptr;
+            const bool is_tanh     = approx_str && approx_str.AsString() == "tanh";
+            const int64_t gelu_precision_mode =
+                quantized ? kSpeUnaryTableMode : (!is_tanh && !ctx.disable_quick_gelu ? kSpeUnaryQuickGeluMode : 0);
+            reads.push_back(MakeSpeUnaryConfig("gelu", {}, gelu_precision_mode));
         } else if (op->name() == "pd_op.hard_sigmoid") {
             const auto read_float = [op](const char * name, float fallback) {
                 const auto attribute = op->attribute(name);
@@ -405,6 +408,30 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
                 unary_precision_mode));
         } else if (op->name() == "pd_op.hard_swish") {
             reads.push_back(MakeSpeUnaryConfig("hard_swish", {}, unary_precision_mode));
+        } else if (op->name() == "pd_op.shrink") {
+            const auto read_float = [op](const char * name, float fallback) {
+                const auto attribute = op->attribute(name);
+                if (!attribute) {
+                    return fallback;
+                }
+                const auto value = attribute.dyn_cast<::pir::FloatAttribute>();
+                PADDLE_ENFORCE_EQ(static_cast<bool>(value), true,
+                                  ::common::errors::InvalidArgument("shrink attribute must be float"));
+                return value.data();
+            };
+            reads.push_back(MakeSpeUnaryConfig(
+                "shrink", { ir::Expr(read_float("bias", 0.0f)), ir::Expr(read_float("lambd", 0.5f)) },
+                unary_precision_mode));
+        } else if (op->name() == "pd_op.thresholded_relu") {
+            const auto attribute = op->attribute("alpha");
+            float      alpha     = 1.0f;
+            if (attribute) {
+                const auto value = attribute.dyn_cast<::pir::FloatAttribute>();
+                PADDLE_ENFORCE_EQ(static_cast<bool>(value), true,
+                                  ::common::errors::InvalidArgument("thresholded_relu alpha attribute must be float"));
+                alpha = value.data();
+            }
+            reads.push_back(MakeSpeUnaryConfig("thresholded_relu", { ir::Expr(alpha) }, unary_precision_mode));
         } else {
             reads.push_back(E(0));
         }
@@ -465,6 +492,23 @@ ir::stmt::BlockRef LowerElementwise(const OpTileInvocation & invocation, const T
     } else if (semantic == "pd_op.swiglu") {
         PADDLE_ENFORCE_EQ(!spans[0].broadcast && !spans[1].broadcast, true,
                           ::common::errors::InvalidArgument("pd_op.swiglu does not support broadcasted spans"));
+    } else if (semantic == "pd_op.mod") {
+        const auto fmod_attr = op->attribute("fmod");
+        int64_t    fmod_val  = 0;
+        if (fmod_attr) {
+            if (auto v = fmod_attr.dyn_cast<::pir::Int64Attribute>()) {
+                fmod_val = v.data();
+            } else if (auto v = fmod_attr.dyn_cast<::pir::Int32Attribute>()) {
+                fmod_val = v.data();
+            } else {
+                PADDLE_THROW(::common::errors::InvalidArgument("pd_op.mod fmod attribute must be integer"));
+            }
+        }
+        PADDLE_ENFORCE_EQ(fmod_val == 0 || fmod_val == 1, true,
+                          ::common::errors::InvalidArgument("pd_op.mod fmod must be 0 or 1"));
+        if (fmod_val == 1) {
+            semantic = "pd_op.mod_trunc";
+        }
     }
     std::map<std::string, ir::attr_t> attrs = {
         {"spe.name_space", use_2d ? "spekernel_ext" : "spekernel" },

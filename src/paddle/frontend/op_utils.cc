@@ -1467,10 +1467,13 @@ bool IsElementwiseInteger(DLDataType type) {
            type == dtype::kInt32 || type == dtype::kUInt32 || type == dtype::kInt64 || type == dtype::kUInt64;
 }
 
-bool HasElementwiseInputs(const ::spacemit::framework::SpineNode & node, size_t count, int min_opset) {
+bool HasElementwiseInputs(const ::spacemit::framework::SpineNode & node, size_t count, int min_opset,
+                          const char * optional_attr = nullptr) {
     using namespace ::spacemit::framework;
+    const auto & attrs = node.Attributes();
     if ((node.OpDomain() != kOnnxDomain && node.OpDomain() != kOnnxDomainAlias) ||
-        (node.SinceVersion() != 0 && node.SinceVersion() < min_opset) || !node.Attributes().empty() ||
+        (node.SinceVersion() != 0 && node.SinceVersion() < min_opset) ||
+        (!attrs.empty() && (!optional_attr || attrs.size() != 1 || !attrs.count(optional_attr))) ||
         node.InputCount() != count || node.OutputCount() != 1 || !node.OutputPtr(0) || !node.Output(0).Exists()) {
         return false;
     }
@@ -1504,6 +1507,273 @@ bool MatchesBroadcastOutput(const ::spacemit::framework::SpineNode & node) {
     return MatchesLogicalShape(node.Output(0), shape);
 }
 }  // namespace
+
+bool ResolveGlu(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    const bool swish = node.OpType() == "SwiGLU";
+    if ((!swish && node.OpType() != "GeGLU") ||
+        !HasElementwiseInputs(node, 2, swish ? 28 : 29, swish ? "alpha" : "approximate")) {
+        return false;
+    }
+    if (!node.Attributes().empty()) {
+        const auto & attr = node.Attributes().begin()->second;
+        if (swish) {
+            // Both backends implement x * sigmoid(x) * gate with a fixed coefficient.
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || attr.f() != 1.f) {
+                return false;
+            }
+        } else if (attr.type() != ONNX_NAMESPACE::AttributeProto::STRING ||
+                   (attr.s() != "none" && attr.s() != "tanh")) {
+            return false;
+        }
+    }
+    const auto & a = node.Input(0);
+    const auto & b = node.Input(1);
+    const auto & y = node.Output(0);
+    const auto type = DTypeForCapability(a);
+    if ((type != dtype::kFloat16 && type != dtype::kFloat32) || DTypeForCapability(b) != type ||
+        DTypeForCapability(y) != type) {
+        return false;
+    }
+    // No broadcasting. A symbolic extent in one tensor cannot hide a conflict between the other two.
+    const auto shape = a.Dim();
+    return shape.size() <= ::common::DDim::kMaxRank && MatchesLogicalShape(b, shape) &&
+           MatchesLogicalShape(y, shape) && MatchesLogicalShape(y, b.Dim());
+}
+
+bool ResolveRound(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "Round" || !HasElementwiseInputs(node, 1, 11)) {
+        return false;
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32) || DTypeForCapability(node.Output(0)) != elem) {
+        return false;
+    }
+    return MatchesBroadcastOutput(node);
+}
+
+bool ResolveSign(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "Sign" || !HasElementwiseInputs(node, 1, 9)) {
+        return false;
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32 && !IsElementwiseInteger(elem)) ||
+        DTypeForCapability(node.Output(0)) != elem) {
+        return false;
+    }
+    return MatchesBroadcastOutput(node);
+}
+
+bool ResolveMish(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "Mish" || !HasElementwiseInputs(node, 1, 18)) {
+        return false;
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32) || DTypeForCapability(node.Output(0)) != elem) {
+        return false;
+    }
+    return MatchesBroadcastOutput(node);
+}
+
+bool ResolveShrink(const ::spacemit::framework::SpineNode & node, float * bias, float * lambd) {
+    namespace dtype = ::spacemit::core::dtype;
+    using namespace ::spacemit::framework;
+    if (node.OpType() != "Shrink" || (node.OpDomain() != kOnnxDomain && node.OpDomain() != kOnnxDomainAlias) ||
+        (node.SinceVersion() != 0 && node.SinceVersion() < 9) || node.InputCount() != 1 || node.OutputCount() != 1 ||
+        !node.InputPtr(0) || !node.Input(0).Exists() || !node.Input(0).HasKnownRank() || !node.OutputPtr(0) ||
+        !node.Output(0).Exists()) {
+        return false;
+    }
+    float bias_val  = 0.0f;
+    float lambd_val = 0.5f;
+    for (const auto & [name, attr] : node.Attributes()) {
+        if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || !std::isfinite(attr.f())) {
+            return false;
+        }
+        if (name == "bias") {
+            bias_val = attr.f();
+        } else if (name == "lambd") {
+            lambd_val = attr.f();
+        } else {
+            return false;
+        }
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32 && !IsElementwiseInteger(elem)) ||
+        DTypeForCapability(node.Output(0)) != elem || !MatchesBroadcastOutput(node)) {
+        return false;
+    }
+    if (bias) {
+        *bias = bias_val;
+    }
+    if (lambd) {
+        *lambd = lambd_val;
+    }
+    return true;
+}
+
+bool ResolveThresholdedRelu(const ::spacemit::framework::SpineNode & node, float * alpha) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "ThresholdedRelu" || !HasElementwiseInputs(node, 1, 10, "alpha")) {
+        return false;
+    }
+    float alpha_val = 1.0f;
+    if (!node.Attributes().empty()) {
+        const auto & attr = node.Attributes().begin()->second;
+        if (attr.type() != ONNX_NAMESPACE::AttributeProto::FLOAT || !std::isfinite(attr.f())) {
+            return false;
+        }
+        alpha_val = attr.f();
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32) || DTypeForCapability(node.Output(0)) != elem ||
+        !MatchesBroadcastOutput(node)) {
+        return false;
+    }
+    if (alpha) {
+        *alpha = alpha_val;
+    }
+    return true;
+}
+
+bool ResolveExpm1(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "Expm1" || !HasElementwiseInputs(node, 1, 29)) {
+        return false;
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32) || DTypeForCapability(node.Output(0)) != elem) {
+        return false;
+    }
+    return MatchesBroadcastOutput(node);
+}
+
+bool ResolveLog1p(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "Log1p" || !HasElementwiseInputs(node, 1, 29)) {
+        return false;
+    }
+    const auto elem = DTypeForCapability(node.Input(0));
+    if ((elem != dtype::kFloat16 && elem != dtype::kFloat32) || DTypeForCapability(node.Output(0)) != elem) {
+        return false;
+    }
+    return MatchesBroadcastOutput(node);
+}
+
+bool IsNaryElementwiseOp(const std::string & op_type) {
+    return op_type == "Sum" || op_type == "Mean" || op_type == "Max" || op_type == "Min";
+}
+
+bool ResolveNaryElementwise(const ::spacemit::framework::SpineNode & node) {
+    namespace dtype = ::spacemit::core::dtype;
+    using namespace ::spacemit::framework;
+    const auto & op = node.OpType();
+    if (!IsNaryElementwiseOp(op) || (node.OpDomain() != kOnnxDomain && node.OpDomain() != kOnnxDomainAlias) ||
+        !node.Attributes().empty() || node.InputCount() == 0 || node.OutputCount() != 1 || !node.OutputPtr(0) ||
+        !node.Output(0).Exists()) {
+        return false;
+    }
+    const int since = node.SinceVersion();
+    if (since != 0 && since < 6) {
+        return false;
+    }
+    for (size_t i = 0; i < node.InputCount(); ++i) {
+        const auto * input = node.InputPtr(i);
+        if (!input || !input->Exists() || !input->HasKnownRank()) {
+            return false;
+        }
+    }
+    const auto elem_dtype = DTypeForCapability(node.Input(0));
+    const bool is_float   = elem_dtype == dtype::kFloat16 || elem_dtype == dtype::kFloat32;
+    const bool is_int     = IsElementwiseInteger(elem_dtype);
+    const bool allow_int  = (op == "Max" || op == "Min") && (since == 0 || since >= 12);
+    if (!is_float && !(allow_int && is_int)) {
+        return false;
+    }
+    if (DTypeForCapability(node.Output(0)) != elem_dtype) {
+        return false;
+    }
+    for (size_t i = 1; i < node.InputCount(); ++i) {
+        if (DTypeForCapability(node.Input(i)) != elem_dtype) {
+            return false;
+        }
+    }
+    if (since != 0 && since < 8) {
+        // ONNX opset 6-7 Sum/Mean/Max/Min require identical shapes without broadcasting.
+        const auto shape = node.Input(0).Dim();
+        if (shape.size() > ::common::DDim::kMaxRank || !MatchesLogicalShape(node.Output(0), shape)) {
+            return false;
+        }
+        for (size_t i = 1; i < node.InputCount(); ++i) {
+            const auto dims = node.Input(i).Dim();
+            if (dims.size() != shape.size() || !MatchesLogicalShape(node.Input(i), shape) ||
+                !MatchesLogicalShape(node.Output(0), dims)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return MatchesBroadcastOutput(node);
+}
+
+bool ResolveMod(const ::spacemit::framework::SpineNode & node, int64_t * fmod) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "Mod" || !HasElementwiseInputs(node, 2, 10, "fmod")) {
+        return false;
+    }
+    int64_t fmod_val = 0;
+    if (!node.Attributes().empty()) {
+        const auto & attr = node.Attributes().begin()->second;
+        if (attr.type() != ONNX_NAMESPACE::AttributeProto::INT || (attr.i() != 0 && attr.i() != 1)) {
+            return false;
+        }
+        fmod_val = attr.i();
+    }
+    const auto lhs_dtype = DTypeForCapability(node.Input(0));
+    const auto rhs_dtype = DTypeForCapability(node.Input(1));
+    const auto out_dtype = DTypeForCapability(node.Output(0));
+    if (lhs_dtype != rhs_dtype || out_dtype != lhs_dtype) {
+        return false;
+    }
+    const bool is_int   = IsElementwiseInteger(lhs_dtype);
+    const bool is_float = lhs_dtype == dtype::kFloat16 || lhs_dtype == dtype::kFloat32;
+    if (!is_int && !(fmod_val == 1 && is_float)) {
+        return false;
+    }
+    if (!MatchesBroadcastOutput(node)) {
+        return false;
+    }
+    if (fmod) {
+        *fmod = fmod_val;
+    }
+    return true;
+}
+
+bool ResolveBitShift(const ::spacemit::framework::SpineNode & node, std::string * direction) {
+    namespace dtype = ::spacemit::core::dtype;
+    if (node.OpType() != "BitShift" || !HasElementwiseInputs(node, 2, 11, "direction") || node.Attributes().empty()) {
+        return false;
+    }
+    const auto & attr = node.Attributes().begin()->second;
+    if (attr.type() != ONNX_NAMESPACE::AttributeProto::STRING || (attr.s() != "LEFT" && attr.s() != "RIGHT")) {
+        return false;
+    }
+    const auto lhs_dtype = DTypeForCapability(node.Input(0));
+    const auto rhs_dtype = DTypeForCapability(node.Input(1));
+    const auto out_dtype = DTypeForCapability(node.Output(0));
+    const bool is_uint   = lhs_dtype == dtype::kUInt8 || lhs_dtype == dtype::kUInt16 || lhs_dtype == dtype::kUInt32 ||
+                           lhs_dtype == dtype::kUInt64;
+    if (!is_uint || rhs_dtype != lhs_dtype || out_dtype != lhs_dtype || !MatchesBroadcastOutput(node)) {
+        return false;
+    }
+    if (direction) {
+        *direction = attr.s();
+    }
+    return true;
+}
 
 bool IsBitwiseOp(const std::string & op_type) {
     return op_type == "BitwiseNot" || op_type == "BitwiseAnd" || op_type == "BitwiseOr" || op_type == "BitwiseXor";
@@ -1590,6 +1860,61 @@ bool ResolveWhere(const ::spacemit::framework::SpineNode & node) {
         return false;
     }
     return MatchesBroadcastOutput(node);
+}
+
+bool ResolveDeformConv(const ::spacemit::framework::SpineNode & node,
+                       const ::spacemit::framework::SpineGraph & graph,
+                       ::common::DeformConvGeometry * geometry) {
+    if ((!node.OpDomain().empty() && node.OpDomain() != ::spacemit::framework::kOnnxDomainAlias) ||
+        (node.SinceVersion() > 0 && node.SinceVersion() < 19) || node.InputCount() < 3 || node.InputCount() > 5 ||
+        node.OutputCount() != 1 || !node.OutputPtr(0) || !node.Output(0).Exists()) {
+        return false;
+    }
+    const auto present = [&](size_t i) {
+        return i < node.InputCount() && node.InputPtr(i) && node.Input(i).Exists();
+    };
+    if (!present(0) || !present(1) || !present(2) || present(4) ||
+        !graph.IsConstantInitializer(node.Input(1).Name())) {
+        return false;
+    }
+    const auto dtype = DTypeForCapability(node.Input(0));
+    if ((dtype != ::spacemit::core::dtype::kFloat16 && dtype != ::spacemit::core::dtype::kFloat32) ||
+        DTypeForCapability(node.Input(1)) != dtype || DTypeForCapability(node.Input(2)) != dtype ||
+        DTypeForCapability(node.Output(0)) != dtype) {
+        return false;
+    }
+    const auto x = node.Input(0).Dim(), w = node.Input(1).Dim();
+    if (x.size() != 4 || w.size() != 4 || w[1] != x[1] ||
+        (present(3) && (!graph.IsConstantInitializer(node.Input(3).Name()) ||
+                        DTypeForCapability(node.Input(3)) != dtype ||
+                        node.Input(3).Dim() != std::vector<int64_t>{ w[0] }))) {
+        return false;
+    }
+    ::common::DeformConvGeometry cfg;
+    cfg.kernel = { w[2], w[3] };
+    for (const auto & [name, attr] : node.Attributes()) {
+        if (name == "group" || name == "offset_group") {
+            if (attr.type() != ONNX_NAMESPACE::AttributeProto::INT || attr.i() != 1) return false;
+            continue;
+        }
+        if (attr.type() != ONNX_NAMESPACE::AttributeProto::INTS) return false;
+        const std::vector<int64_t> values(attr.ints().begin(), attr.ints().end());
+        if (name == "kernel_shape") {
+            if (values != cfg.kernel) return false;
+        } else if (name == "strides") {
+            cfg.strides = values;
+        } else if (name == "pads") {
+            cfg.pads = values;
+        } else if (name == "dilations") {
+            cfg.dilations = values;
+        } else {
+            return false;
+        }
+    }
+    const auto expected = cfg.Output(x, node.Input(2).Dim(), w[0], false);
+    if (expected.empty() || node.Output(0).Dim() != expected) return false;
+    if (geometry) *geometry = std::move(cfg);
+    return true;
 }
 
 // GridSample
@@ -2580,7 +2905,9 @@ bool IsShapePreservingOnnxOp(const std::string & op) {
         "Abs",
         "Sqrt",
         "Exp",
+        "Expm1",
         "Log",
+        "Log1p",
         "Sin",
         "Cos",
         "Clip",
@@ -2594,6 +2921,11 @@ bool IsShapePreservingOnnxOp(const std::string & op) {
         "Selu",
         "Floor",
         "Ceil",
+        "Round",
+        "Sign",
+        "Mish",
+        "Shrink",
+        "ThresholdedRelu",
         "Reciprocal",
         "Softsign",
         "Tan",

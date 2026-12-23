@@ -50,20 +50,24 @@ TEST(OptimizerPointwiseFusion, ConsumerAndNativeEncodingSetsStayIndependent) {
     for (const auto * name : { "relu", "leaky_relu", "hard_sigmoid", "sigmoid", "elu", "abs", "erf", "tanh" }) {
         check(name, true, false, false, true);
     }
-    for (const auto * name : { "celu", "selu", "sqrt", "rsqrt", "neg", "log", "reciprocal", "softplus", "softsign",
-                               "sin", "cos", "tan", "sinh", "cosh", "floor", "ceil" }) {
+    for (const auto * name :
+         { "celu",  "selu",       "sqrt",     "rsqrt",    "neg",  "exp",  "expm1",  "log",
+           "log1p", "reciprocal", "softplus", "softsign", "sin",  "cos",  "tan",    "sinh",
+           "cosh",  "floor",      "ceil",     "round",    "sign", "mish", "shrink", "thresholded_relu" }) {
         check(name, true, false, false, false);
     }
     for (const auto * name : { "add", "multiply" }) {
         check(name, false, true, true, true);
     }
     check("prelu", false, true, false, true);
-    for (const auto * name : { "subtract", "divide", "pow" }) {
+    for (const auto * name : { "subtract", "divide", "mod", "pow" }) {
         check(name, false, true, false, false);
     }
-    for (const auto * name : { "exp", "geglu", "swiglu", "quantize_linear", "dequantize_linear", "requantize_linear",
-                               "cast", "copy", "logical_not", "logical_and", "logical_or", "logical_xor", "bitwise_not",
-                               "bitwise_and", "bitwise_or", "bitwise_xor", "gelu_tanh", "geglu_tanh", "unknown" }) {
+    for (const auto * name :
+         { "geglu",       "swiglu",      "quantize_linear", "dequantize_linear",  "requantize_linear",   "cast",
+           "copy",        "logical_not", "logical_and",     "logical_or",         "logical_xor",         "bitwise_not",
+           "bitwise_and", "bitwise_or",  "bitwise_xor",     "bitwise_left_shift", "bitwise_right_shift", "gelu_tanh",
+           "geglu_tanh",  "mod_trunc",   "unknown" }) {
         check(name, false, false, false, false);
     }
 }
@@ -80,15 +84,37 @@ TEST(OptimizerPointwiseFusion, AxisPropagationAndLoweringHaveDifferentBoundaries
         EXPECT_EQ(op->axis_rule, rule);
         EXPECT_EQ(op->tile_elementwise, tile);
     };
-    for (const auto * name : { "tanh", "sigmoid", "relu", "abs", "exp", "clip", "swish", "hard_sigmoid", "hard_swish",
-                               "gelu", "erf", "sqrt", "log", "neg", "softplus", "sin", "cos" }) {
+    for (const auto * name : { "tanh",
+                               "sigmoid",
+                               "relu",
+                               "abs",
+                               "exp",
+                               "expm1",
+                               "round",
+                               "sign",
+                               "mish",
+                               "shrink",
+                               "thresholded_relu",
+                               "clip",
+                               "swish",
+                               "hard_sigmoid",
+                               "hard_swish",
+                               "gelu",
+                               "erf",
+                               "sqrt",
+                               "log",
+                               "log1p",
+                               "neg",
+                               "softplus",
+                               "sin",
+                               "cos" }) {
         check(name, PointwiseFamily::kUnary, 1, AxisRule::kPreserve, true);
     }
     for (const auto * name : { "leaky_relu", "elu", "celu", "selu", "rsqrt", "reciprocal", "softsign", "tan", "sinh",
                                "cosh", "floor", "ceil" }) {
         check(name, PointwiseFamily::kUnary, 1, AxisRule::kSpecial, false);
     }
-    for (const auto * name : { "add", "subtract", "multiply", "divide", "pow", "prelu", "geglu", "swiglu" }) {
+    for (const auto * name : { "add", "subtract", "multiply", "divide", "mod", "pow", "prelu", "geglu", "swiglu" }) {
         check(name, PointwiseFamily::kBinary, 2, AxisRule::kBroadcast, true);
     }
     for (const auto * name : { "quantize_linear", "dequantize_linear" }) {
@@ -103,11 +129,13 @@ TEST(OptimizerPointwiseFusion, AxisPropagationAndLoweringHaveDifferentBoundaries
     for (const auto * name : { "logical_and", "logical_or", "logical_xor" }) {
         check(name, PointwiseFamily::kLogical, 2, AxisRule::kBroadcast, true);
     }
-    for (const auto * name : { "bitwise_and", "bitwise_or", "bitwise_xor" }) {
+    for (const auto * name :
+         { "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift" }) {
         check(name, PointwiseFamily::kBitwise, 2, AxisRule::kBroadcast, true);
     }
     EXPECT_EQ(core::FindPointwise("pd_op.gelu_tanh"), nullptr);
     EXPECT_EQ(core::FindPointwise("pd_op.geglu_tanh"), nullptr);
+    EXPECT_EQ(core::FindPointwise("pd_op.mod_trunc"), nullptr);
     EXPECT_EQ(core::FindPointwise("pd_op.unknown"), nullptr);
 }
 
@@ -115,24 +143,31 @@ TEST(OptimizerPointwiseFusion, LoweringPreservesUnaryAndBinaryTokens) {
     using namespace cinn::backends;
     // GeluTanh is a lowered variant tag. It must never become an extra PIR op.
     for (const auto & [name, token] : std::initializer_list<std::pair<const char *, const char *>>{
-             { "abs",          "Abs"         },
-             { "sin",          "Sin"         },
-             { "cos",          "Cos"         },
-             { "neg",          "Neg"         },
-             { "softplus",     "Softplus"    },
-             { "log",          "Log"         },
-             { "erf",          "Erf"         },
-             { "sqrt",         "Sqrt"        },
-             { "tanh",         "Tanh"        },
-             { "sigmoid",      "Sigmoid"     },
-             { "relu",         "Relu"        },
-             { "exp",          "Exp"         },
-             { "clip",         "Clip"        },
-             { "swish",        "Swish"       },
-             { "hard_sigmoid", "HardSigmoid" },
-             { "hard_swish",   "HardSwish"   },
-             { "gelu",         "GeluErf"     },
-             { "gelu_tanh",    "GeluTanh"    }
+             { "abs",              "Abs"             },
+             { "sin",              "Sin"             },
+             { "cos",              "Cos"             },
+             { "neg",              "Neg"             },
+             { "softplus",         "Softplus"        },
+             { "log",              "Log"             },
+             { "log1p",            "Log1p"           },
+             { "erf",              "Erf"             },
+             { "sqrt",             "Sqrt"            },
+             { "tanh",             "Tanh"            },
+             { "sigmoid",          "Sigmoid"         },
+             { "relu",             "Relu"            },
+             { "exp",              "Exp"             },
+             { "expm1",            "Expm1"           },
+             { "round",            "Round"           },
+             { "sign",             "Sign"            },
+             { "mish",             "Mish"            },
+             { "shrink",           "Shrink"          },
+             { "thresholded_relu", "ThresholdedRelu" },
+             { "clip",             "Clip"            },
+             { "swish",            "Swish"           },
+             { "hard_sigmoid",     "HardSigmoid"     },
+             { "hard_swish",       "HardSwish"       },
+             { "gelu",             "GeluErf"         },
+             { "gelu_tanh",        "GeluTanh"        }
     }) {
         EXPECT_EQ(SpeUnaryOpEnum(std::string("pd_op.") + name), std::string("spe_unary_op::") + token);
     }
@@ -143,6 +178,8 @@ TEST(OptimizerPointwiseFusion, LoweringPreservesUnaryAndBinaryTokens) {
              { "subtract",   "SUB"       },
              { "multiply",   "MUL"       },
              { "divide",     "DIV"       },
+             { "mod",        "ModFloor"  },
+             { "mod_trunc",  "ModTrunc"  },
              { "geglu",      "GegluErf"  },
              { "geglu_tanh", "GegluTanh" },
              { "swiglu",     "Swiglu"    }

@@ -48,6 +48,7 @@ FrontendPassOptions DefaultFrontendOptions(int64_t dense_accuracy_level) {
     using ::pir::QdqBinding;
     FrontendPassOptions options;
     options.fp32_attention_to_fp16 = dense_accuracy_level == 1;
+    options.move_attention_casts = options.fp32_attention_to_fp16;
     options.qdq.transport_max = true;
     options.qdq.dynamic_matmul = true;
     options.qdq.bindings = {QdqBinding::RealConv, QdqBinding::RealMatmul, QdqBinding::RuntimeMatmul,
@@ -60,9 +61,9 @@ FrontendPassOptions TileFrontendOptions(int64_t dense_accuracy_level) {
 }
 
 static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & graph,
-                         const ::pir::QdqPolicy & options,
-                         bool fp32_attention_to_fp16,
+                         const FrontendPassOptions & frontend,
                          bool fold_shapes, ::pir::ShapeInputData * shape_inputs = nullptr) {
+    const auto & options = frontend.qdq;
     ::paddle::dialect::VerifyShapeDeclarations(program->module_op().operation());
     ::pir::PassManager pm(program->module_op().ir_context());
 
@@ -135,7 +136,8 @@ static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & grap
     }
     pm.AddPass(graph.Bind(pir::CreateIdentityOpCleanPass()));
     // Precision policy follows structural/QDQ binding, before the final shape pass.
-    pm.AddPass(graph.Bind(pir::CreateAttentionPrecisionPass(fp32_attention_to_fp16)));
+    pm.AddPass(graph.Bind(pir::CreateAttentionPrecisionPass(frontend.fp32_attention_to_fp16,
+                                                           frontend.move_attention_casts)));
     pm.AddPass(graph.Bind(pir::CreateMatmulDequantFusionPass()));
     // Catch MatMul+Add exposed by transpose folding, view folding, or real-output dequant fusion.
     pm.AddPass(graph.Bind(pir::CreateMatmulBiasFusionPass()));
@@ -150,7 +152,10 @@ static void RunStructure(::pir::Program * program, ::pir::PirGraphContext & grap
 
 void RunPassesFrontendStructure(::pir::Program * program, ::pir::PirGraphContext graph,
                                 const ::pir::QdqPolicy & options, bool fp32_attention_to_fp16) {
-    RunStructure(program, graph, options, fp32_attention_to_fp16, true);
+    FrontendPassOptions frontend;
+    frontend.qdq = options;
+    frontend.fp32_attention_to_fp16 = fp32_attention_to_fp16;
+    RunStructure(program, graph, frontend, true);
 }
 
 void RunPassesFrontendCommon(SpineGraphImportResult & imported, const FrontendPassOptions & options) {
@@ -171,8 +176,7 @@ void RunPassesFrontendCommon(SpineGraphImportResult & imported, const FrontendPa
         if (infer) RunPassesInferShape(imported, inputs);
         // A successful fold changes SSA producers, and inference can refine
         // dimensions. Without either change a second fold sees the identical IR.
-        RunStructure(program, graph, qdq, options.fp32_attention_to_fp16,
-                     infer || folded_shapes, infer ? &inputs : nullptr);
+        RunStructure(program, graph, options, infer || folded_shapes, infer ? &inputs : nullptr);
     }
     // Structural passes can replace constants and remove the origin of an equality.
     // Rebuild the complete analysis from the current block at every later prepare.

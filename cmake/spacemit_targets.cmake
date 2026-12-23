@@ -17,10 +17,6 @@ function(spine_set_compile_flags target_name)
                                PRIVATE SPINE_KERNEL_DEBUG_PROFILE_DETAIL_ENABLE)
   endif()
 
-  if(SPACEMIT_EP_BUILD_WITH_MEMORY_OPT)
-    target_compile_definitions(${target_name} PRIVATE SPINE_MEMORY_OPT_ENABLE)
-  endif()
-
   if(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
     target_compile_definitions(${target_name}
                                PRIVATE SPACEMIT_EP_BUILD_WITH_SPINE_MLIR)
@@ -186,9 +182,6 @@ function(spine_install_core_headers)
   install(
     FILES ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_ep_core.h
           ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h
-          ${SPERT_INCLUDE_DIR}/spert.hpp
-          ${SPERT_INCLUDE_DIR}/spert_engine.hpp
-          ${SPERT_INCLUDE_DIR}/spert_abi.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
           ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
           ${SPINE_TENSOR_TYPES_HEADERS}

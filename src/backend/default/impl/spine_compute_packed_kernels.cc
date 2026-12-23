@@ -26,6 +26,37 @@ sk::spe_mmt4d_function_def QuantizedMatrix(uint64_t arch, size_t epilogue) {
         arch, epilogue);
 }
 
+template <typename T, int MB, int NB, int KB>
+sk::spe_mmt4d_add_function_def FloatingMatrixAdd(uint64_t arch, size_t epilogue) {
+    return sk::get_spe_mmt4d_add_function_v2<ConstPackedPtr<T, Tile2D<MB, KB>>, ConstPackedPtr<T, Tile2D<NB, KB>>,
+                                             PackedPtr<T, Tile2D<1, 1>>>(arch, epilogue);
+}
+
+template <typename Out, int MB, int NB, int KB>
+sk::spe_mmt4d_add_function_def QuantizedMatrixAdd(uint64_t arch, size_t epilogue) {
+    return sk::get_spe_mmt4d_add_quantize_function_v2<
+        ConstPackedPtr<int8_t, Tile2D<MB, KB>>, ConstPackedPtr<int8_t, Tile2D<NB, KB>>, PackedPtr<Out, Tile2D<1, 1>>>(
+        arch, epilogue);
+}
+
+template <int MB, int NB, int KB>
+sk::spe_mmt4d_add_function_def MatrixAddForBlock(uint64_t   arch,
+                                                 DLDataType input_type,
+                                                 DLDataType output_type,
+                                                 bool       perm_inner,
+                                                 size_t     epilogue) {
+    if (perm_inner || input_type != output_type) {
+        return nullptr;
+    }
+    if (input_type == core::dtype::kInt8) {
+        return QuantizedMatrixAdd<int8_t, MB, NB, KB>(arch, epilogue);
+    }
+    if (input_type == core::dtype::kFloat16) {
+        return FloatingMatrixAdd<_spe_fp16_, MB, NB, KB>(arch, epilogue);
+    }
+    return nullptr;
+}
+
 template <int MB, int NB, int KB>
 sk::spe_mmt4d_function_def MatrixForBlock(uint64_t   arch,
                                           DLDataType input_type,
@@ -126,6 +157,32 @@ sk::spe_mmt4d_function_def SelectMmt4dKernel(uint64_t   arch,
         { 16, 32, 16, MatrixForBlock<16, 32, 16> },
         { 32, 32, 16, MatrixForBlock<32, 32, 16> },
         { 32, 32, 32, MatrixForBlock<32, 32, 32> },
+    };
+
+    for (const auto & block : blocks) {
+        if (block.mb == mb && block.nb == nb && block.kb == kb) {
+            return block.select(arch, input_type, output_type, perm_inner, epilogue);
+        }
+    }
+    return nullptr;
+}
+
+sk::spe_mmt4d_add_function_def SelectMmt4dAddKernel(uint64_t   arch,
+                                                    DLDataType input_type,
+                                                    DLDataType output_type,
+                                                    int64_t    mb,
+                                                    int64_t    nb,
+                                                    int64_t    kb,
+                                                    bool       perm_inner,
+                                                    size_t     epilogue) {
+    static constexpr struct {
+        int64_t                                mb, nb, kb;
+        decltype(&MatrixAddForBlock<8, 16, 8>) select;
+    } blocks[] = {
+        { 8,  16, 8,  MatrixAddForBlock<8,  16, 8>  },
+        { 16, 32, 8,  MatrixAddForBlock<16, 32, 8>  },
+        { 16, 32, 16, MatrixAddForBlock<16, 32, 16> },
+        { 32, 32, 16, MatrixAddForBlock<32, 32, 16> },
     };
 
     for (const auto & block : blocks) {

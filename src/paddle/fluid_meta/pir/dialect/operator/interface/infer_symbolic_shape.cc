@@ -9,6 +9,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/ir/grid_sample_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/rotary_embedding_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
@@ -215,10 +216,12 @@ bool BoolAttr(::pir::Operation * op, const std::string & key, bool def = false) 
 
 bool IsUnary(const std::string & n) {
     static const std::unordered_set<std::string> ops = {
-        "pd_op.relu",     "pd_op.sigmoid",       "pd_op.tanh",       "pd_op.exp",        "pd_op.log",
+        "pd_op.relu",     "pd_op.sigmoid",       "pd_op.tanh",       "pd_op.exp",        "pd_op.expm1",
+        "pd_op.log",      "pd_op.log1p",
         "pd_op.sqrt",     "pd_op.rsqrt",         "pd_op.abs",        "pd_op.neg",        "pd_op.reciprocal",
         "pd_op.sin",      "pd_op.cos",           "pd_op.tan",        "pd_op.sinh",       "pd_op.cosh",
-        "pd_op.erf",      "pd_op.floor",         "pd_op.ceil",       "pd_op.gelu",       "pd_op.leaky_relu",
+        "pd_op.erf",      "pd_op.floor",         "pd_op.ceil",       "pd_op.round",      "pd_op.sign",
+        "pd_op.mish",     "pd_op.shrink",        "pd_op.thresholded_relu", "pd_op.gelu", "pd_op.leaky_relu",
         "pd_op.swish",    "pd_op.hard_sigmoid",  "pd_op.hard_swish", "pd_op.elu",        "pd_op.celu",
         "pd_op.selu",     "pd_op.softplus",      "pd_op.softsign",   "pd_op.is_nan",     "pd_op.clip",
         "pd_op.softmax",  "pd_op.log_softmax",   "pd_op.layer_norm", "pd_op.batch_norm", "pd_op.group_norm",
@@ -231,12 +234,17 @@ bool IsUnary(const std::string & n) {
 bool IsBinary(const std::string & n) {
     static const std::unordered_set<std::string> ops = {
         "pd_op.add",          "pd_op.subtract",     "pd_op.multiply",      "pd_op.divide",
-        "pd_op.pow",          "pd_op.elementwise_pow", "pd_op.add_n",      "pd_op.prelu",
+        "pd_op.mod",          "pd_op.pow",          "pd_op.elementwise_pow", "pd_op.prelu",
         "pd_op.equal",        "pd_op.greater_than", "pd_op.greater_equal", "pd_op.less_than",
         "pd_op.less_equal",   "pd_op.logical_and",  "pd_op.logical_or",    "pd_op.logical_xor",
         "pd_op.bitwise_and",  "pd_op.bitwise_or",   "pd_op.bitwise_xor",
+        "pd_op.bitwise_left_shift", "pd_op.bitwise_right_shift",
     };
     return ops.count(n) > 0;
+}
+
+bool IsNary(const std::string & n) {
+    return n == "pd_op.sum_n" || n == "pd_op.mean_n" || n == "pd_op.max_n" || n == "pd_op.min_n";
 }
 
 }  // namespace
@@ -294,6 +302,13 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         for (auto input : op->operands_source()) types.push_back(input ? input.type() : ::pir::Type{});
         ValidateLayerNorm(types, op->attributes());
         SetShape(ctx, op->result(0), GetShape(ctx, op->operand_source(0)));
+        return true;
+    }
+
+    if (name == "pd_op.deform_conv2d" || name == "pd_op.deform_conv2d_mmt4d") {
+        const auto result = InferMetaForOp(name, op->operands_source(), op->attributes());
+        const auto dims = result.at(0).cast<::pir::DenseTensorType>().dims();
+        SetShape(ctx, op->result(0), {C(dims[0]), C(dims[1]), C(dims[2]), C(dims[3])});
         return true;
     }
 
@@ -414,6 +429,23 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         SetShape(ctx, op->result(0), result);
         return true;
     }
+    if (IsNary(name)) {
+        if (op->num_operands() == 0 || op->num_results() != 1) {
+            return false;
+        }
+        for (uint32_t i = 0; i < op->num_operands(); ++i) {
+            if (!op->operand_source(i)) {
+                return false;
+            }
+        }
+        auto result = GetShape(ctx, op->operand_source(0));
+        for (uint32_t i = 1; i < op->num_operands(); ++i) {
+            result = BroadcastDims(result, GetShape(ctx, op->operand_source(i)));
+        }
+        SetShape(ctx, op->result(0), result);
+        return true;
+    }
+
     if (name == "pd_op.where" && op->num_operands() >= 3) {
         const auto condition = GetShape(ctx, op->operand_source(0));
         const auto x = GetShape(ctx, op->operand_source(1));

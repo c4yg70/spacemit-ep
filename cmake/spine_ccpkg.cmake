@@ -4,9 +4,6 @@ set(_spine_ccpkg_headers
     ${SPINE_TENSOR_TYPES_HEADERS}
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_data_types.h
     ${SPINE_KERNEL_SRC_DIR}/inc/spe_kernel_op_types.h
-    ${SPERT_INCLUDE_DIR}/spert.hpp
-    ${SPERT_INCLUDE_DIR}/spert_engine.hpp
-    ${SPERT_INCLUDE_DIR}/spert_abi.h
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_ep_core.h
     ${SPACEMIT_EP_ROOT_DIR}/include/spacemit_epc_core.h)
 file(MAKE_DIRECTORY "${SPINE_CCPKG_BUILD_DIR}/include")
@@ -88,8 +85,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
   foreach(
     _option
     SPACEMIT_EP_KERNEL_DEBUG_PROFILE SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
-    SPACEMIT_EP_BUILD_WITH_MEMORY_OPT SPINE_KERNEL_ENABLE_RVV
-    SPINE_KERNEL_ENABLE_IME1 SPINE_KERNEL_ENABLE_IME2)
+    SPINE_KERNEL_ENABLE_RVV SPINE_KERNEL_ENABLE_IME1 SPINE_KERNEL_ENABLE_IME2)
     list(APPEND _spine_device_args "-D${_option}:BOOL=${${_option}}")
   endforeach()
   # Source overrides may share read-only downloads, never a dependency's build.
@@ -113,6 +109,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
     _spine_device_args
     -DSPACEMIT_EP_BUILD_TESTS:BOOL=OFF
     -DSPACEMIT_EP_BUILD_BENCHMARKS:BOOL=OFF
+    -DSPACEMIT_EP_DEPS_SOURCE:STRING=${SPACEMIT_EP_DEPS_SOURCE}
     -DSPINE_RUNTIME_SOURCE_DIR:PATH=${SPINE_RUNTIME_SOURCE_DIR}
     -DSPINE_KERNEL_SRC_DIR:PATH=${SPINE_KERNEL_SRC_DIR}
     "-DFETCHCONTENT_SOURCE_DIR_SPINE-TENSOR-TYPES:PATH=${spine-tensor-types_SOURCE_DIR}"
@@ -167,8 +164,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
     foreach(
       _option
       SPACEMIT_EP_KERNEL_DEBUG_PROFILE SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
-      SPACEMIT_EP_BUILD_WITH_MEMORY_OPT SPINE_KERNEL_ENABLE_RVV
-      SPINE_KERNEL_ENABLE_IME1 SPINE_KERNEL_ENABLE_IME2)
+      SPINE_KERNEL_ENABLE_RVV SPINE_KERNEL_ENABLE_IME1 SPINE_KERNEL_ENABLE_IME2)
       list(APPEND _spine_ohos_args "-D${_option}:BOOL=${${_option}}")
     endforeach()
     foreach(_dep DLPACK FMT)
@@ -187,6 +183,7 @@ if(TARGET spine_tile_compiler_impl AND _spine_machine STREQUAL "x86_64")
       -DSPACEMIT_BUILD_OHOS:BOOL=ON
       -DSPACEMIT_EP_BUILD_TESTS:BOOL=OFF
       -DSPACEMIT_EP_BUILD_BENCHMARKS:BOOL=OFF
+      -DSPACEMIT_EP_DEPS_SOURCE:STRING=${SPACEMIT_EP_DEPS_SOURCE}
       -DSPINE_RUNTIME_SOURCE_DIR:PATH=${SPINE_RUNTIME_SOURCE_DIR}
       -DSPINE_KERNEL_SRC_DIR:PATH=${SPINE_KERNEL_SRC_DIR}
       "-DFETCHCONTENT_SOURCE_DIR_SPINE-TENSOR-TYPES:PATH=${spine-tensor-types_SOURCE_DIR}"

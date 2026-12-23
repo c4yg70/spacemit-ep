@@ -194,6 +194,11 @@ inline spekernel::spe_unary_config MakeSpineUnaryConfig(spekernel::spe_unary_op 
     } else if (op == spekernel::spe_unary_op::HardSigmoid || op == spekernel::spe_unary_op::HardSwish) {
         config.parameters.HardSigmoid.alpha = alpha;
         config.parameters.HardSigmoid.beta  = beta;
+    } else if (op == spekernel::spe_unary_op::Shrink) {
+        config.parameters.Shrink.bias  = alpha;
+        config.parameters.Shrink.lambd = beta;
+    } else if (op == spekernel::spe_unary_op::ThresholdedRelu) {
+        config.parameters.ThresholdedRelu.alpha = alpha;
     }
     return config;
 }

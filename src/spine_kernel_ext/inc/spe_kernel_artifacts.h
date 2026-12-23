@@ -73,15 +73,18 @@ int         SpeKernelBinaryOpId(std::string_view semantic);
 int         SpeKernelReduceOpId(std::string_view semantic);
 int         SpeKernelLogicalOpId(std::string_view semantic);
 int         SpeKernelBitwiseOpId(std::string_view semantic);
+int         SpeKernelNaryOpId(std::string_view semantic);
 std::string SpeNs(SpeKernelNs ns);
 
 // Exact supported ext 2D instances; unsupported dtype/op tuples throw.
 bool        SupportsSpeUnary2D(int in_dtype, int out_dtype, int op);
 bool        SupportsSpeBinary2D(int lhs_dtype, int rhs_dtype, int out_dtype, int op);
+bool        SupportsSpeNary2D(int dtype, int op);
 bool        SupportsSpeBinary2DQuantize(int lhs_dtype, int rhs_dtype, int out_dtype, int op);
 bool        SupportsSpeQuantize2D(int in_dtype, int out_dtype);
 SpeKernelNs SelectSpeUnary2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype, int op);
 SpeKernelNs SelectSpeBinary2DNs(SpeKernelTarget arch, int lhs_dtype, int rhs_dtype, int out_dtype, int op);
+SpeKernelNs SelectSpeNary2DNs(SpeKernelTarget arch, int dtype, int op);
 SpeKernelNs SelectSpeCast2DNs(SpeKernelTarget arch, int in_dtype, int out_dtype);
 SpeKernelNs SelectSpeClip2DNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeLogicalUnary2DNs(SpeKernelTarget arch, int op);
@@ -107,6 +110,7 @@ bool        SupportsSpeConv2dDirectPackWeight(int dtype, int nb, int kb);
 bool        SupportsSpeConv2dDirectPack(int dtype, int mb, int kb);
 bool        SupportsSpeConv1dDirectPack(int mb, int kb, int dilation);
 bool        SupportsSpeConv2dDwPackWeight(int dtype);
+bool        SupportsSpeConv2dGdwPackWeight(int dtype);
 bool        SupportsSpePack(SpeKernelTarget target, int bytes, int mb, int nb, bool perm_inner, bool perm_outer);
 bool        SupportsSpeMmt4d(SpeKernelTarget target,
                              int             dtype,
@@ -116,6 +120,14 @@ bool        SupportsSpeMmt4d(SpeKernelTarget target,
                              int             kb,
                              bool            perm_inner,
                              uint64_t        epilogue);
+bool        SupportsSpeMmt4dAdd(SpeKernelTarget target,
+                                int             dtype,
+                                int             out,
+                                int             mb,
+                                int             nb,
+                                int             kb,
+                                bool            perm_inner,
+                                uint64_t        epilogue);
 bool        SupportsSpeDirectConv2d(SpeKernelTarget target,
                                     int             dtype,
                                     int             out,
@@ -150,6 +162,7 @@ SpeKernelNs SelectSpeConv2dDirectPackWeightNs(SpeKernelTarget arch, int dtype, i
 SpeKernelNs SelectSpeConv2dDirectPackNs(SpeKernelTarget arch, int dtype, int mb, int kb);
 SpeKernelNs SelectSpeDirectConv2dNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeConv2dDwPackWeightNs(SpeKernelTarget arch, int dtype);
+SpeKernelNs SelectSpeConv2dGdwPackWeightNs(SpeKernelTarget arch, int dtype);
 SpeKernelNs SelectSpeIm2col2dNcNs(SpeKernelTarget arch, int dtype, int kh, int kw, int sh, int sw);
 // Fixed-geometry ABI is valid only for an explicit scalar instantiation.
 // Other convolution geometries must use the runtime-geometry common ABI.
@@ -160,6 +173,7 @@ bool        IsSpeIm2col2dNcSpecialized(int dtype, int kh, int kw, int sh, int sw
 // the reference -- doc/benchmark.md).
 SpeKernelNs SelectSpeIm2col2dNcCommonNs(SpeKernelTarget arch, int dtype);
 // Exact {1,2,4,8}-byte x {INT32,INT64} Gather instances; RVV when target capabilities allow.
+SpeKernelNs SelectSpeDeformIm2colPack2dNs(SpeKernelTarget target, int dtype, int mb, int kb, int64_t channels);
 SpeKernelNs SelectSpeGatherNs(SpeKernelTarget target, int element_bytes, int index_dtype);
 SpeKernelNs SelectSpeWhere1dNs(SpeKernelTarget target, int element_bytes);
 SpeKernelNs SelectSpeTileCpyNcNs(SpeKernelTarget arch, int dtype, int rank);
@@ -221,6 +235,32 @@ SpeKernelNs SelectSpeConv2dDwNcV2Ns(SpeKernelTarget arch,
                                     int             dw,
                                     uint64_t        epilogue_type);
 SpeKernelNs SelectSpeConv2dDwNcCommonNs(SpeKernelTarget arch, int dtype, int nb, uint64_t epilogue_type);
+
+// Grouped depthwise (channel_multiplier in {2, 4}) input-channel blocks.
+// FP32 stays within {16, 32}; FP16 and INT8 cover {16, 32, 64}.
+inline constexpr std::array<int, 3> kGdwChannelBlocks = { 16, 32, 64 };
+
+constexpr bool IsGdwChannelBlock(int64_t nb) {
+    for (int block : kGdwChannelBlocks) {
+        if (nb == block) {
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr bool IsGdwMultiplier(int64_t mult) {
+    return mult == 2 || mult == 4;
+}
+
+constexpr int64_t GdwChannelCapacity(int64_t vlen_bits, int element_bits) {
+    const int64_t limit = element_bits == 32 ? 32 : 64;
+    const int64_t lanes = vlen_bits / 16;
+    return lanes < limit ? lanes : limit;
+}
+
+bool        SupportsSpeConv2dGdwNc(int dtype, int nb, int mult, uint64_t epilogue_type);
+SpeKernelNs SelectSpeConv2dGdwNcNs(SpeKernelTarget arch, int dtype, int nb, int mult, uint64_t epilogue_type);
 SpeKernelNs SelectSpePool2dAvgNcV2Ns(SpeKernelTarget arch,
                                      int             dtype,
                                      int             nb,

@@ -60,11 +60,13 @@ bash scripts/build.sh riscv64 Release
 普通构建始终准备 `build/<arch>/<type>/ccpkg/`，
 安装时复制到 `installed/ccpkg/`，两者布局一致：
 
-- `ccpkg/include` 包含 SPE 和 Spert 类型头、`spacemit_ep_core.h`、
+- `ccpkg/include` 包含 SPE 类型头、`spacemit_ep_core.h`、
   `spacemit_epc_core.h`、`dlpack/dlpack.h` 和 `dlpack/LICENSE`。kernel 声明由代码生成按需内联。
 - `ccpkg/lib/x86_64` / `ccpkg/lib/riscv64` — 对应架构的 `libspacemit_core.so*`、完整 SONAME 链与 `target.txt`。
   x86 CINN 产品同时携带两套 core，普通 `installed/lib` 仍为 x86 core；riscv64 产品只携带 riscv64 kit。
 - `installed/cc_env.sh` — 只导出 `SPACEMIT_EPC_DEVICE_CCPKG_DIR`，不覆盖 CXX/MARCH。
+
+SpeRT 由外部提供。运行时需能加载 `libspert.so.1`，JIT 和 AOT 的各编译器需能找到对应平台的 SpeRT 头文件和 `-lspert`，见 [Kit 使用说明](../../../doc/Release_README.md#编译工具与-kit)。
 
 x86 CINN 构建要求 `RISCV_ROOT_PATH` 可用。设备 core 由内部 `cmake/spine_ccpkg_runtime` 入口的 `ccpkg-riscv64/runtime-build` 子构建生成，
 沿用项目现有 RISC-V toolchain，不接收运行时 DEVICE 编译选项。
@@ -136,7 +138,7 @@ EPC/CINN 发布包包含 `bin/epc_cli`；安装目录缺少该 CLI 时打包失�
   `-cpu max,vlen=1024,elen=64,vext_spec=v1.0`。
 - **只接受整图全静态模型**：`epc_cli --backend tile_compiler`（默认）选择 TileCompiler，启用 MLIR 构建时可用 `--backend spine_mlir`；
   ORT fused graph 整体导入并校验 I/O，不再检查或构造 CINN synthetic region。任何不支持的节点或动态 I/O 都明确失败，不切回 Default。
-- 运行面的 `NEEDED` 只有 `libspacemit_epc_runtime.so` + `libspacemit_core.so` + 系统库——该 runner
+- 运行面的 `NEEDED` 只有 `libspacemit_epc_runtime.so` + `libspacemit_core.so` + `libspert.so.1` + 系统库——该 runner
   **不链 onnxruntime，也不链 EP**，所以它跑通本身就是「产物不依赖 ORT/EP」的证据。
 - 裸输入 runner 证明的是**可编译、可加载、可执行、可复现**；**不证明数值正确**。
   真实输入数值验证使用 `epc_test_runner --epc_model <bundle> --dataset <case-dir>`：

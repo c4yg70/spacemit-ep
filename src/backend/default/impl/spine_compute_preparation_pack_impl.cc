@@ -21,6 +21,7 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
         dtype_(dtype),
         nb_(item.GetIntAttribute("nb")),
         kb_(item.GetIntAttribute("kb", 1)),
+        multiplier_(item.GetIntAttribute("multiplier", 1)),
         bytes_(core::DTypeBytes(dtype)),
         ic_expand_(item.GetIntAttribute("ic_expand", 0)),
         kw_expand_(item.GetIntAttribute("kw_expand", 0)),
@@ -40,6 +41,7 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
         SPINE_EXPECT(inputs.size() == 1 && item.HasInput(0), "Default weight packing requires one input");
         const auto & weight = inputs.front();
         SPINE_EXPECT(nb_ == item.GetIntAttribute("nb") && kb_ == item.GetIntAttribute("kb", 1) &&
+                         multiplier_ == item.GetIntAttribute("multiplier", 1) &&
                          perm_ == item.GetBoolAttribute("perm_inner", false) &&
                          trans_ == item.GetBoolAttribute("transB", false) &&
                          ic_expand_ == item.GetIntAttribute("ic_expand", 0) &&
@@ -80,6 +82,17 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
             kh_      = weight.shape[weight.shape.size() - 2];
             kw_      = weight.shape.back();
             expected = { detail::CeilDivide(oc_, nb_), kh_, kw_, nb_ };
+        } else if (kind_ == "pd_op.conv2d_gdw_pack_weight") {
+            SPINE_EXPECT(multiplier_ == 2 || multiplier_ == 4,
+                         "Default grouped depthwise pack multiplier must be 2 or 4");
+            SPINE_EXPECT((weight.shape.size() == 3 || weight.shape.size() == 4) && weight.shape[1] == 1 &&
+                             weight.shape[0] % multiplier_ == 0,
+                         "Default grouped depthwise pack requires [OC,1,KH,KW] or [OC,1,KW] with OC divisible by M");
+            oc_      = weight.shape[0];
+            ic_      = oc_ / multiplier_;
+            kh_      = weight.shape.size() == 4 ? weight.shape[2] : 1;
+            kw_      = weight.shape.back();
+            expected = { detail::CeilDivide(ic_, nb_), kh_, kw_, multiplier_, nb_ };
         } else {
             const size_t spatial =
                 (kind_ == "pd_op.conv1d_mmt4d_pack_weight" || kind_ == "pd_op.conv1d_direct_pack_weight") ? 1 :
@@ -184,6 +197,12 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
         };
     }
 
+    template <typename T> void SelectGdw() {
+        function_ = [this](void * input, void * output) {
+            ext::spe_conv2d_gdw_pack_weight<T>(input, output, ic_, kh_, kw_, nb_, multiplier_);
+        };
+    }
+
     void SelectKernel(uint64_t arch) {
         if (kind_ == "pd_op.matmul_mmt4d_pack_weight") {
             auto pack = sk::get_spe_pack_function_v2(arch, detail::PackTileLayout(dtype_, nb_, kb_, perm_));
@@ -218,6 +237,14 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
                 SelectDepthwise<_spe_fp16_>();
             } else {
                 SelectDepthwise<int8_t>();
+            }
+        } else if (kind_ == "pd_op.conv2d_gdw_pack_weight") {
+            if (dtype_ == core::dtype::kFloat32) {
+                SelectGdw<float>();
+            } else if (dtype_ == core::dtype::kFloat16) {
+                SelectGdw<_spe_fp16_>();
+            } else {
+                SelectGdw<int8_t>();
             }
         } else if (kind_ == "pd_op.conv1d_direct_pack_weight" || kind_ == "pd_op.conv2d_direct_pack_weight") {
             if (nb_ == 32 && kb_ == 8 && dtype_ == core::dtype::kFloat16) {
@@ -271,7 +298,7 @@ class SpinePreparationPackDispatch final : public ComputeDispatch {
 
     const std::string                   kind_, name_;
     const DLDataType                    dtype_;
-    const int64_t                       nb_, kb_, bytes_, ic_expand_, kw_expand_;
+    const int64_t                       nb_, kb_, multiplier_, bytes_, ic_expand_, kw_expand_;
     const bool                          perm_, trans_;
     std::function<void(void *, void *)> function_;
     int64_t workers_{ 1 }, oc_{ 0 }, ic_{ 0 }, kh_{ 0 }, kw_{ 0 }, groups_{ 1 }, nc_{ 0 }, kc_{ 0 }, n_{ 0 }, k_{ 0 };

@@ -199,10 +199,7 @@ bool SupportsConstantOfShape(const SpineNode & op, const framework::SpineGraph *
            HasStaticPositiveRank4Shape(out.Dim(), value_dtype);
 }
 
-bool SupportsLogicalOrBitwise(const SpineNode & op, bool logical) {
-    if (logical ? !ResolveLogical(op) : !ResolveBitwise(op)) {
-        return false;
-    }
+bool SupportsStaticRank4Broadcast(const SpineNode & op) {
     const auto out_dtype = op.Output(0).Type();
     if (!HasStaticPositiveRank4Shape(op.Output(0).Dim(), out_dtype)) {
         return false;
@@ -221,6 +218,13 @@ bool SupportsLogicalOrBitwise(const SpineNode & op, bool logical) {
         }
     }
     return true;
+}
+
+bool SupportsLogicalOrBitwise(const SpineNode & op, bool logical) {
+    if (logical ? !ResolveLogical(op) : !ResolveBitwise(op)) {
+        return false;
+    }
+    return SupportsStaticRank4Broadcast(op);
 }
 
 bool SupportsResize(const SpineNode & op) {
@@ -352,9 +356,32 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op, const framework:
     if (op.OpType() == "ConvTranspose") {
         return op.InputCount() >= 2 && op.Input(0).Dim().size() == 4 && ResolveConvTranspose(op);
     }
-    if (op.OpType() == "Neg" || op.OpType() == "Softplus") {
+    if (op.OpType() == "Exp" || op.OpType() == "Neg" || op.OpType() == "Softplus") {
         return (op.OpDomain().empty() || op.OpDomain() == "ai.onnx") && op.Attributes().empty() &&
                SupportsFloatPrimitive(op, false);
+    }
+    if (op.OpType() == "Round") {
+        return ::onnxruntime::spacemit::ResolveRound(op) && SupportsFloatPrimitive(op, false);
+    }
+    if (op.OpType() == "Mish") {
+        return ::onnxruntime::spacemit::ResolveMish(op) && SupportsFloatPrimitive(op, false);
+    }
+    if (op.OpType() == "ThresholdedRelu") {
+        return ::onnxruntime::spacemit::ResolveThresholdedRelu(op) && SupportsFloatPrimitive(op, false);
+    }
+    if (op.OpType() == "Sign") {
+        return ::onnxruntime::spacemit::ResolveSign(op) && op.Input(0).Dim() == op.Output(0).Dim() &&
+               HasStaticPositiveRank4Shape(op.Output(0).Dim(), op.Output(0).Type());
+    }
+    if (op.OpType() == "Shrink") {
+        return ::onnxruntime::spacemit::ResolveShrink(op) && op.Input(0).Dim() == op.Output(0).Dim() &&
+               HasStaticPositiveRank4Shape(op.Output(0).Dim(), op.Output(0).Type());
+    }
+    if (op.OpType() == "Expm1") {
+        return ::onnxruntime::spacemit::ResolveExpm1(op) && SupportsFloatPrimitive(op, false);
+    }
+    if (op.OpType() == "Log1p") {
+        return ::onnxruntime::spacemit::ResolveLog1p(op) && SupportsFloatPrimitive(op, false);
     }
     if (op.OpType() == "Add" || op.OpType() == "Sub" || op.OpType() == "Mul" || op.OpType() == "Div") {
         if (op.InputCount() != 2U || op.OutputCount() != 1U || !op.InputPtr(0) || !op.InputPtr(1) || !op.OutputPtr(0)) {
@@ -363,6 +390,9 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op, const framework:
         const auto dtype = op.Output(0).Type();
         return (dtype == core::dtype::kFloat16 || dtype == core::dtype::kFloat32) && op.Input(0).Type() == dtype &&
                op.Input(1).Type() == dtype;
+    }
+    if (op.OpType() == "SwiGLU" || op.OpType() == "GeGLU") {
+        return ::onnxruntime::spacemit::ResolveGlu(op) && SupportsFloatPrimitive(op, true);
     }
     if (op.OpType() == "PRelu") {
         // ONNX broadcasts the slope to the data, never the data to the slope.
@@ -423,6 +453,12 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op, const framework:
     if (::onnxruntime::spacemit::IsBitwiseOp(op.OpType())) {
         return SupportsLogicalOrBitwise(op, /*logical=*/false);
     }
+    if (op.OpType() == "BitShift") {
+        return ::onnxruntime::spacemit::ResolveBitShift(op) && SupportsStaticRank4Broadcast(op);
+    }
+    if (op.OpType() == "Mod") {
+        return ::onnxruntime::spacemit::ResolveMod(op) && SupportsStaticRank4Broadcast(op);
+    }
     if (op.OpType() == "Cast") {
         return SupportsCast(op);
     }
@@ -477,11 +513,19 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
         "Tanh",
         "Clip",
         "Gelu",
+        "Mish",
+        "ThresholdedRelu",
 
         // Guarded standalone primitives also keep unfused normalization/GELU
         // decompositions executable when their intermediates are observable.
         "Abs",
+        "Exp",
+        "Expm1",
+        "Round",
+        "Sign",
+        "Shrink",
         "Log",
+        "Log1p",
         "Neg",
         "Softplus",
         "Sin",
@@ -503,6 +547,7 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
         "BitwiseAnd",
         "BitwiseOr",
         "BitwiseXor",
+        "BitShift",
 
         // Unary dtype conversion (guarded by the registered pair matrix)
         "Cast",
@@ -516,7 +561,10 @@ const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOp
         "Sub",
         "Mul",
         "Div",
+        "Mod",
         "PRelu",
+        "SwiGLU",
+        "GeGLU",
 
         // Matrix operations
         "MatMul",

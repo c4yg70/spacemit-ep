@@ -56,8 +56,15 @@ struct PointwiseOpDescriptor {
     X(cosh,         Cosh,        kSpecial,  true,  false, true,  false, false)           \
     X(tanh,         Tanh,        kPreserve, true,  true,  true,  false, true)            \
     X(floor,        Floor,       kSpecial,  true,  false, true,  false, false)           \
-    X(ceil,         Ceil,        kSpecial,  true,  false, true,  false, false)           \
-    X(exp,          Exp,         kPreserve, false, true,  false, false, false)
+    X(ceil,             Ceil,            kSpecial,  true,  false, true,  false, false)           \
+    X(exp,              Exp,             kPreserve, true,  true,  true,  false, false)           \
+    X(round,            Round,           kPreserve, true,  true,  true,  false, false)           \
+    X(sign,             Sign,            kPreserve, true,  true,  true,  false, false)           \
+    X(mish,             Mish,            kPreserve, true,  true,  true,  false, false)           \
+    X(shrink,           Shrink,          kPreserve, true,  true,  true,  false, false)           \
+    X(thresholded_relu, ThresholdedRelu, kPreserve, true,  true,  true,  false, false)           \
+    X(expm1,            Expm1,           kPreserve, true,  true,  true,  false, false)           \
+    X(log1p,            Log1p,           kPreserve, true,  true,  true,  false, false)
 
 // Binary columns: PIR suffix, opcode, Default QDQ, Tile QDQ, native QDQ.
 #define SPINE_POINTWISE_BINARY(X)             \
@@ -66,6 +73,7 @@ struct PointwiseOpDescriptor {
     X(multiply, MUL,      true,  true,  true)  \
     X(divide,   DIV,      true,  false, false) \
     X(pow,      POW,      true,  false, false) \
+    X(mod,      ModFloor, true,  false, false) \
     X(prelu,    PReLU,    true,  false, true)  \
     X(geglu,    GegluErf, false, false, false) \
     X(swiglu,   Swiglu,   false, false, false)
@@ -75,11 +83,13 @@ struct PointwiseOpDescriptor {
     X(logical_and, And, 2, kBroadcast)     \
     X(logical_or,  Or,  2, kBroadcast)     \
     X(logical_xor, Xor, 2, kBroadcast)
-#define SPINE_POINTWISE_BITWISE(X)         \
-    X(bitwise_not, Not, 1, kPreserve)      \
-    X(bitwise_and, And, 2, kBroadcast)     \
-    X(bitwise_or,  Or,  2, kBroadcast)     \
-    X(bitwise_xor, Xor, 2, kBroadcast)
+#define SPINE_POINTWISE_BITWISE(X)                \
+    X(bitwise_not,         Not,        1, kPreserve)  \
+    X(bitwise_and,         And,        2, kBroadcast) \
+    X(bitwise_or,          Or,         2, kBroadcast) \
+    X(bitwise_xor,         Xor,        2, kBroadcast) \
+    X(bitwise_left_shift,  ShiftLeft,  2, kBroadcast) \
+    X(bitwise_right_shift, ShiftRight, 2, kBroadcast)
 
 inline constexpr PointwiseOpDescriptor kPointwiseOps[] = {
 #define UNARY_ROW(name, op, rule, def, tile, dq, tq, native) \

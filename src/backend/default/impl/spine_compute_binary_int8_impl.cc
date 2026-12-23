@@ -117,7 +117,13 @@ class SpineBinaryInt8Dispatch final : public ComputeDispatch {
     };
 
     Kernels SelectKernels(const OperatorItem & item, uint64_t arch) const {
-        const auto op = detail::BinaryOperation(item.OpType());
+        std::string kind = item.OpType();
+        if (kind == "pd_op.mod") {
+            const auto fmod = item.GetIntAttribute("fmod", 0);
+            SPINE_EXPECT(fmod == 1, "Default quantized Mod requires fmod=1");
+            kind = "pd_op.mod_trunc";
+        }
+        const auto op = detail::BinaryOperation(kind);
         // Native integer arithmetic cannot elide the source FP16 DQ/op roundings.
         if (compute_dtype_ == core::dtype::kFloat32 && quantize_dtype_ == core::dtype::kUndefined &&
             detail::NativePointwiseEncodingSupported(item, encoding_)) {

@@ -14,6 +14,29 @@
 namespace onnxruntime::spacemit {
 namespace {
 
+TEST(GraphPartitioningTest, SingleDeformConvWithImmutableWeightIsAnIndependentPartition) {
+    using namespace ::spacemit::core::dtype;
+    for (bool constant : { false, true }) {
+        SpineGraphTestBuilder builder("deform");
+        builder.AddInput("x", { 1, 3, 5, 6 }, kFloat16);
+        builder.AddInput("offset", { 1, 18, 3, 4 }, kFloat16);
+        if (constant) {
+            builder.AddInitializer("w", { 5, 3, 3, 3 }, kFloat16);
+        } else {
+            builder.AddInput("w", { 5, 3, 3, 3 }, kFloat16);
+        }
+        builder.AddOutput("y", { 1, 5, 3, 4 }, kFloat16);
+        builder.AddNode("conv", "DeformConv", { "x", "w", "offset" }, { "y" }).SetSinceVersion(22);
+        const auto graph      = builder.Build();
+        const auto partitions = [&](const SpineOpManager & manager) {
+            return ::spacemit::framework::GraphPartitioning(
+                *graph, [&](auto * node, const auto & current) { return manager.IsNodeSupported(node, current); });
+        };
+        EXPECT_EQ(partitions(SpineOpManager({}, {})).size(), constant ? 1u : 0u);
+        EXPECT_TRUE(partitions(SpineOpManager({ "DeformConv" }, {})).empty());
+    }
+}
+
 TEST(GraphPartitioningTest, ConvInfersOmittedKernelShapeFromDequantizedWeights) {
     using namespace ::spacemit::core::dtype;
     SpineGraphTestBuilder builder("conv_implicit_kernel");

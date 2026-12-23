@@ -41,11 +41,12 @@ C++ 和 Python 均把选项作为字符串键值传入。表中注明可读同�
 | `SPACEMIT_EP_INTER_THREAD_NUM` | 1 | 有 | 每个分区的执行器副本数，解析后限制在 1～4。ORT 设备选项也会提供缺省值，明确设置时请使用 Provider Option。 |
 | `SPERT_BACKEND` | 自动 | 有 | 显式目标值为 `spacemit-k1`、`spacemit-k3` 或 `spacemit-k3-x100`。也可在 generic/QEMU 环境选择模拟目标。 |
 | `SPACEMIT_EP_DISABLE_FLOAT16_EPILOGUE` | `0` | 有 | 设为 `1` 时，Default 和 TileCompiler 的目标专化选择常规 epilogue 及匹配的分块。 |
+| `SPACEMIT_EP_DISABLE_QUICK_GELU` | `0` | 有 | 缺省为 `0` 时，Default 和 TileCompiler 的浮点 `Gelu`（`approximate="none"`）使用 QuickGelu（`precision_mode = 1`）；设为 `1` 时回退到精确 `GeluErf`（`precision_mode = 0`）。不影响 `approximate="tanh"` 与量化 `Gelu`。 |
 | `SPACEMIT_EP_DISABLE_OP_TYPE_FILTER` | 空 | 有 | 按 ONNX op type 从 EP 分区候选中排除节点。 |
 | `SPACEMIT_EP_DISABLE_OP_NAME_FILTER` | 空 | 有 | 按 ONNX 节点名从 EP 分区候选中排除节点。 |
 | `SPACEMIT_EP_INTRA_THREAD_AFFINITY` | 空 | 有 | EP worker 的绑核列表，分号分隔的 CPU 编号，如 `0;2;4;6`。 |
 | `SPACEMIT_EP_USE_GLOBAL_INTRA_THREAD` | `0` | — | 设为 `1` 时各执行器副本共享一个 EP 线程池，而不是每副本独立。 |
-| `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` | `1` | 有 | 稠密计算与 Attention 的精度级别（缺省 `1`）。为 `1` 时，Default / TileCompiler 共享前端的 `AttentionPrecisionPass` 会将 FP32 的 `pd_op.attention` / `pd_op.swin_attention` 通过前后 `pd_op.cast` 转为 FP16 执行；设为 `0` 可保持严格 FP32 Attention。 |
+| `SPACEMIT_EP_DENSE_ACCURACY_LEVEL` | `1` | 有 | 稠密计算与 Attention 的精度级别（缺省 `1`）。为 `1` 时，Default / TileCompiler 共享前端的 `AttentionPrecisionPass` 会将 FP32 的 `pd_op.attention` / `pd_op.swin_attention` 通过前后 `pd_op.cast` 转为 FP16 执行；设为 `0` 可保持严格 FP32 Attention。Default 的 FP16 DeformConv 在级别 `1` 下以 FP32 插值，采样值写入 FP16 后做矩阵乘，通道抵消时可能损失低位。级别 `0` 将 X、W、offset 提升到 FP32，完成矩阵乘和偏置后再转回 FP16，增加临时存储和权重开销。FP32 DeformConv 始终用 FP32。 |
 | `SPACEMIT_SHAPE_BUCKET_SIZE` | `5` | 有 | 所有后端均解析并校验正整数，Provider Option 优先于环境变量。仅 Default 用它限制每个子图执行器保留的输入签名数，含当前签名。`1` 仅保留当前计划，满时按 LRU 淘汰。见[动态形状缓存](architecture.md#动态形状缓存)。 |
 | `SPACEMIT_EP_DISABLE_TLS_RELEASE` | A100 为 `1`，其余 `0` | 有 | 设为 `1` 时禁用 EP 线程本地存储的运行期释放。 |
 
@@ -132,7 +133,7 @@ bundle 格式，运行时不加载）。
 | `SPERT_ARBITER` | `strict` | K1、K3 上的跨进程核预算仲裁模式。`strict` 要求共享内存仲裁可用，`try` 允许降级，`off` 关闭仲裁。 |
 
 [编译产物导出](../src/backend/tile_compiler/spine_tile_compiler_runtime.cc) ·
-[SpeRT 环境配置](../thirdparty/spine-runtime/docs/dev/development.md)
+[SpeRT 0.7.6 发布页](https://github.com/spacemit-com/spine-runtime/releases/tag/0.7.6)
 
 ## ORT SessionOptions
 
@@ -212,9 +213,9 @@ session = ort.InferenceSession("model.onnx", sess_options=options)
 | `SPACEMIT_EP_BUILD_DUMP_IO_TENSOR` | `ON` | 编译算子 I/O 调试导出支持。 |
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE` | `ON` | 编译内核调试 Profile 支持。 |
 | `SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL` | `OFF` | 编译更详细的内核 Profile 支持。 |
-| `SPACEMIT_EP_BUILD_WITH_MEMORY_OPT` | `ON` | 启用内存复用优化。 |
 | `SPACEMIT_EP_BUILD_WITH_LLAMACPP` | `OFF` | 构建基于 llama.cpp 的引擎。需要 `LLAMACPP_INSTALL_DIR`。 |
 | `SPACEMIT_EP_BUILD_WITH_SPINE_MLIR` | `OFF` | 编译可选 MLIR 后端。 |
+| `SPACEMIT_EP_DEPS_SOURCE` | `AUTO` | `cmake/deps.txt` 依赖下载源：`AUTO`（按配置顺序自动回退，内网 Nexus 在前、外部源在后）、`NEXUS`（仅使用 Nexus，缺失时报错）、`UPSTREAM`（仅使用外部源，缺失时报错）。 |
 | `SPACEMIT_BUILD_OHOS` | `OFF` | OpenHarmony 构建的链接选项及 `ccpkg/lib/riscv64_ohos` 布局。 |
 | `RISCV_OHOS_ROOT_PATH` | 空 | OpenHarmony RISC-V 工具链根目录（`oh_riscv64.toolchain.cmake` 使用；在 x86_64 构建中指定时会一并编译 `ccpkg/lib/riscv64_ohos`）。 |
 

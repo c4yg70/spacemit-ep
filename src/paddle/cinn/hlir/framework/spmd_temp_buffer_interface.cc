@@ -325,15 +325,19 @@ class ConvMmt4dTempBufferInterface : public SpmdTempBufferInterface {
         const int64_t kc         = (K + kb - 1) / kb;
         const int64_t elem_bytes = GetValueDtype(op.operand_source(0)).bytes();
 
-        // temp_im2col[mb, K] + temp_pack[1, kc, mb, kb] (loop-local, per-block),
-        // plus weight_tcm[kc, nb, kb] on the IME2 path: the IME2 mmt4d
-        // (perm_inner == false, fp16 on the wide vector) stages the packed
-        // weight's ocb block into TCM (mirroring LowerConv2dDirect's weight_tcm),
-        // while the RVV mmt4d (perm_inner == true, fp16 on the narrow vector /
-        // fp32) reads the rhs straight from DDR and stages nothing. Omitting this
-        // term let the cluster planner fuse 1x1 convs past the shared-buffer
-        // limit and fail at dispatch with an over-budget scratch.
-        int64_t temp_buffer = (mb * K + kc * mb * kb) * elem_bytes;
+        // temp_im2col[mb, K] (omitted on the 1x1 stride-1 zero-padding
+        // direct-pack fast path, matching DeclareConv2dIm2colMmt4dSchedule and
+        // LowerConv2dIm2colMmt4d) + temp_pack[1, kc, mb, kb] (loop-local,
+        // per-block), plus weight_tcm[kc, nb, kb] on the IME2 path: the IME2
+        // mmt4d (perm_inner == false, fp16 on the wide vector) stages the
+        // packed weight's ocb block into TCM (mirroring LowerConv2dDirect's
+        // weight_tcm), while the RVV mmt4d (perm_inner == true, fp16 on the
+        // narrow vector / fp32) reads the rhs straight from DDR and stages
+        // nothing. Omitting the weight_tcm term let the cluster planner fuse
+        // 1x1 convs past the shared-buffer limit and fail at dispatch with an
+        // over-budget scratch.
+        const bool is_1x1_s1 = cinn::hlir::spe::IsUnitPointwiseConv2dIm2colMmt4d(conv);
+        int64_t temp_buffer = (is_1x1_s1 ? kc * mb * kb : (mb * K + kc * mb * kb)) * elem_bytes;
         if (!conv.perm_inner()) {
             temp_buffer += kc * conv.nb() * kb * elem_bytes;
         }
@@ -588,10 +592,13 @@ struct SpmdTempBufferInterfaceRegistrar {
         // prepare plan (see DeclareDwConvSchedule's whole-weight rule), so it
         // registers the conv interface below.
         for (const char * name :
-             { "elementwise_add", "subtract", "elementwise_mul", "divide", "relu", "abs", "sigmoid", "tanh", "exp",
-               "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "neg",
+             { "elementwise_add", "subtract", "elementwise_mul", "divide", "mod", "relu", "abs", "sigmoid", "tanh",
+               "exp", "expm1", "round", "sign", "mish", "shrink", "thresholded_relu",
+               "clip", "swish", "hard_sigmoid", "hard_swish", "gelu", "cast", "copy", "erf", "sqrt", "log", "log1p",
+               "neg",
                "softplus", "sin", "cos", "pow", "prelu", "geglu", "swiglu", "logical_not", "logical_and", "logical_or",
-               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "reduce_mean", "reduce_sum",
+               "logical_xor", "bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift",
+               "bitwise_right_shift", "reduce_mean", "reduce_sum",
                "quantize_linear", "dequantize_linear", "requantize_linear",
                // window pool compute ops: level B lives in
                // DeclareWindowPoolSchedule, never in a temp buffer
@@ -610,6 +617,7 @@ struct SpmdTempBufferInterfaceRegistrar {
         RegisterSpmdTempBufferInterface("conv2d", std::make_unique<ConvSpmdTempBufferInterface>());
         RegisterSpmdTempBufferInterface("depthwise_conv2d", std::make_unique<ConvSpmdTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_dw", std::make_unique<ConvSpmdTempBufferInterface>());
+        RegisterSpmdTempBufferInterface("conv2d_gdw", std::make_unique<ConvSpmdTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_direct", std::make_unique<ConvDirectTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_transpose_mmt4d", std::make_unique<ConvTransposeTempBufferInterface>());
         RegisterSpmdTempBufferInterface("conv2d_im2col_mmt4d", std::make_unique<ConvMmt4dTempBufferInterface>());

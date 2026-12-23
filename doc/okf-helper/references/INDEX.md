@@ -27,7 +27,7 @@ NC 将 `[n,c]` 中的 n 行按列归约，CN 将 `[c,n]` 中的 n 列按行归�
 
 ## 运行库打包
 
-SPE 内核、扩展内核、Contrib 算子与 SpeRT 运行时统一打包为 `libspacemit_core.so`，TileCompiler JIT 只链接该库。
+SPE 内核、扩展内核、Contrib 算子统一打包为 `libspacemit_core.so`。TileCompiler JIT 同时链接该库和外部 SpeRT。
 既有内核命名空间和 artifact 选择规则不变。
 Contrib 使用独立的 `mlir::speir::speoperator` C++ 调用和以元素计步长的 `DLTensor`，不进入 SPE 内核注册表。
 详见[整算子调用约定](../../tile_compiler/operator_call.md)。
@@ -77,7 +77,7 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_where_1d<ElementBytes>` | `spekernel_ext` | `stable`，显式实例 | scalar/RVV，将 1/2/4/8 字节的元素视作不透明数据，各输入可独立广播 | [Where](where.md) |
 | `spe_log_softmax_nc` / `spe_log_softmax_cn` | `spekernel_ext` | `stable`，显式 FP32/FP16 实例 | scalar/RVV，二维字节步长，与 Softmax 共用工作区，张量几何参数未对齐时回退到 scalar | [nn.md](nn.md#spe_log_softmax_nc--spe_log_softmax_cn) |
 | `spe_softmax_nc` / `spe_softmax_cn` | `spekernel_ext` | stable | FP32/FP16，scalar/RVV，二维字节步长和共享工作区。Default 和 TileCompiler 使用 `SelectSpeSoftmaxExtNs` | [nn.md](nn.md#spe_softmax_nc--spe_softmax_cn) |
-| `spe_{unary,binary,cast,quantize,dequantize,requantize}_2d` 和融合的 `_2d_quantize` | `spekernel_ext` | `stable`，显式实例集合，硬件验证另计 | scalar/RVV，各自独立的字节行距，二元运算支持双轴广播 | [二维逐元素内核](pointwise_2d.md) |
+| `spe_{unary,binary,nary,cast,clip,logical_unary,logical_binary,bitwise_unary,bitwise_binary,quantize,dequantize,requantize}_2d` 和融合的 `_2d_quantize` | `spekernel_ext` | `stable`，显式实例集合，硬件验证另计 | scalar/RVV，各自独立的字节行距，二元与多输入运算支持双轴广播 | [二维逐元素内核](pointwise_2d.md) |
 | `spe_unary<Tin,Tout,op>` | `spekernel` | `stable` | scalar、RVV | [一元与逐元素内核](unary.md#spe_unary) |
 | `spe_binary<Tlhs,Trhs,Tout,op,vector_scalar>` | `spekernel` | `stable` | scalar、RVV | [一元与逐元素内核](unary.md#spe_binary) |
 | `spe_cast<Tin,Tout>` | `spekernel` | `stable` | scalar、RVV | [一元与逐元素内核](unary.md#spe_cast) |
@@ -98,9 +98,12 @@ Linux RISC-V 的 GNU ELF 链接将原 SPE 静态库的代码放入独立的 `.te
 | `spe_conv2d_transpose_mmt4d_pack_weight` / `spe_conv2d_transpose_finalize` | `spekernel_ext` | `stable`，显式 FP16/FP32 实例，打包还支持 INT8 NB32/KB16/false | scalar/RVV 按采样点打包 IOHW 权重，使用 FP32 加偏置、截断和写回 | [ConvTranspose](convtranspose.md) |
 | `spe_im2col_2d_nc<T,kh,kw,sh,sw>` | `spekernel_ext` | 已列出的 RVV 特化为 `stable` | RVV 几何特化、scalar 参考 | [nn](nn.md#spe_im2col_2d_nc) |
 | `spe_im2col_pack_2d<1,1,8,8,KH,KW,2,2,1,1>` | `spekernel` | 3x4 和 6x6 均有显式 scalar/RVV 实例 | RVV 以运行时 VL 按字节打包带填充的 NHWC 窗口，scalar 处理 K/M 尾块 | [nn](nn.md#public-narrow-fused-im2col-pack) |
+| `spe_deform_im2col_pack_2d<T,MB,8>` | `spekernel_ext` | `stable`，scalar、RVV，FP16 M8/M16、FP32 M8。融合像素坐标采样与 A 打包 | [nn](nn.md#spe_deform_im2col_pack_2d) |
 | `spe_im2col_2d_nc_common<T>` | `spekernel_ext` | `stable` | 通用几何形式。按架构选中 RVV 时，K=S 的速度为原来的 1.5~1.95x，其余几何配置慢约 10% | [nn](nn.md#spe_im2col_2d_nc_common) |
 | `spe_conv2d_dw_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | 已列出的 scalar 参考实现和 RVV 特化为 `stable`（K1/K3 实测） | fp32/fp16/i8 使用 NB16/32/64/128，RVV 上受 LMUL=2 限制。共六种几何配置，包括 7x7/s1 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
 | `spe_conv2d_dw_nc_common<T,NB,epilogue>` | `spekernel_ext` | scalar 参考实现和 RVV 通用几何实现为 `stable`（K3 实测） | fp32/fp16/i8 使用 NB16/32/64/128，RVV 上受 LMUL=2 限制。运行时指定 kh/kw/sh/sw/dh/dw，支持任意膨胀率和非对称几何配置 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
+| `spe_conv2d_gdw_nc<T,NB,mult,epilogue>` | `spekernel_ext` | scalar 参考实现和 RVV 特化为 `stable`（K3 实测） | 分组 depthwise（`mult ∈ {2, 4}`）；FP32 使用 NB16/32，FP16/I8 使用 NB16/32/64，受 RVV 寄存器与 LMUL 容量限制；20 参运行时几何行表 ABI | [nn](nn.md#spe_conv2d_gdw_nc--spe_conv2d_gdw_pack_weight) |
+| `spe_conv2d_gdw_pack_weight<T>` | `spekernel_ext` | `stable`（仅 scalar 预处理） | 将 `[IC*M, 1, KH, KW]` 打包为 `[NC, KH, KW, M, NB]`，支持 FP32/FP16/INT8 与 `M ∈ {2, 4}`，输入通道尾块补零 | [nn](nn.md#spe_conv2d_gdw_nc--spe_conv2d_gdw_pack_weight) |
 | `spe_poolnd_max_nc` / `spe_poolnd_avg_nc` / `spe_poolnd_avg_quantize_nc` | `spekernel_ext` | `experimental`，设备验证另计 | scalar/RVV 对有效采样点逐通道归约。F32/F16 支持最大和平均池化，I8 支持最大和量化平均池化。显式指定除数，使用 I64 安全求和 | [nn](nn.md#spe_poolnd_max_nc--spe_poolnd_avg_nc--spe_poolnd_avg_quantize_nc) |
 | `spe_pool2d_avg_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | 列出的 scalar/RVV 实例为 `stable`，有序 ReLU 的硬件验证另计 | 除数可计入或排除填充。NONE 保留有符号值，MINMAXCLIP 仅用于旧版 ReLU | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |
 | `spe_pool2d_max_nc<T,NB,kh,kw,sh,sw,dh,dw,epilogue>` | `spekernel_ext` | 已列出的浮点 scalar 参考实现和 RVV 特化为 `stable`（K3 实测），i8 见参考页 | RVV 内部和边界路径、scalar 参考实现。浮点支持 NB32，i8 支持 NB32/NB128 | [nn](nn.md#spe_conv2d_dw_nc--spe_pool2d_avg_nc--spe_pool2d_max_nc) |

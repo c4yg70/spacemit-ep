@@ -39,7 +39,6 @@ option(SPACEMIT_EP_BUILD_DUMP_IO_TENSOR "build dump io tensor" ON)
 option(SPACEMIT_EP_KERNEL_DEBUG_PROFILE "build kernel debug profile" ON)
 option(SPACEMIT_EP_KERNEL_DEBUG_PROFILE_DETAIL
        "build kernel debug profile with more details" OFF)
-option(SPACEMIT_EP_BUILD_WITH_MEMORY_OPT "build with memory optimization" ON)
 option(SPACEMIT_EP_BUILD_WITH_LLAMACPP "build with llamacpp" OFF)
 option(SPACEMIT_EP_BUILD_WITH_SPINE_MLIR
        "build with in-process MLIR (spine-mlir) lowering" OFF)
@@ -86,8 +85,9 @@ if(NOT ONNXRUNTIME_INSTALL_DIR)
   endif()
   FetchContent_Declare(
     onnxruntime_sdk
-    URL "${DEP_URL_${_ort_sdk_dep}}"
-    URL_HASH "SHA1=${DEP_SHA1_${_ort_sdk_dep}}")
+    URL ${DEP_URL_${_ort_sdk_dep}}
+    URL_HASH "SHA1=${DEP_SHA1_${_ort_sdk_dep}}"
+    INACTIVITY_TIMEOUT ${DEP_DOWNLOAD_INACTIVITY_TIMEOUT})
   FetchContent_MakeAvailable(onnxruntime_sdk)
   set(ONNXRUNTIME_INSTALL_DIR
       "${onnxruntime_sdk_SOURCE_DIR}"

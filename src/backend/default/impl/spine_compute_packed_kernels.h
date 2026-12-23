@@ -16,6 +16,15 @@ mlir::speir::spekernel::spe_mmt4d_function_def SelectMmt4dKernel(uint64_t   arch
                                                                  bool       perm_inner,
                                                                  size_t     epilogue);
 
+mlir::speir::spekernel::spe_mmt4d_add_function_def SelectMmt4dAddKernel(uint64_t   arch,
+                                                                        DLDataType input_type,
+                                                                        DLDataType output_type,
+                                                                        int64_t    mb,
+                                                                        int64_t    nb,
+                                                                        int64_t    kb,
+                                                                        bool       perm_inner,
+                                                                        size_t     epilogue);
+
 std::type_index PackTileLayout(DLDataType dtype,
                                int64_t    rows,
                                int64_t    cols,
