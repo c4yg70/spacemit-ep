@@ -21,6 +21,8 @@ struct OpSpecializationPolicy {
     bool real_conv_transpose_output{false};
     bool dynamic_zero_point{false};
     bool fp32_conv_reduction{false};
+    enum class DeformConvPlan { kDisabled, kNative, kFloat32 };
+    DeformConvPlan deform_conv2d{DeformConvPlan::kDisabled};
 
     struct Matmul {
         bool promote_vectors{false};

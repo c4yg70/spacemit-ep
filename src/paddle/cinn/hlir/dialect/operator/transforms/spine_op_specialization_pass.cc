@@ -583,6 +583,7 @@ class OpSpecializationPass : public ::pir::Pass {
 
         std::vector<::pir::Operation *> conv_ops;
         std::vector<::pir::Operation *> conv_transpose_ops;
+        std::vector<::pir::Operation *> deform_ops;
         std::vector<::pir::Operation *> matmul_ops;
         std::vector<::pir::Operation *> pool_ops;
         std::vector<::pir::Operation *> transpose_ops;
@@ -603,6 +604,9 @@ class OpSpecializationPass : public ::pir::Pass {
                 (sub.isa<SEModuleOp>() || name == "pd_op.softmax" || name == "pd_op.log_softmax")) continue;
             if (IsConv(&sub)) {
                 conv_ops.push_back(&sub);
+            } else if (name == "pd_op.deform_conv2d" &&
+                       policy_.deform_conv2d != OpSpecializationPolicy::DeformConvPlan::kDisabled) {
+                deform_ops.push_back(&sub);
             } else if (IsConvTranspose(&sub)) {
                 conv_transpose_ops.push_back(&sub);
             } else if (sub.isa<MatmulOp>()) {
@@ -686,6 +690,9 @@ class OpSpecializationPass : public ::pir::Pass {
         for (auto * conv : conv_ops) {
             if (conv->isa<Conv2dOp>()) RewriteConv2d(builder, conv, outputs);
             else RewriteConvNd(builder, conv, outputs);
+        }
+        for (auto * conv : deform_ops) {
+            RewriteDeformConv2d(builder, conv, outputs);
         }
         for (auto * conv : conv_transpose_ops) {
             RewriteConvTranspose(builder, conv, outputs);
@@ -1506,6 +1513,44 @@ class OpSpecializationPass : public ::pir::Pass {
                 format, strides, pads, dilations, kernel, group, tile.perm_inner,
                 prepared.scale, prepared.correction, prepared.out_zp, prepared.precision, output_dtype).operation();
         }
+        PreserveAlgorithmGeometry(conv, algorithm);
+        ::pir::ReplaceValueAndOutputs(conv->result(0), algorithm->result(0), outputs);
+        conv->Erase();
+    }
+
+    void RewriteDeformConv2d(::pir::Builder & builder, ::pir::Operation * conv, std::vector<::pir::Value> * outputs) {
+        auto * ctx = builder.ir_context();
+        builder.set_insertion_point(conv);
+        if (policy_.deform_conv2d == OpSpecializationPolicy::DeformConvPlan::kFloat32 &&
+            ::pir::ValueDtype(conv->operand_source(0)).isa<::pir::Float16Type>()) {
+            // Keep fractional samples in float through the dot product. Promote before
+            // tile selection: FP32 consumes a transposed RHS even on IME2 targets.
+            auto inputs = conv->operands_source();
+            for (size_t i = 0; i < 3; ++i)
+                inputs[i] = builder.Build<CastOp>(inputs[i], ::phi::DataType::FLOAT32).result(0);
+            auto types = ::paddle::dialect::InferMetaForOp(conv->name(), inputs, conv->attributes());
+            auto * promoted = builder.Build(inputs, conv->attributes(), types, ctx->GetRegisteredOpInfo(conv->name()));
+            ::pir::CopySourceProvenance(conv->result(0), promoted->result(0));
+            auto restore = builder.Build<CastOp>(promoted->result(0), ::phi::DataType::FLOAT16);
+            ::pir::ReplaceValueAndOutputs(conv->result(0), restore.result(0), outputs);
+            conv->Erase();
+            conv = promoted;
+            builder.set_insertion_point(conv);
+        }
+
+        // Only W follows the regular Conv preparation path. Runtime offsets
+        // and activations stay outside module_init.
+        const auto tile = hlir::framework::DecideInnerTileMMT4D(
+            caps_, conv, hlir::framework::Mmt4dAlgorithm::kStandard, false, /*disable_float16_epilogue=*/true);
+        auto operands = conv->operands_source();
+        operands[1] = builder.Build<Conv2dMmt4dPackWeightOp>(operands[1], tile.nb, tile.kb, tile.perm_inner).result(0);
+        auto attrs = conv->attributes();
+        attrs["mb"] = ::pir::Int64Attribute::get(ctx, tile.mb);
+        attrs["nb"] = ::pir::Int64Attribute::get(ctx, tile.nb);
+        attrs["kb"] = ::pir::Int64Attribute::get(ctx, tile.kb);
+        attrs["perm_inner"] = ::pir::BoolAttribute::get(ctx, tile.perm_inner);
+        auto * algorithm = builder.Build(operands, attrs, {conv->result(0).type()},
+                                         ctx->GetRegisteredOpInfo("pd_op.deform_conv2d_mmt4d"));
         PreserveAlgorithmGeometry(conv, algorithm);
         ::pir::ReplaceValueAndOutputs(conv->result(0), algorithm->result(0), outputs);
         conv->Erase();

@@ -253,6 +253,18 @@ B 的零点非零时，特化也必须应用 `rows_sum` 行补偿。验证时让
 [MMT4D v2](okf-helper/references/nn.md#mmt4d-v2) · [Pack v2](okf-helper/references/transform.md#pack-v2) ·
 [跨 K 块的非对称量化测试](../test/backend/default/runtime/default_tensor_layout_test.cc)
 
+### Default DeformConv
+
+`ResolveDeformConv` 校验源图的 NCHW 形状、偏移图和常量参数。导入器仅为当前节点转换 X 与 offset，
+保留原分支和外部布局。Default 专化先确定计算精度，再上提常量 W 的转换和打包。
+`SPACEMIT_EP_DENSE_ACCURACY_LEVEL=0` 时 FP16 输入使用 FP32 计算，Y 恢复原始类型。
+
+运行期沿输出位置划分任务。每个任务调用[采样打包核](okf-helper/references/nn.md#spe_deform_im2col_pack_2d)
+生成一个 A 块，使用原有 MMT4D 消费所有输出通道。输入、偏移图与输出分别使用自身字节间距。
+跨行不连续时拆分输出。每线程预留一个对齐 A 块，若输出通道有尾块则另留补齐后的 FP32 bias 空间。
+优先使用本核足够大的对齐暂存，否则使用线程独占的外部空间。算子内部无跨线程同步。
+见[派发实现](../src/backend/default/impl/spine_compute_deform_conv2d_impl.cc)及[测试](../test/backend/default/operator/convolution/deform_conv_test.cc)。
+
 ### 与 TileCompiler 共享整算子
 
 Attention、SwinAttention、RotaryEmbedding、GridSample、YoloDecode 和 PermuteExpand 使用

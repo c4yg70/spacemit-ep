@@ -131,15 +131,15 @@ inline bool ValidDenseConvPad(const SpineTensorInfo & input,
 // A prepacked RHS fixes N, K and all packed byte strides. Only the row
 // count, activation/output layouts and schedule depend on the current frame.
 struct PackedMatrixLayout {
-    enum class Source { Convolution, Matmul, TransposedMatmul };
+    enum class Source { Convolution, DeformConv, Matmul, TransposedMatmul };
 
     PackedMatrixLayout(const ConvKernelConfig &             config,
                        const std::vector<SpineTensorInfo> & inputs,
                        const SpineTensorInfo &              output,
                        Source                               source) {
-        const bool convolution = source == Source::Convolution;
+        const bool convolution = source == Source::Convolution || source == Source::DeformConv;
         const bool trans_a     = source == Source::TransposedMatmul;
-        if (inputs.size() < 6) {
+        if (source == Source::DeformConv ? inputs.size() != 4 : inputs.size() < 6) {
             SPINE_THROW_INVALID_ARGUMENT("packed dense operand count mismatch");
         }
         rank = inputs[0].shape.size();

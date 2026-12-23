@@ -1509,6 +1509,19 @@ SpeKernelNs SelectSpePoolNdAvgQuantizeNcNs(SpeKernelTarget target, int dtype) {
     return SelectExtensionKernelArtifact(target, kArtifacts);
 }
 
+SpeKernelNs SelectSpeDeformIm2colPack2dNs(SpeKernelTarget target, int dtype, int mb, int kb, int64_t channels) {
+    const bool half = dtype == DType(SpeKernelDType::kFloat16);
+    if ((!half && dtype != DType(SpeKernelDType::kFloat32)) || kb != 8 || (mb != 8 && !(half && mb == 16)) ||
+        channels <= 0) {
+        throw std::invalid_argument("unregistered deformable im2col pack");
+    }
+    if (channels % kb) {
+        return Extension();
+    }
+    static constexpr std::array kArtifacts = { Artifact(SpeKernelArch::kRvv, 0) };
+    return SelectExtensionKernelArtifact(target, kArtifacts);
+}
+
 SpeKernelNs SelectSpeGatherNs(SpeKernelTarget target, int element_bytes, int index_dtype) {
     if ((element_bytes != 1 && element_bytes != 2 && element_bytes != 4 && element_bytes != 8) ||
         (index_dtype != DType(SpeKernelDType::kInt32) && index_dtype != DType(SpeKernelDType::kInt64))) {

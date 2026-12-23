@@ -46,6 +46,7 @@ bool SpineOpManager::IsNodeDisabled(const ::spacemit::framework::SpineNode * nod
 int64_t SpineOpManager::GetNodeScore(const ::spacemit::framework::SpineNode * node) const {
     static const std::unordered_map<std::string_view, int64_t> node_score_map = {
         { "Conv",                  10 },
+        { "DeformConv",            10 },
         { "ConvTranspose",         10 },
         { "Gemm",                  10 },
         { "MatMul",                10 },

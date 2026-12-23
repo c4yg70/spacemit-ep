@@ -504,6 +504,10 @@ bool SupportsMatMul(const framework::SpineNode & node, const framework::SpineGra
     }
 }
 
+bool SupportsDeformConv(const framework::SpineNode & node, const framework::SpineGraph & graph) {
+    return onnxruntime::spacemit::ResolveDeformConv(node, graph);
+}
+
 bool SupportsConv(const framework::SpineNode & node, const framework::SpineGraph & graph) {
     if (node.InputCount() < 2 || !node.Input(1).Exists() || node.OutputCount() != 1 || !ConstantInput(node, 1, graph)) {
         return false;
@@ -838,6 +842,7 @@ const std::unordered_map<std::string_view, OpCapabilitySpec> & DefaultCapability
         { "DynamicQuantizeLinear",            { &SupportsDynamicQuantizeLinear }                        },
 
         // Convolution, Matrix & Pooling
+        { "DeformConv",                       { &SupportsDeformConv }                                   },
         { "Conv",                             { &SupportsConv }                                         },
         { "ConvTranspose",                    { &SupportsConvTranspose }                                },
         { "MatMul",                           { &SupportsMatMul }                                       },

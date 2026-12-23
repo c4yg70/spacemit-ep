@@ -241,6 +241,7 @@ const std::unordered_map<std::string, std::string> & OpTypeMap() {
         { "Tile",                               "pd_op.tile"                    },
         { "Expand",                             "pd_op.tile"                    },
         { "GridSample",                         "pd_op.grid_sample"             },
+        { "DeformConv",                         "pd_op.deform_conv2d"           },
         { "DepthToSpace", "pd_op.depth_to_space" },
         { "Resize",                             "pd_op.resize2d"                  },
         // Quantize / Dequantize
@@ -704,8 +705,8 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
     return result;
 }
 
-::pir::Operation * ConvertNode(const ::spacemit::framework::SpineNode &                                     node,
-                               const ::spacemit::framework::SpineGraph &                                    graph,
+::pir::Operation * ConvertNode(::spacemit::framework::SpineNode &                   node,
+                               const ::spacemit::framework::SpineGraph &            graph,
                                ::pir::Block *                                        block,
                                ::pir::IrContext *                                    ctx,
                                const std::unordered_map<std::string, ::pir::Value> & value_map,
@@ -1178,6 +1179,27 @@ void CheckConstantIndices(const ::pir::TensorDataContext & data, ::pir::Value in
         block->push_back(cast);
         return cast->result(0);
     };
+
+    if (pd_op_name == "pd_op.deform_conv2d") {
+        ::common::DeformConvGeometry geometry;
+        SPINE_EXPECT(onnxruntime::spacemit::ResolveDeformConv(node, graph, &geometry),
+                     "Unsupported DeformConv schema or geometry");
+        // ORT leaves DeformConv in its source layout. Convert both feature
+        // inputs locally so other consumers still see the original tensors.
+        const auto to_nhwc = [&](::pir::Value value) {
+            return emit("pd_op.transpose", {value}, {{"perm", int_array({0, 2, 3, 1})}})->result(0);
+        };
+        const int64_t channels = node.Input(1).Dim()[0];
+        const auto bias = operands.size() > 3 && operands[3] ?
+            cast_to(operands[3], ::pir::Float32Type::get(ctx)) :
+            imported->tensor_data.RegisterF32(block, {channels}, std::vector<float>(channels, 0.f));
+        auto * conv = emit("pd_op.deform_conv2d", {to_nhwc(operands[0]), operands[1], to_nhwc(operands[2]), bias},
+                           {{"kernel_size", int_array(geometry.kernel)}, {"strides", int_array(geometry.strides)},
+                            {"paddings", int_array(geometry.pads)}, {"dilations", int_array(geometry.dilations)},
+                            {"data_format", ::pir::StrAttribute::get(ctx, "NHWC")}});
+        ::pir::SetSource(*conv, node);
+        return emit("pd_op.transpose", {conv->result(0)}, {{"perm", int_array({0, 3, 1, 2})}});
+    }
 
     if (pd_op_name == "pd_op.matmul_integer") {
         SPINE_EXPECT((node.OpDomain().empty() || node.OpDomain() == ::spacemit::framework::kOnnxDomainAlias) &&

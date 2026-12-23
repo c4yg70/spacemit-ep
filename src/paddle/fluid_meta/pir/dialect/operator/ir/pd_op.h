@@ -357,6 +357,23 @@ inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     return {{"precision", Kind::kString}};
   if (op_name == "pd_op.tan")
     return {{"precision", Kind::kString}};
+  if (op_name == "pd_op.deform_conv2d")
+    return {{"kernel_size", Kind::kInt64Array},
+            {"strides", Kind::kInt64Array},
+            {"paddings", Kind::kInt64Array},
+            {"dilations", Kind::kInt64Array},
+            {"data_format", Kind::kString}};
+  if (op_name == "pd_op.deform_conv2d_mmt4d")
+    return {{"kernel_size", Kind::kInt64Array},
+            {"strides", Kind::kInt64Array},
+            {"paddings", Kind::kInt64Array},
+            {"dilations", Kind::kInt64Array},
+            {"logical_weight_shape", Kind::kInt64Array},
+            {"mb", Kind::kInt64},
+            {"nb", Kind::kInt64},
+            {"kb", Kind::kInt64},
+            {"perm_inner", Kind::kBool},
+            {"data_format", Kind::kString}};
   if (op_name == "pd_op.grid_sample")
     return {{"mode", Kind::kString},
             {"padding_mode", Kind::kString},
@@ -1008,6 +1025,7 @@ inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
       op_name == "pd_op.einsum" || op_name == "pd_op.matmul_integer" ||
       op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.lstm_recurrence" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
       op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" ||
+      op_name == "pd_op.deform_conv2d" || op_name == "pd_op.deform_conv2d_mmt4d" ||
       op_name == "pd_op.pad" || op_name == "pd_op.tile" || op_name == "pd_op.grid_sample" ||
       op_name == "pd_op.gather" || op_name == "pd_op.gather_elements" ||
       op_name == "pd_op.logical_not" || op_name == "pd_op.logical_and" || op_name == "pd_op.logical_or" ||
@@ -1216,6 +1234,8 @@ inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
   if (op_name == "pd_op.swish") return 5;
   if (op_name == "pd_op.tan") return 5;
   if (op_name == "pd_op.where") return 3;
+  if (op_name == "pd_op.deform_conv2d") return 4;
+  if (op_name == "pd_op.deform_conv2d_mmt4d") return 4;
   if (op_name == "pd_op.grid_sample") return 2;
   if (op_name == "pd_op.layer_norm") return 7;
   if (op_name == "pd_op.add") return 8;
@@ -1388,6 +1408,8 @@ PD_DEFINE_GENERIC_OP(SoftsignOp, "softsign");
 PD_DEFINE_GENERIC_OP(SwishOp, "swish");
 PD_DEFINE_GENERIC_OP(TanOp, "tan");
 PD_DEFINE_GENERIC_OP(WhereOp, "where");
+PD_DEFINE_GENERIC_OP(DeformConv2dOp, "deform_conv2d");
+PD_DEFINE_GENERIC_OP(DeformConv2dMmt4dOp, "deform_conv2d_mmt4d");
 PD_DEFINE_GENERIC_OP(GridSampleOp, "grid_sample");
 PD_DEFINE_GENERIC_OP(LayerNormOp, "layer_norm");
 PD_DEFINE_GENERIC_OP(AddOp, "add");
@@ -1553,6 +1575,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SoftsignOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwishOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::TanOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::WhereOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DeformConv2dOp)
+IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::DeformConv2dMmt4dOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::GridSampleOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::LayerNormOp)
 IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::AddOp)
@@ -1706,6 +1730,8 @@ IR_DECLARE_EXPLICIT_TYPE_ID(paddle::dialect::SwigluOp)
   X(SwishOp) \
   X(TanOp) \
   X(WhereOp) \
+  X(DeformConv2dOp) \
+  X(DeformConv2dMmt4dOp) \
   X(GridSampleOp) \
   X(LayerNormOp) \
   X(AddOp) \

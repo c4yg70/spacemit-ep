@@ -9,6 +9,7 @@
 #include "paddle/fluid_meta/pir/dialect/operator/ir/grid_sample_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/rotary_embedding_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/quantization_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
@@ -301,6 +302,13 @@ bool RunInferSymbolicShape(::pir::Operation * op, ::pir::InferSymbolicShapeConte
         for (auto input : op->operands_source()) types.push_back(input ? input.type() : ::pir::Type{});
         ValidateLayerNorm(types, op->attributes());
         SetShape(ctx, op->result(0), GetShape(ctx, op->operand_source(0)));
+        return true;
+    }
+
+    if (name == "pd_op.deform_conv2d" || name == "pd_op.deform_conv2d_mmt4d") {
+        const auto result = InferMetaForOp(name, op->operands_source(), op->attributes());
+        const auto dims = result.at(0).cast<::pir::DenseTensorType>().dims();
+        SetShape(ctx, op->result(0), {C(dims[0]), C(dims[1]), C(dims[2]), C(dims[3])});
         return true;
     }
 

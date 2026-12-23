@@ -347,6 +347,60 @@ spe_permute<sizeof(float)>(in, 0, in_stride, out, 0, out_stride,
 
 ## 扩展 NN 算子
 
+### `spe_deform_im2col_pack_2d`
+
+- 状态（Status）为 `stable`，适用于下列已注册的分块。
+- 作用域（Scope）为 `spekernel_ext`，语义分类为 nn。
+
+#### 架构（Arch）
+
+`scalar` 和 `rvv` 均实例化 `<_spe_fp16_, 16, 8>`、`<_spe_fp16_, 8, 8>`、`<float, 8, 8>`。
+`SelectSpeDeformIm2colPack2dNs` 检查类型、块型、RVV 能力和通道数。`C % KB != 0` 时选择 scalar。
+
+#### 模板参数（Template）
+
+T 是特征、偏移和打包值的存储类型。MB 是每次调用覆盖的最大输出像素数。KB 是归约轴的块宽。
+
+#### 接口（API）
+
+```cpp
+template <typename T, int MB, int KB>
+void spe_deform_im2col_pack_2d(const T * image, const T * offsets, const DeformPack2D & geometry,
+                              int64_t first_pixel, int64_t rows, T * packed_a);
+```
+
+`restricted`。单张图的两个输入均按 HWC 寻址，通道连续，首地址满足 T 的对齐。
+`x_h_bytes, x_w_bytes, offset_h_bytes, offset_w_bytes` 是各自的空间字节间距。
+输入形状为 [IH,IW,C]、[OH,OW,2·KH·KW]。first_pixel 是输出图内的线性像素序号。
+调用方保证范围有效且 0 < rows ≤ MB。输出由调用方独占，不能与输入重叠。
+容量至少为 ceil(K/KB)·MB·KB 个 T，K=KH·KW·C。核内无需另行分配暂存或传入 epilogue。
+
+#### 参考语义（ref）
+
+对位置 (oy,ox)、核点 t=ky·KW+kx，采样坐标为
+(oy·sh−pad_top+ky·dh+dy, ox·sw−pad_left+kx·dw+dx)，dy、dx 取自通道 2t、2t+1。
+越界邻点贡献零，保留有效邻点的原权重。以 FP32 双线性插值后转成 T。
+令 k=t·C+c，结果写至 A[k/KB,r,k%KB]，r 是块内行号。M 和 K 尾部清零。
+
+#### 示例（example）
+
+```cpp
+// Two FP32 pixels, 1x1 kernel, eight channels, zero displacement.
+using namespace mlir::speir::spekernel_ext;
+float x[16]{}, delta[4]{}, a[64]{};
+const DeformPack2D g{1, 2, 8, 2, 1, 1, 1, 1, 1, 1, 0, 0, 64, 32, 16, 8};
+scalar::spe_deform_im2col_pack_2d<float, 8, 8>(x, delta, g, 0, 2, a);
+```
+
+#### 性能说明与已知陷阱
+
+同一个 A 块供整个 N 维复用。只允许在全 K 末尾补零，不能在每个核点的通道末尾单独补齐。
+偏移值单位为像素，负坐标使用 floor。FP16 存储会在矩阵乘前发生舍入。
+
+#### 证据
+
+已核对声明、显式实例、选择器和 Default 调用方。单元测试覆盖带行距的输入、边界采样、尾部和输出保护区。
+
 ### `spe_im2col_2d_nc`
 
 - 状态（Status）：已列出的 RVV 几何/dtype 组合为 `stable`

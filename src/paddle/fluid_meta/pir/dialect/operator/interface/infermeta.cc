@@ -7,6 +7,7 @@
 // wrapper that writes those types back via Value::set_type.
 
 #include "core/spine_exception.h"
+#include "paddle/common/deform_conv_geometry.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/layer_norm_utils.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/normalization_utils.h"
@@ -267,6 +268,42 @@ std::vector<::pir::Type> InferMetaForOp(const std::string &               name,
         const auto dims = ValidateLayerNorm(types, attrs);
         return {::pir::DenseTensorType::get(ctx, types[0].cast<::pir::DenseTensorType>().dtype(),
                                            ::common::make_ddim(dims))};
+    }
+
+    if (name == "pd_op.deform_conv2d" || name == "pd_op.deform_conv2d_mmt4d") {
+        if (inputs.size() != 4 || StrAttr(attrs, "data_format") != "NHWC")
+            throw std::invalid_argument("DeformConv requires four operands and NHWC");
+        const auto tensor = [&](size_t index) {
+            const auto v = inputs[index];
+            if (!v || !v.type().isa<::pir::DenseTensorType>())
+                throw std::invalid_argument("DeformConv requires dense tensors");
+            return v.type().cast<::pir::DenseTensorType>();
+        };
+        const auto x = tensor(0), w = tensor(1), offset = tensor(2), bias = tensor(3);
+        if ((!x.dtype().isa<::pir::Float16Type>() && !x.dtype().isa<::pir::Float32Type>()) ||
+            w.dtype() != x.dtype() || offset.dtype() != x.dtype() || !bias.dtype().isa<::pir::Float32Type>() ||
+            bias.dims().size() != 1)
+            throw std::invalid_argument("DeformConv requires matching floats and a prepared FP32 bias vector");
+        const ::common::DeformConvGeometry geometry{IntArrayAttr(attrs, "kernel_size"), IntArrayAttr(attrs, "strides"),
+                                                     IntArrayAttr(attrs, "paddings"), IntArrayAttr(attrs, "dilations")};
+        const auto channels = bias.dims()[0];
+        auto dims = geometry.Output(::common::vectorize(x.dims()), ::common::vectorize(offset.dims()), channels, true);
+        if (dims.empty()) throw std::invalid_argument("invalid DeformConv geometry");
+        const auto ic = x.dims()[3];
+        std::vector<int64_t> expected{channels, ic, geometry.kernel[0], geometry.kernel[1]};
+        if (name == "pd_op.deform_conv2d_mmt4d") {
+            if (IntArrayAttr(attrs, "logical_weight_shape") != expected)
+                throw std::invalid_argument("DeformConv activation and logical weight disagree");
+            const auto nb = IntAttr(attrs, "nb"), kb = IntAttr(attrs, "kb");
+            if (nb <= 0 || kb <= 0 || IntAttr(attrs, "mb") <= 0)
+                throw std::invalid_argument("invalid DeformConv block size");
+            const auto k = ic * geometry.kernel[0] * geometry.kernel[1];
+            expected = {1, (channels - 1) / nb + 1, (k - 1) / kb + 1, nb, kb};
+            if (BoolAttr(attrs, "perm_inner")) std::swap(expected[3], expected[4]);
+        }
+        if (::common::vectorize(w.dims()) != expected)
+            throw std::invalid_argument("invalid DeformConv weight layout");
+        return {::pir::DenseTensorType::get(ctx, x.dtype(), ::common::make_ddim(dims))};
     }
 
     if (name == "pd_op.grid_sample" || name == "pd_op.rotary_embedding") {
