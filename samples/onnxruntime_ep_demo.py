@@ -64,7 +64,7 @@ def run_demo(args):
     import onnxruntime as ort
     import onnxruntime_ep_spacemit
 
-    options = ort.SessionOptions()
+    options = onnxruntime_ep_spacemit.init_default_session_config()
     options.intra_op_num_threads = args.intra_threads
     options.log_severity_level = args.log_level
     if args.profile_prefix:
@@ -78,7 +78,6 @@ def run_demo(args):
     devices = [device for device in ort.get_ep_devices() if device.ep_name == onnxruntime_ep_spacemit.get_ep_name()]
     if not devices:
         raise RuntimeError("SpacemiT EP reported no usable device")
-    options.add_session_config_entry("optimization.disable_specified_optimizers", "WeightBiasQuantization")
     options.add_provider_for_devices(devices[:1], args.attrs)
 
     print(f"run demo [{args.name}]")

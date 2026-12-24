@@ -137,14 +137,17 @@ bundle 格式，运行时不加载）。
 
 ## ORT SessionOptions
 
-C++ 帮助函数 `AppendSpacemiTEpToSessionOptions` 对缺省设置填入
+C++ 帮助函数 `AppendSpacemiTEpToSessionOptions` 和 Python 帮助函数
+`onnxruntime_ep_spacemit.init_default_session_config` 对缺省设置填入
 `session.qdqisint8allowed=1`、`session.intra_op.allow_spinning=0` 和
-`session.inter_op.allow_spinning=0`。上述三项保留用户的显式设置。
+`session.inter_op.allow_spinning=0`。Python 帮助函数还会在 ORT 线程数未设置（为 `0`）时将
+`intra_op_num_threads` 与 `inter_op_num_threads` 缺省设为 `1`。上述配置均保留用户的显式设置，
+调用方也可以在 `init_default_session_config` 返回后再自行修改。
 
 ORT 在分区前可能用 `WeightBiasQuantization` 为 Conv、ConvTranspose 或 Gemm 的浮点常量插入量化。
 例如已有 INT8 权重时，浮点 bias 会先除以输入尺度与权重尺度的乘积，再舍入并转换为 INT32。
 这个过程会改变部分数值，越界时还可能丢失有效的偏置。SpacemiT 在编译时自行准备偏置。
-C++ 帮助函数、选择 SpacemiT 的 `onnx_test_runner` 和视觉会话在未设置
+C++ 帮助函数、Python `init_default_session_config`、选择 SpacemiT 的 `onnx_test_runner` 和视觉会话在未设置
 `optimization.disable_specified_optimizers` 时，默认填入 `WeightBiasQuantization`。
 调用方已设置该键时，整个值原样保留，包括显式空值。需要同时禁用其他优化器时，
 请将所有名称放入同一列表，例如 `ConstantSharing;WeightBiasQuantization`。
@@ -152,7 +155,8 @@ EPC 编译驱动直接禁用该变换。模型自带的 INT32 bias 和显式 Deq
 
 直接使用 ORT 注册插件时，请在创建 Session 前设置该项。它作用于整个会话，包含可能回退到 CPU 的节点。
 `session.qdqisint8allowed` 单独控制 INT8 QDQ，不能代替这项配置。
-[SDK 帮助函数](../include/onnxruntime_ep_spacemit_env.h.in)
+[C++ SDK 帮助函数](../include/onnxruntime_ep_spacemit_env.h.in) ·
+[Python 帮助函数](../python/onnxruntime_ep_spacemit/__init__.py)
 
 ### C++
 
@@ -184,17 +188,17 @@ devices = [d for d in ort.get_ep_devices() if d.ep_name == onnxruntime_ep_spacem
 if not devices:
     raise RuntimeError("SpacemiT EP reported no usable device")
 
-options = ort.SessionOptions()
-options.add_session_config_entry("session.qdqisint8allowed", "1")
-options.add_session_config_entry("optimization.disable_specified_optimizers", "WeightBiasQuantization")
-options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+options = onnxruntime_ep_spacemit.init_default_session_config()
 options.add_provider_for_devices(devices[:1], {
     "SPACEMIT_EP_IMPL_BACKEND": "tile_compiler",
     "SPACEMIT_EP_INTRA_THREAD_NUM": "4",
 })
 session = ort.InferenceSession("model.onnx", sess_options=options)
 ```
+
+`init_default_session_config(session_options=None)` 支持无参新建或传入已有 `ort.SessionOptions`
+就地补齐并返回同一对象；已显式设置的 config entry（含空字符串）及非零 `intra_op_num_threads` /
+`inter_op_num_threads` 均原样保留，返回后也可继续调整任意字段。该函数不会隐式注册 EP 库或挂载设备。
 
 ## 构建选项
 
