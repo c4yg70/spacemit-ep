@@ -146,6 +146,37 @@ for required_so in "libspacemit_core.so.${CORE_MAJOR}" libonnxruntime.so.1 libsp
     fi
 done
 
+# Strip ELF test binaries and shared libraries (matching release-package-spacemit-ort.sh)
+# to keep cross-border CI artifact transfers compact.
+STRIP_CMD="${STRIP:-}"
+if [[ -z "$STRIP_CMD" ]]; then
+    if [[ "$PLATFORM" == "x86_64" || "$(uname -m)" == "riscv64" ]]; then
+        STRIP_CMD="strip"
+    elif [[ -n "${RISCV_ROOT_PATH:-}" && -x "${RISCV_ROOT_PATH}/bin/riscv64-unknown-linux-gnu-strip" ]]; then
+        STRIP_CMD="${RISCV_ROOT_PATH}/bin/riscv64-unknown-linux-gnu-strip"
+    elif [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
+        CACHED_GCC="$(grep -Eo '/[^[:space:]]+/riscv64-unknown-linux-gnu-gcc' "$BUILD_DIR/CMakeCache.txt" | head -n 1 || true)"
+        if [[ -n "$CACHED_GCC" && -x "$(dirname "$CACHED_GCC")/riscv64-unknown-linux-gnu-strip" ]]; then
+            STRIP_CMD="$(dirname "$CACHED_GCC")/riscv64-unknown-linux-gnu-strip"
+        fi
+    fi
+fi
+if [[ -z "$STRIP_CMD" ]] && command -v riscv64-unknown-linux-gnu-strip > /dev/null 2>&1; then
+    STRIP_CMD="riscv64-unknown-linux-gnu-strip"
+fi
+if [[ -z "$STRIP_CMD" ]] || ! command -v "$STRIP_CMD" > /dev/null 2>&1; then
+    echo "ERROR: could not locate strip tool for $PLATFORM (set STRIP or RISCV_ROOT_PATH)" >&2
+    exit 1
+fi
+
+while IFS= read -r -d '' elf_file; do
+    chmod u+w "$elf_file"
+    "$STRIP_CMD" "$elf_file"
+done < <(
+    find "$STAGING/bin" -maxdepth 1 -type f -print0
+    find "$STAGING/lib" -maxdepth 1 -type f -name '*.so*' -print0
+)
+
 cp -a "$SCRIPT_DIR/check_gtest_results.py" "$STAGING/scripts/"
 cp -a "$SCRIPT_DIR/run_unit_tests.sh" "$STAGING/scripts/"
 chmod +x "$STAGING/scripts/run_unit_tests.sh"
@@ -164,9 +195,18 @@ EOF
     sha256sum "${HASH_FILES[@]}" > SHA256SUMS.txt
 )
 
-ARCHIVE_NAME="unit-tests-${PLATFORM}.tar.gz"
+ARCHIVE_NAME="unit-tests-${PLATFORM}.tar.xz"
 ARCHIVE_PATH="$OUTPUT_DIR/$ARCHIVE_NAME"
-tar -czf "$ARCHIVE_PATH" -C "$STAGING" .
+# Place the large statically-linked test binaries adjacent in the tar stream and
+# compress with a 64 MiB LZMA2 dictionary for cross-binary deduplication.
+tar -C "$STAGING" -cf - \
+    bin/spacemit_ep_test_backend_default \
+    bin/spacemit_ep_test_framework \
+    bin/spacemit_ep_test_optimizer \
+    bin/spacemit_ep_test_spine_kernel_ext \
+    bin/spacemit_ep_test_contrib_ops \
+    lib scripts manifest.txt SHA256SUMS.txt \
+    | xz -6 --lzma2=dict=64MiB -T1 > "$ARCHIVE_PATH"
 (
     cd "$OUTPUT_DIR"
     sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256"

@@ -71,8 +71,8 @@ jobs:
         with:
           name: unit-tests-${{ matrix.platform }}
           path: |
-            ${{ runner.temp }}/unit-test-pkg/unit-tests-${{ matrix.platform }}.tar.gz
-            ${{ runner.temp }}/unit-test-pkg/unit-tests-${{ matrix.platform }}.tar.gz.sha256
+            ${{ runner.temp }}/unit-test-pkg/unit-tests-${{ matrix.platform }}.tar.xz
+            ${{ runner.temp }}/unit-test-pkg/unit-tests-${{ matrix.platform }}.tar.xz.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -106,9 +106,9 @@ jobs:
           fi
           echo "Selected unit test tier: $tier"
 
-          (cd pkg && sha256sum --check unit-tests-x86_64.tar.gz.sha256)
+          (cd pkg && sha256sum --check unit-tests-x86_64.tar.xz.sha256)
           mkdir -p bundle results/x86_64 results/x86_64-k1
-          tar -xzf pkg/unit-tests-x86_64.tar.gz -C bundle
+          tar -xJf pkg/unit-tests-x86_64.tar.xz -C bundle
 
           bash bundle/scripts/run_unit_tests.sh "$PWD/bundle" "$tier" "$PWD/results/x86_64"
           SPERT_BACKEND=spacemit-k1 bash bundle/scripts/run_unit_tests.sh \
@@ -127,7 +127,7 @@ jobs:
     name: Unit Tests (K3 riscv64)
     needs: build
     runs-on: [self-hosted, linux, riscv64, spacemit-k3]
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       actions: read
     steps:
@@ -184,49 +184,273 @@ jobs:
             printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' \
               "$GH_TOKEN" > "$curl_cfg"
           )
+          unset GH_TOKEN
 
           # Download the unit-test artifact via GitHub REST API without requiring
           # Node.js / JavaScript actions on the riscv64 self-hosted runner.
-          artifact_id=""
-          for attempt in 1 2 3; do
-            artifact_json="$(curl --fail --silent --show-error --retry 3 --retry-all-errors \
-              --proto =https --connect-timeout 30 --max-time 60 \
-              --config "$curl_cfg" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=${ARTIFACT_NAME}&per_page=100")"
-            artifact_id="$(python3 -c 'import json, sys; arts = [a for a in json.load(sys.stdin).get("artifacts", []) if not a.get("expired")]; print(max(arts, key=lambda a: a["id"])["id"] if arts else "")' <<< "$artifact_json")"
-            if [[ -n "$artifact_id" ]]; then
-              break
-            fi
-            echo "Artifact $ARTIFACT_NAME not yet visible (attempt $attempt/3); waiting..."
-            sleep 5
-          done
-          if [[ -z "$artifact_id" ]]; then
-            echo "ERROR: could not find artifact $ARTIFACT_NAME for run $GITHUB_RUN_ID" >&2
-            exit 1
-          fi
+          # Uses parallel 1 MiB HTTP Range chunks and automatically refreshes the
+          # short-lived (~10 min) signed blob URL before expiry or on HTTP 403.
+          CURL_CFG="$curl_cfg" DEST_ZIP="$workdir/artifact.zip" python3 - <<'PY'
+          import concurrent.futures
+          import json
+          import os
+          import subprocess
+          import sys
+          import threading
+          import time
+          from pathlib import Path
 
-          # Two-step redirect: never forward Authorization header to the signed blob URL.
-          redirect_info="$(curl --silent --show-error --retry 3 --retry-all-errors \
-            --proto =https --connect-timeout 30 --max-time 60 \
-            --config "$curl_cfg" \
-            --output /dev/null --write-out '%{http_code}\n%{redirect_url}\n' \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip")"
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          artifact_name = os.environ["ARTIFACT_NAME"]
+          curl_cfg = os.environ["CURL_CFG"]
+          dest_zip = Path(os.environ["DEST_ZIP"])
+          chunk_dir = dest_zip.parent / "chunks"
+          chunk_dir.mkdir(parents=True, exist_ok=True)
+
+          def run_curl(args):
+              return subprocess.run(
+                  ["curl", *args],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+              )
+
+          artifact_id = ""
+          for attempt in range(1, 6):
+              res = run_curl([
+                  "--fail", "--silent", "--show-error", "--http1.1",
+                  "--retry", "5", "--retry-all-errors",
+                  "--proto", "=https", "--connect-timeout", "30", "--max-time", "60",
+                  "--config", curl_cfg,
+                  f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?name={artifact_name}&per_page=100",
+              ])
+              if res.returncode != 0:
+                  print(
+                      f"Artifact list query failed (attempt {attempt}/5): {res.stderr.strip()}",
+                      file=sys.stderr,
+                      flush=True,
+                  )
+                  time.sleep(5)
+                  continue
+              arts = [
+                  a for a in json.loads(res.stdout).get("artifacts", [])
+                  if not a.get("expired")
+              ]
+              if arts:
+                  artifact_id = str(max(arts, key=lambda a: a["id"])["id"])
+                  break
+              print(f"Artifact {artifact_name} not yet visible (attempt {attempt}/5); waiting...", flush=True)
+              time.sleep(5)
+
+          if not artifact_id:
+              raise SystemExit(f"ERROR: could not find artifact {artifact_name} for run {run_id}")
+
+          url_lock = threading.Lock()
+          url_state = {"url": "", "fetched_at": 0.0}
+          URL_SOFT_TTL = 420.0  # Refresh proactively before the ~10 min SAS expiry.
+
+          def get_signed_url(force=False, stale_url=None):
+              with url_lock:
+                  now = time.monotonic()
+                  if (
+                      not force
+                      and url_state["url"]
+                      and (now - url_state["fetched_at"]) < URL_SOFT_TTL
+                  ):
+                      return url_state["url"]
+                  if (
+                      force
+                      and stale_url is not None
+                      and url_state["url"]
+                      and url_state["url"] != stale_url
+                      and (now - url_state["fetched_at"]) < URL_SOFT_TTL
+                  ):
+                      return url_state["url"]
+                  res = run_curl([
+                      "--silent", "--show-error", "--http1.1",
+                      "--retry", "5", "--retry-all-errors",
+                      "--proto", "=https", "--connect-timeout", "30", "--max-time", "60",
+                      "--config", curl_cfg,
+                      "--output", "/dev/null",
+                      "--write-out", "%{http_code}\n%{redirect_url}\n",
+                      f"https://api.github.com/repos/{repo}/actions/artifacts/{artifact_id}/zip",
+                  ])
+                  if res.returncode != 0:
+                      raise RuntimeError(f"Failed to resolve artifact redirect: {res.stderr.strip()}")
+                  lines = res.stdout.splitlines()
+                  http_code = lines[0].strip() if len(lines) >= 1 else ""
+                  redirect_url = lines[1].strip() if len(lines) >= 2 else ""
+                  if http_code != "302" or not redirect_url.startswith("https://"):
+                      raise RuntimeError(
+                          f"Expected 302 HTTPS redirect for artifact {artifact_id}, got HTTP {http_code}"
+                      )
+                  url_state["url"] = redirect_url
+                  url_state["fetched_at"] = time.monotonic()
+                  return redirect_url
+
+          signed_url = get_signed_url(force=True)
+          head = run_curl([
+              "--fail", "--silent", "--show-error", "--http1.1",
+              "--retry", "3", "--retry-all-errors",
+              "--proto", "=https", "--connect-timeout", "30", "--max-time", "60",
+              "--head", signed_url,
+          ])
+          if head.returncode != 0:
+              raise SystemExit(f"ERROR: HEAD probe failed: {head.stderr.strip()}")
+
+          content_length = 0
+          accept_ranges = ""
+          for line in head.stdout.splitlines():
+              if ":" not in line:
+                  continue
+              k, v = line.split(":", 1)
+              kl = k.strip().lower()
+              if kl == "content-length":
+                  content_length = int(v.strip())
+              elif kl == "accept-ranges":
+                  accept_ranges = v.strip().lower()
+
+          if content_length <= 0:
+              raise SystemExit(f"ERROR: invalid Content-Length from artifact HEAD: {content_length}")
+
+          print(
+              f"Artifact {artifact_name} (id={artifact_id}): {content_length} bytes "
+              f"({content_length / (1024 * 1024):.1f} MiB), Accept-Ranges={accept_ranges or 'none'}",
+              flush=True,
+          )
+
+          CHUNK_SIZE = 1024 * 1024  # 1 MiB
+          WORKERS = 4
+          t_start = time.monotonic()
+
+          if accept_ranges == "bytes" and content_length > CHUNK_SIZE:
+              chunks = []
+              offset = 0
+              idx = 0
+              while offset < content_length:
+                  end = min(offset + CHUNK_SIZE - 1, content_length - 1)
+                  chunks.append((idx, offset, end))
+                  offset = end + 1
+                  idx += 1
+
+              progress_lock = threading.Lock()
+              done_bytes = [0]
+              done_chunks = [0]
+              total_chunks = len(chunks)
+
+              def fetch_chunk(item):
+                  i, start, end = item
+                  expected = end - start + 1
+                  part_path = chunk_dir / f"chunk_{i:05d}.part"
+                  tmp_path = chunk_dir / f"chunk_{i:05d}.tmp"
+                  force_refresh = False
+                  last_url = None
+                  last_err = ""
+                  for attempt in range(1, 11):
+                      cur_url = get_signed_url(force=force_refresh, stale_url=last_url)
+                      force_refresh = False
+                      last_url = cur_url
+                      tmp_path.unlink(missing_ok=True)
+                      res = run_curl([
+                          "--silent", "--show-error", "--http1.1",
+                          "--proto", "=https",
+                          "--connect-timeout", "30",
+                          "--speed-limit", "512", "--speed-time", "60",
+                          "--max-time", "300",
+                          "--range", f"{start}-{end}",
+                          "--write-out", "%{http_code}",
+                          "--output", str(tmp_path),
+                          cur_url,
+                      ])
+                      http_code = res.stdout.strip()
+                      actual = tmp_path.stat().st_size if tmp_path.exists() else 0
+                      if res.returncode == 0 and http_code == "206" and actual == expected:
+                          tmp_path.replace(part_path)
+                          with progress_lock:
+                              done_bytes[0] += actual
+                              done_chunks[0] += 1
+                              elapsed = max(time.monotonic() - t_start, 1e-3)
+                              rate_kib = done_bytes[0] / elapsed / 1024.0
+                              if done_chunks[0] == total_chunks or done_chunks[0] % 4 == 0:
+                                  print(
+                                      f"Downloaded {done_chunks[0]}/{total_chunks} chunks "
+                                      f"({done_bytes[0] / (1024 * 1024):.1f}/{content_length / (1024 * 1024):.1f} MiB, "
+                                      f"avg {rate_kib:.1f} KiB/s)",
+                                      flush=True,
+                                  )
+                          return part_path
+                      tmp_path.unlink(missing_ok=True)
+                      last_err = f"rc={res.returncode} http={http_code} bytes={actual}/{expected} {res.stderr.strip()}"
+                      if http_code == "403":
+                          force_refresh = True
+                          print(f"Chunk {i} got HTTP 403 (SAS expired); refreshing URL (attempt {attempt}/10)", flush=True)
+                      else:
+                          print(f"Chunk {i} retry {attempt}/10: {last_err}", file=sys.stderr, flush=True)
+                      time.sleep(min(2 * attempt, 15))
+                  raise RuntimeError(f"Chunk {i} ({start}-{end}) failed after 10 attempts: {last_err}")
+
+              with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
+                  futs = [ex.submit(fetch_chunk, c) for c in chunks]
+                  parts = [f.result() for f in futs]
+
+              with dest_zip.open("wb") as out_f:
+                  for p in parts:
+                      with p.open("rb") as in_f:
+                          out_f.write(in_f.read())
+                      p.unlink(missing_ok=True)
+          else:
+              force_refresh = False
+              last_url = None
+              for attempt in range(1, 11):
+                  cur_url = get_signed_url(force=force_refresh, stale_url=last_url)
+                  force_refresh = False
+                  last_url = cur_url
+                  prev_size = dest_zip.stat().st_size if dest_zip.exists() else 0
+                  res = run_curl([
+                      "--silent", "--show-error", "--http1.1",
+                      "--proto", "=https",
+                      "--connect-timeout", "30",
+                      "--speed-limit", "512", "--speed-time", "60",
+                      "--max-time", "300",
+                      "--continue-at", "-",
+                      "--write-out", "%{http_code}",
+                      "--output", str(dest_zip),
+                      cur_url,
+                  ])
+                  http_code = res.stdout.strip()
+                  if http_code not in ("200", "206") and dest_zip.exists():
+                      with dest_zip.open("r+b") as f:
+                          f.truncate(prev_size)
+                  actual = dest_zip.stat().st_size if dest_zip.exists() else 0
+                  if res.returncode == 0 and http_code in ("200", "206") and actual == content_length:
+                      break
+                  if http_code == "403":
+                      force_refresh = True
+                  print(
+                      f"Download attempt {attempt}/10 incomplete "
+                      f"(rc={res.returncode}, http={http_code}, {actual}/{content_length})",
+                      file=sys.stderr,
+                      flush=True,
+                  )
+                  time.sleep(min(2 * attempt, 15))
+
+          actual_total = dest_zip.stat().st_size if dest_zip.exists() else 0
+          if actual_total != content_length:
+              raise SystemExit(f"ERROR: downloaded size mismatch: got {actual_total}, expected {content_length}")
+
+          elapsed = max(time.monotonic() - t_start, 1e-3)
+          print(
+              f"Artifact download complete: {actual_total} bytes in {elapsed:.1f}s "
+              f"({actual_total / elapsed / 1024.0:.1f} KiB/s)",
+              flush=True,
+          )
+          PY
           rm -f "$curl_cfg"
-          unset GH_TOKEN
 
-          http_code="$(sed -n '1p' <<< "$redirect_info")"
-          download_url="$(sed -n '2p' <<< "$redirect_info")"
-          if [[ "$http_code" != "302" || "$download_url" != https://* ]]; then
-            echo "ERROR: expected 302 HTTPS redirect for artifact $artifact_id, got HTTP $http_code" >&2
-            exit 1
-          fi
-
-          curl --fail --silent --show-error --retry 3 --retry-all-errors \
-            --proto =https --connect-timeout 30 --max-time 300 \
-            --output "$workdir/artifact.zip" "$download_url"
           python3 -m zipfile -e "$workdir/artifact.zip" "$workdir/pkg"
-          (cd "$workdir/pkg" && sha256sum --check unit-tests-riscv64.tar.gz.sha256)
-          tar -xzf "$workdir/pkg/unit-tests-riscv64.tar.gz" -C "$workdir/bundle"
+          (cd "$workdir/pkg" && sha256sum --check unit-tests-riscv64.tar.xz.sha256)
+          tar -xJf "$workdir/pkg/unit-tests-riscv64.tar.xz" -C "$workdir/bundle"
 
           bash "$workdir/bundle/scripts/run_unit_tests.sh" \
             --verify-k3 "$workdir/bundle" "$tier" "$workdir/results"
