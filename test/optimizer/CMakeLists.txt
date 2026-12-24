@@ -4,8 +4,12 @@
 set(TARGET_OPTIMIZER_TEST_NAME spacemit_ep_test_optimizer)
 
 spine_add_executable(
-  ${TARGET_OPTIMIZER_TEST_NAME} conv_matmul_specialization_test.cc
-  qdq_fusion_test.cc pattern_fusion_test.cc canonicalization_test.cc
+  ${TARGET_OPTIMIZER_TEST_NAME}
+  conv_matmul_specialization_test.cc
+  kernel_abi_test.cc
+  qdq_fusion_test.cc
+  pattern_fusion_test.cc
+  canonicalization_test.cc
   symbolic_shape_test.cc)
 
 target_include_directories(
