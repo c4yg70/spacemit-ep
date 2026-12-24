@@ -94,7 +94,8 @@ AttentionFusion 及其缩放因子吸收完成后，ScalarGatherToSlice 只改�
 对于秩为零的索引，导入器设置 `index_is_scalar`，并保留空的 PIR 形状。已有 PIR 也可显式标记用作标量载体的 `[1]` 张量。
 标记为 false 或缺失时，保留操作数的索引形状。这项元数据仅作用于当前算子，不会改变其他使用方所见的初始化器张量类型。静态和符号形状推导采用相同的标量标记与轴检查。
 通用构建器将形状推导交给静态 InferMeta，使用静态整数轴属性，无需第三个张量操作数。
-修改算子定义时，先更新 `ops.yaml` 和 `gen_generic_op.py`，再重新生成 `pd_op.h`。
+修改算子定义时，更新 `ops.yaml` 后运行 `gen_generic_op.py` 重新生成 `pd_op.h`。
+Gather 的构图策略和两种推断函数在[推断规则表](../../src/paddle/fluid_meta/pir/dialect/operator/interface/infer_rule.cc)中登记。
 
 后端通过显式的输出轴 SPMD 映射和支持步幅的 Gather kernel 保持这一逻辑秩约定。
 具体定义和限制见[原生 Gather](op_strategy.md#native-constant-gather-import)。

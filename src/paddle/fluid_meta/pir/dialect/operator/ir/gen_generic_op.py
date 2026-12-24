@@ -212,7 +212,7 @@ PD_OP_H_TEMPLATE = r"""// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. A
 #include "paddle/pir/include/core/ir_context.h"
 #include "paddle/pir/include/core/op_base.h"
 #include "paddle/pir/include/dialect/shape/interface/infer_symbolic_shape/infer_symbolic_shape.h"
-#include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infer_rule.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/axis_role.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.h"
 #include "paddle/common/layout.h"
@@ -522,9 +522,10 @@ inline std::optional<int64_t> GetPdScalarIntegerInput(
   return value.data().to<int64_t>();
 }
 
-inline ::pir::Type InferPdOutputType(
-    const ::pir::OperationArgument& argument) {
-  const auto op_name = GetPdOpName(argument);
+inline ::pir::Type InferPdOutputTypeImpl(
+    const ::pir::OperationArgument& argument,
+    const std::string& op_name,
+    const OpInferRule* rule) {
   ::pir::Type source_type = argument.inputs.empty()
                                 ? ::pir::Type()
                                 : argument.inputs.front().type();
@@ -564,9 +565,7 @@ inline ::pir::Type InferPdOutputType(
     if (parameter) dtype = op_name == "pd_op.dequantize_linear" ?
         DequantizeResultDtype(argument.attributes, parameter.dtype()) : parameter.dtype();
   }
-  if (op_name == "pd_op.reshape" || op_name == "pd_op.flatten" ||
-      op_name == "pd_op.squeeze" || op_name == "pd_op.unsqueeze" ||
-      op_name == "pd_op.assign") {
+  if (rule && rule->build_policy == BuildPolicy::kViewMeta) {
     auto attributes = argument.attributes;
     const auto parameter = GetPdIntegerInput(argument, 1);
     if (parameter && op_name != "pd_op.flatten" && op_name != "pd_op.assign") {
@@ -576,7 +575,7 @@ inline ::pir::Type InferPdOutputType(
       attributes[op_name == "pd_op.reshape" ? "shape" : "axis"] =
           ::pir::ArrayAttribute::get(ctx, elements);
     }
-    const auto inferred = InferMetaForOp(op_name, argument.inputs, attributes);
+    const auto inferred = rule->meta(op_name, argument.inputs, attributes, nullptr);
     if (!inferred.empty()) return inferred.front();
   }
   if (const auto iterator = argument.attributes.find("shape");
@@ -686,6 +685,12 @@ inline ::pir::Type InferPdOutputType(
                                      offset);
 }
 
+inline ::pir::Type InferPdOutputType(
+    const ::pir::OperationArgument& argument) {
+  const auto op_name = GetPdOpName(argument);
+  return InferPdOutputTypeImpl(argument, op_name, FindOpInferRule(op_name));
+}
+
 inline void AddPdDefaultAttributes(::pir::Builder& builder,
                                    ::pir::OperationArgument& argument) {
   const auto op_name = GetPdOpName(argument);
@@ -759,29 +764,16 @@ inline void AddPdDefaultAttributes(::pir::Builder& builder,
 inline void AddPdOutputTypes(::pir::OperationArgument& argument) {
   if (!argument.output_types.empty()) return;
   const auto op_name = GetPdOpName(argument);
-  if (op_name == "pd_op.assign_value" ||
-      op_name == "pd_op.conv1d" || op_name == "pd_op.conv2d" || op_name == "pd_op.conv2d_expand" || op_name == "pd_op.conv3d" ||
-      op_name == "pd_op.attention" || op_name == "pd_op.swin_attention" ||
-      op_name == "pd_op.einsum" || op_name == "pd_op.matmul_integer" ||
-      op_name == "pd_op.dynamic_quantize_linear" || op_name == "pd_op.lstm_recurrence" || op_name == "pd_op.argmax" || op_name == "pd_op.argmin" ||
-      op_name == "pd_op.mean" || op_name == "pd_op.sum" || op_name == "pd_op.max" || op_name == "pd_op.reduce_l2" ||
-      op_name == "pd_op.deform_conv2d" || op_name == "pd_op.deform_conv2d_mmt4d" ||
-      op_name == "pd_op.pad" || op_name == "pd_op.tile" || op_name == "pd_op.grid_sample" ||
-      op_name == "pd_op.gather" || op_name == "pd_op.gather_elements" ||
-      op_name == "pd_op.logical_not" || op_name == "pd_op.logical_and" || op_name == "pd_op.logical_or" ||
-      op_name == "pd_op.logical_xor" || op_name == "pd_op.bitwise_not" || op_name == "pd_op.bitwise_and" ||
-      op_name == "pd_op.bitwise_or" || op_name == "pd_op.bitwise_xor" ||
-      op_name == "pd_op.yolo_decode" || (op_name == "pd_op.conv1d_transpose" || op_name == "pd_op.conv2d_transpose" || op_name == "pd_op.conv3d_transpose") || op_name == "pd_op.add" ||
-      op_name == "pd_op.subtract" || op_name == "pd_op.multiply" ||
-      op_name == "pd_op.divide" || op_name == "pd_op.pow" || op_name == "pd_op.prelu" ||
-      op_name == "pd_op.geglu" || op_name == "pd_op.swiglu") {
-    const auto types = InferMetaForOp(op_name, argument.inputs, argument.attributes);
+  // Handwritten ops using BuildPdOperation may have no name-based rule.
+  const auto* rule = FindOpInferRule(op_name);
+  if (rule && rule->build_policy == BuildPolicy::kMetaFirst) {
+    const auto types = rule->meta(op_name, argument.inputs, argument.attributes, nullptr);
     if (!types.empty()) {
       argument.AddOutputs(types);
       return;
     }
   }
-  const auto output_type = InferPdOutputType(argument);
+  const auto output_type = InferPdOutputTypeImpl(argument, op_name, rule);
   if (op_name == "pd_op.split") {
     std::size_t result_count = 1;
     const auto iterator = argument.attributes.find("sections");

@@ -9,8 +9,10 @@
 #include "optimizer_test_utils.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/group_merge/simplify_dim_expr_pass.h"
 #include "paddle/cinn/ir/ir.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infer_rule.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_precision_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/remove_redundant_transpose_pass.h"
@@ -100,6 +102,113 @@ struct ShapeProgram {
 
 }  // namespace
 
+TEST(OptimizerInferRule, EveryGeneratedOpHasAnExplicitRule) {
+    namespace pd = paddle::dialect;
+#define PD_OP_NAME(Op) pd::Op::name(),
+    const char * names[] = { SPACEMIT_PD_OP_LIST(PD_OP_NAME) };
+#undef PD_OP_NAME
+    for (const auto * name : names) {
+        SCOPED_TRACE(name);
+        const auto * rule = pd::FindOpInferRule(name);
+        ASSERT_NE(rule, nullptr);
+        if (rule->build_policy != pd::BuildPolicy::kGeneric) {
+            EXPECT_NE(rule->meta, nullptr);
+        }
+    }
+    EXPECT_EQ(pd::FindOpInferRule("pd_op.unknown"), nullptr);
+}
+
+TEST(OptimizerInferRule, BuildPolicyIsIndependentOfTheInferenceFamily) {
+    namespace pd = paddle::dialect;
+    ShapeProgram p;
+    const auto   x     = p.Input({ 2, 1 });
+    const auto   y     = p.Input({ 1, 3 });
+    const auto   add   = p.builder.Build<pd::AddOp>(x, y);
+    const auto   mod   = p.builder.Build<pd::ModOp>(x, y);
+    const auto   equal = p.builder.Build<pd::EqualOp>(x, y);
+
+    // Inspect the builder's result before a shape pass can refine it.
+    EXPECT_EQ(pir::ValueDims(add.out()), (ShapeProgram::Dims{ 2, 3 }));
+    EXPECT_EQ(pir::ValueDims(mod.out()), (ShapeProgram::Dims{ 2, 1 }));
+    EXPECT_EQ(pir::ValueDims(equal.out()), (ShapeProgram::Dims{ 2, 1 }));
+    pir::InferSymbolicShapeContext sym;
+    for (auto * op : { add.operation(), mod.operation(), equal.operation() }) {
+        SCOPED_TRACE(op->name());
+        const auto types = pd::InferMetaForOp(op->name(), op->operands_source(), op->attributes());
+        ASSERT_EQ(types.size(), 1U);
+        const auto type = types.front().cast<pir::DenseTensorType>();
+        EXPECT_EQ(common::vectorize(type.dims()), (ShapeProgram::Dims{ 2, 3 }));
+        EXPECT_EQ(type.dtype().isa<pir::BoolType>(), op == equal.operation());
+        ASSERT_TRUE(pd::RunInferSymbolicShape(op, &sym));
+        EXPECT_EQ(sym.GetShapeOrDataForValue(op->result(0)).shape(), (std::vector<symbol::DimExpr>{ 2, 3 }));
+    }
+    const pir::Type declared = pir::MakeTensorType(p.ctx, p.builder.float32_type(), { -1, 3 });
+    EXPECT_EQ(p.builder.Build<pd::AddOp>(x, y, declared).out().type(), declared);
+    EXPECT_TRUE(pd::InferMetaForOp("pd_op.add", { x }, {}).empty());
+    EXPECT_EQ(p.builder.Build<pd::AddOp>(x).out().type(), x.type());
+
+    const auto quant = p.builder.Build<pd::DynamicQuantizeLinearOp>(x);
+    ASSERT_EQ(quant.num_results(), 3U);
+    EXPECT_TRUE(pir::ValueDtype(quant.out()).isa<pir::UInt8Type>());
+    EXPECT_TRUE(pir::ValueDims(quant.result(1)).empty());
+    EXPECT_TRUE(pir::ValueDims(quant.result(2)).empty());
+}
+
+TEST(OptimizerInferRule, BuildResolvesViewsAndKeepsSplitAsOneVector) {
+    namespace pd = paddle::dialect;
+    ShapeProgram p;
+    const auto   x    = p.Input({ 2, 3 });
+    const auto   view = p.builder.Build<pd::ReshapeOp>(x, ShapeProgram::Dims{ 3, -1 });
+    EXPECT_EQ(pir::ValueDims(view.out()), (ShapeProgram::Dims{ 3, 2 }));
+    const auto split = p.builder.Build<pd::SplitOp>(x, ShapeProgram::Dims{ 1, 2 }, phi::Scalar(1));
+    ASSERT_EQ(split.num_results(), 1U);
+    ASSERT_TRUE(split.out().type().isa<pir::VectorType>());
+    EXPECT_EQ(split.out().type().cast<pir::VectorType>().size(), 2U);
+    EXPECT_EQ(p.builder.Build<pd::ExpandOp>(x, p.Literal(2)).out().type(), x.type());
+}
+
+TEST(OptimizerInferRule, DistinguishesMissingRulesFromInvalidOperands) {
+    namespace pd = paddle::dialect;
+    ShapeProgram                   p;
+    const auto                     x = p.Input({ 2, 3 });
+    pir::InferSymbolicShapeContext sym;
+    const auto                     full = p.Emit("pd_op.full", {}, { 4 });
+    EXPECT_TRUE(pd::InferMetaForOp("pd_op.full", {}, {}).empty());
+    ASSERT_TRUE(pd::RunInferSymbolicShape(full.defining_op(), &sym));
+    EXPECT_EQ(sym.GetShapeOrDataForValue(full).shape(), (std::vector<symbol::DimExpr>{ 4 }));
+
+    const auto unsupported = p.Emit("pd_op.gather_nd", { x, p.Literal(0) }, { 3 });
+    EXPECT_TRUE(pd::InferMetaForOp("pd_op.gather_nd", { x }, {}).empty());
+    EXPECT_FALSE(pd::RunInferSymbolicShape(unsupported.defining_op(), &sym));
+    EXPECT_FALSE(sym.HasShapeOrDataForValue(unsupported));
+    EXPECT_TRUE(pd::InferMetaForOp("pd_op.unknown", {}, {}).empty());
+
+    // LayerNorm must still validate its parameters even though its shape follows X.
+    const auto invalid = p.Emit("pd_op.layer_norm", { x }, { 2, 3 }, {}, p.builder.float32_type());
+    EXPECT_THROW(pd::InferMetaForOp("pd_op.layer_norm", { x }, {}), std::invalid_argument);
+    EXPECT_THROW(pd::RunInferSymbolicShape(invalid.defining_op(), &sym), std::invalid_argument);
+}
+
+TEST(OptimizerInferRule, IntegerViewsPreserveDataSeparatelyFromShape) {
+    ShapeProgram                   p;
+    const auto                     literal  = p.Literal(7);
+    const auto                     assigned = p.Emit("pd_op.assign", { literal }, { 1 });
+    const auto                     cast     = p.Emit("pd_op.cast", { assigned }, { 1 }, {}, pir::Int32Type::get(p.ctx));
+    const auto                     unary    = p.Emit("pd_op.bitwise_not", { literal }, { 1 });
+    pir::InferSymbolicShapeContext sym;
+    for (const auto & value : { literal, assigned, cast, unary }) {
+        ASSERT_TRUE(paddle::dialect::RunInferSymbolicShape(value.defining_op(), &sym));
+        const auto & fact = sym.GetShapeOrDataForValue(value);
+        EXPECT_EQ(fact.shape(), (std::vector<symbol::DimExpr>{ 1 }));
+        if (value == unary) {
+            EXPECT_FALSE(fact.data());
+        } else {
+            ASSERT_TRUE(fact.data());
+            EXPECT_EQ(*fact.data(), (std::vector<symbol::DimExpr>{ 7 }));
+        }
+    }
+}
+
 TEST(OptimizerSymbolicShape, SymbolIdentityAndOnnxDimParamCanonicalization) {
     for (const auto & name : { "S0", "S01", "S123456789012345678901234567890" }) {
         EXPECT_TRUE(cinn::ir::Var(name)->is_symbolic_constant) << name;
@@ -187,6 +296,7 @@ TEST(OptimizerSymbolicShape, ConvDynamicSpatialAndSamePaddingRebind) {
                                             lower  ? ShapeProgram::Dims{ 1, 0 } :
                                                      ShapeProgram::Dims{ 0, 1 };
             EXPECT_EQ(pir::IntArrayAttr(sem.defining_op(), "paddings"), pads);
+            EXPECT_EQ(pir::IntArrayAttr(sem.defining_op(), "pads"), pads);
             EXPECT_EQ(pir::ValueDims(alg), (ShapeProgram::Dims{ 1, (n + 1) / 2, 3 }));
         }
         alg.defining_op()->set_attribute("output_channels", p.builder.int64_attr(4));

@@ -98,6 +98,7 @@ set(PADDLE_OPERATOR_DIALECT_SRCS
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/ir/manual_op.cc
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/ir/spine_op.cc
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/ir/pd_op_type_ids.cc
+    ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/interface/infer_rule.cc
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/interface/infermeta.cc
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/interface/infer_symbolic_shape.cc
     ${PADDLE_ROOT}/fluid_meta/pir/dialect/operator/interface/axis_role.cc

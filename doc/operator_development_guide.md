@@ -91,6 +91,11 @@ Default 还将影响动态 `Reshape` 目标的运行时整数输入值计入签�
 - 通用 op 从 `ops.yaml` 定义生成。修改 YAML 后从仓库根目录运行下面的生成命令，检查
   `pd_op.h` 和 `pd_op_type_ids.cc` 的实际 diff，并检查同一脚本生成的 CINN 文件。
   `RegisterOperatorDialect` 使用生成的 `SPACEMIT_PD_OP_LIST` 登记通用 op。
+- 在[推断规则表](../src/paddle/fluid_meta/pir/dialect/operator/interface/infer_rule.cc)中核对同名规则，
+  一起指定静态推断、符号推断和 [Build 策略](pir_op_def.md#导入和构造的实际表示)。
+  `kPointwiseOps` 中的 `kUnary` 已批量登记。其余算子可复用已有分组，缺少的推断函数显式填 `nullptr`。
+  运行 `spacemit_ep_test_optimizer --gtest_filter='OptimizerInferRule.*:OptimizerSymbolicShape.*'`
+  检查登记完整性和推断行为。新增规则还要覆盖构图后的结果类型和形状推断后的结果。
 - 需要自定义 region、特殊验证或算法推导的 op 按已有的 `spine_op.h/.cc` 或同类手写 op 实现，
   在 `RegisterOperatorDialect` 登记类型。核对 `Build`、签名验证、类型 ID 和具体及符号形状推导，
   需要参与布局传播的 op 也要核对 axis role 接口。
