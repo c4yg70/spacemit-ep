@@ -5,6 +5,7 @@ set(TARGET_OPTIMIZER_TEST_NAME spacemit_ep_test_optimizer)
 
 spine_add_executable(
   ${TARGET_OPTIMIZER_TEST_NAME}
+  axis_role_analysis_test.cc
   conv_matmul_specialization_test.cc
   kernel_abi_test.cc
   qdq_fusion_test.cc

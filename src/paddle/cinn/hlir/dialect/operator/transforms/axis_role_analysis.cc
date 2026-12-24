@@ -1,23 +1,25 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 
-#include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
-#include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
-#include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
-#include <limits>
 #include "paddle/cinn/hlir/dialect/operator/transforms/axis_role_analysis.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <limits>
 #include <optional>
 #include <string>
-#include <string>
-#include <cstddef>
-#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "core/pointwise_ops.h"
 #include "paddle/common/ddim.h"
 #include "paddle/common/enforce.h"
+#include "paddle/fluid_meta/pir/dialect/operator/interface/infermeta.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/attention_utils.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/gather_utils.h"
 #include "paddle/pir/include/core/block.h"
 #include "paddle/pir/include/core/builtin_attribute.h"
 #include "paddle/pir/include/core/builtin_type.h"
@@ -67,19 +69,59 @@ std::vector<AxisRole> DefaultInputRoles(int64_t rank) {
     }
 }
 
+std::string_view OpNameView(const Operation & op) {
+    const auto info = op.info();
+    if (!info) {
+        return {};
+    }
+    const char * name = info.name();
+    return name != nullptr ? std::string_view(name) : std::string_view{};
+}
+
+bool IsModuleInitOp(const Operation * op) {
+    return op != nullptr && OpNameView(*op) == "pd_op.module_init";
+}
+
 // Ops the analysis gives no axis semantics to: the terminator, init-phase
 // carriers, already-materialized parallel regions, and weight-pack ops (their
 // output is a constant weight buffer, not an activation — the prepack-hoist
 // pass normally sinks them into module_init before this analysis runs, but
 // skipping here keeps the analysis robust when called earlier). Literal data
 // is also prepared in module_init and requires no activation axis roles.
+std::unordered_set<std::string_view> BuildSkippedOpsRegistry() {
+    std::unordered_set<std::string_view> registry;
+    registry.reserve(16);
+    const auto add = [&](std::string_view op_name) {
+        PADDLE_ENFORCE_EQ(!op_name.empty(), true,
+                          ::common::errors::InvalidArgument("skipped axis-role op name must not be empty"));
+        const auto [it, inserted] = registry.emplace(op_name);
+        PADDLE_ENFORCE_EQ(inserted, true,
+                          ::common::errors::InvalidArgument("duplicate skipped axis-role op entry for %s",
+                                                            std::string(op_name)));
+    };
+    add("cf.yield");
+    add("pd_op.module_init");
+    add("pd_op.parallel_dispatch");
+    add("pd_op.conv2d_mmt4d_pack_weight");
+    add("pd_op.conv2d_transpose_mmt4d_pack_weight");
+    add("pd_op.conv1d_transpose_mmt4d_pack_weight");
+    add("pd_op.conv3d_transpose_mmt4d_pack_weight");
+    add("pd_op.conv1d_direct_pack_weight");
+    add("pd_op.conv2d_direct_pack_weight");
+    add("pd_op.conv2d_dw_pack_weight");
+    add("pd_op.conv2d_gdw_pack_weight");
+    add("pd_op.matmul_mmt4d_pack_weight");
+    add("pd_op.assign_value");
+    return registry;
+}
+
+const std::unordered_set<std::string_view> & SkippedOpsRegistry() {
+    static const auto kRegistry = BuildSkippedOpsRegistry();
+    return kRegistry;
+}
+
 bool IsAnalysisSkipped(const Operation * op) {
-    return op->name() == "cf.yield" || op->name() == "pd_op.module_init" ||
-           op->name() == "pd_op.parallel_dispatch" || op->name() == "pd_op.conv2d_mmt4d_pack_weight" ||
-           (op->name() == "pd_op.conv2d_transpose_mmt4d_pack_weight" || op->name() == "pd_op.conv1d_transpose_mmt4d_pack_weight" || op->name() == "pd_op.conv3d_transpose_mmt4d_pack_weight") ||
-           op->name() == "pd_op.conv1d_direct_pack_weight" || op->name() == "pd_op.conv2d_direct_pack_weight" || op->name() == "pd_op.conv2d_dw_pack_weight" ||
-           op->name() == "pd_op.conv2d_gdw_pack_weight" ||
-           op->name() == "pd_op.matmul_mmt4d_pack_weight" || op->name() == "pd_op.assign_value";
+    return SkippedOpsRegistry().count(OpNameView(*op)) != 0U;
 }
 
 // True when every activation operand of `op` already carries roles, so the
@@ -118,7 +160,7 @@ std::vector<AxisRole> RolesOf(const Value & value, const RoleAssignments & map) 
     // inputs applies. Weight buffers feeding conv/matmul weight slots never get
     // here: those ops resolve their roles from the static signature, not from
     // the operand.
-    if (def->name() == "pd_op.module_init") {
+    if (IsModuleInitOp(def)) {
         return DefaultInputRoles(static_cast<int64_t>(DenseDims(value).size()));
     }
     const auto it = map.operations.find(def);
@@ -138,25 +180,15 @@ std::vector<AxisRole> RolesOf(const Value & value, const RoleAssignments & map) 
 
 // Spatial/layout algorithms own their output-axis semantics. Input defaults
 // propagated through a metadata-only layout adapter cannot override this fact.
-std::vector<AxisRole> RankFourLayoutRoles(const Operation * op) {
+std::vector<AxisRole> RankFourLayoutRoles(const Operation * op, const char * default_layout) {
     PADDLE_ENFORCE_EQ(DenseDims(op->result(0)).size(), 4U,
                       ::common::errors::InvalidArgument("{} requires rank-four layout roles", op->name()));
     const auto format = op->attribute<::pir::StrAttribute>("data_format");
-    const auto layout = format ? format.AsString() : (op->name() == "pd_op.resize2d" ? "NHWC" : "NCHW");
+    const auto layout = format ? format.AsString() : std::string(default_layout);
     PADDLE_ENFORCE_EQ(layout == "NHWC" || layout == "NCHW", true,
                       ::common::errors::InvalidArgument("{} has unsupported layout {}", op->name(), layout));
     return layout == "NHWC" ? std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel}
                             : std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kChannel, AxisRole::kSpatial, AxisRole::kSpatial};
-}
-
-bool IsUnary(const std::string & name) {
-    const auto * op = ::spacemit::core::FindPointwise(name);
-    return op && op->axis_rule == ::spacemit::core::AxisRule::kPreserve;
-}
-
-bool IsBinary(const std::string & name) {
-    const auto * op = ::spacemit::core::FindPointwise(name);
-    return op && op->axis_rule == ::spacemit::core::AxisRule::kBroadcast;
 }
 
 // Elementwise unary / cast / copy: role follows the (single) data operand.
@@ -203,7 +235,7 @@ std::string DescribeAxes(const std::vector<int64_t> & dims, const std::vector<Ax
 std::vector<AxisRole> ConcatRoles(Operation * op, const RoleAssignments & map) {
     for (uint32_t i = 0; i < op->num_operands(); ++i) {
         const auto * producer = op->operand_source(i).defining_op();
-        if (producer != nullptr && producer->name() != "pd_op.module_init") {
+        if (producer != nullptr && !IsModuleInitOp(producer)) {
             return RolesOf(op->operand_source(i), map);
         }
     }
@@ -218,8 +250,7 @@ std::vector<AxisRole> BroadcastRoles(Operation * op, const RoleAssignments & map
     const auto rhs_dims  = DenseDims(op->operand_source(1));
 
     const auto is_initializer = [](const Value & value) {
-        const auto * producer = value.defining_op();
-        return producer != nullptr && producer->name() == "pd_op.module_init";
+        return IsModuleInitOp(value.defining_op());
     };
     const auto out_dims      = DenseDims(op->result(0));
     const bool lhs_constant = is_initializer(op->operand_source(0));
@@ -370,7 +401,7 @@ std::optional<std::vector<AxisRole>> ReshapeRoles(const Operation * op, const Ro
     const auto source = op->operand_source(0);
     const auto * producer = source.defining_op();
     const auto dims = DenseDims(source);
-    if (dims.size() > 4 && (!producer || producer->name() == "pd_op.module_init")) {
+    if (dims.size() > 4 && (!producer || IsModuleInitOp(producer))) {
         // An external parameter has no rank-based activation layout. Preserve
         // reshape validation while waiting for a semantic consumer to name it.
         const auto elements = [](const std::vector<int64_t> & shape) {
@@ -581,47 +612,31 @@ std::vector<AxisRole> MatmulSignatureRoles(int64_t rank) {
 }
 
 bool IsConstantMatmul(const Operation * op) {
-    if (op->name() == "pd_op.matmul_mmt4d_constant") return true;
-    if (op->name() != "pd_op.matmul") return false;
-    const auto * rhs = op->operand_source(1).defining_op();
-    return rhs != nullptr && rhs->name() == "pd_op.module_init";
+    const auto name = OpNameView(*op);
+    if (name == "pd_op.matmul_mmt4d_constant") return true;
+    if (name != "pd_op.matmul") return false;
+    return IsModuleInitOp(op->operand_source(1).defining_op());
 }
 
-// A constant projection needs only its LHS row coordinates. An unresolved
-// reshape may still prove those while its final contracted axis merges roles.
-std::optional<AxisRole> ProjectionAxisRole(Value value, size_t axis, const RoleAssignments & map) {
-    auto * producer = value.defining_op();
-    if (!producer || producer->name() == "pd_op.module_init") return RolesOf(value, map)[axis];
-    const auto known = map.operations.find(producer);
-    if (known != map.operations.end()) return RolesOf(value, map)[axis];
-    if (auto explicit_roles = ::paddle::dialect::GetReshapeResultRoles(producer)) return (*explicit_roles)[axis];
-    const auto name = producer->name();
-    if ((IsUnary(name) || name == "pd_op.layer_norm") && DenseDims(value) == DenseDims(producer->operand_source(0))) {
-        return ProjectionAxisRole(producer->operand_source(0), axis, map);
-    }
-    if (name == "pd_op.reshape" || name == "pd_op.flatten") {
-        const auto source = producer->operand_source(0);
-        return FoldAxisRole(DenseDims(source), DenseDims(value), axis, [&](size_t input_axis) {
-            return ProjectionAxisRole(source, input_axis, map);
-        });
-    }
-    if (name == "pd_op.permute_single_axis") {
-        const int64_t rank = DenseDims(value).size();
-        int64_t from = ScalarIntAttr(producer, "from", 0), to = ScalarIntAttr(producer, "to", 0);
-        if (from < 0) from += rank;
-        if (to < 0) to += rank;
-        PADDLE_ENFORCE_EQ(from >= 0 && from < rank && to >= 0 && to < rank, true,
-                          ::common::errors::InvalidArgument("permute_single_axis from/to is out of range"));
-        int64_t source_axis = axis;
-        if (source_axis == to) source_axis = from;
-        else if (from < to && source_axis >= from && source_axis < to) ++source_axis;
-        else if (to < from && source_axis > to && source_axis <= from) --source_axis;
-        return ProjectionAxisRole(producer->operand_source(0), static_cast<size_t>(source_axis), map);
-    }
-    // Never infer across an unresolved contraction or semantic producer.
-    return std::nullopt;
+bool IsRuntimeMatmul(const Operation * op) {
+    const auto name = OpNameView(*op);
+    return (name == "pd_op.matmul" || name == "pd_op.matmul_mmt4d") && !IsConstantMatmul(op);
 }
 
+int64_t InversePermuteAxis(int64_t axis, int64_t from, int64_t to) {
+    if (axis == to) {
+        return from;
+    }
+    if (from < to && axis >= from && axis < to) {
+        return axis + 1;
+    }
+    if (to < from && axis > to && axis <= from) {
+        return axis - 1;
+    }
+    return axis;
+}
+
+std::optional<AxisRole> ProjectionAxisRole(Value value, size_t axis, const RoleAssignments & map);
 Value ShapePreservingSource(Value value);
 
 // Preserve independent output facts even while some row coordinates defer.
@@ -638,7 +653,7 @@ std::vector<std::optional<AxisRole>> PartialConstantMatmulRoles(Operation * op, 
     // Only external rank defaults use the historical matrix frame. Established
     // producer coordinates must be proved, never replaced with that fallback.
     const auto external = ShapePreservingSource(lhs);
-    if (!external.defining_op() || external.defining_op()->name() == "pd_op.module_init") {
+    if (!external.defining_op() || IsModuleInitOp(external.defining_op())) {
         auto roles = MatmulSignatureRoles(out_dims.size());
         const auto constraints = map.inputs.find(external);
         if (constraints != map.inputs.end()) {
@@ -697,30 +712,527 @@ std::vector<AxisRole> MatmulRoles(Operation * op, const RoleAssignments & map) {
     return out;
 }
 
+std::vector<AxisRole> ReduceRoles(Operation * op, const RoleAssignments & map) {
+    const auto input = RolesOf(op->operand_source(0), map);
+    const auto axes  = ReadAxesAttr(op);
+    const bool keep  = op->attribute("keepdim").dyn_cast<::pir::BoolAttribute>().data();
+    std::vector<AxisRole> output;
+    for (size_t axis = 0; axis < input.size(); ++axis) {
+        const bool reduced = std::find(axes.begin(), axes.end(), static_cast<int64_t>(axis)) != axes.end();
+        if (!reduced) output.push_back(input[axis]);
+        else if (keep) output.push_back(AxisRole::kSingleton);
+    }
+    return output;
+}
+
+std::vector<AxisRole> GatherRoles(Operation * op, const RoleAssignments & map) {
+    auto          roles    = RolesOf(op->operand_source(0), map);
+    const int64_t axis     = ::paddle::dialect::GatherAxis(op->attributes(), roles.size());
+    const auto    dims     = DenseDims(op->operand_source(1));
+    const bool    scalar   = ::paddle::dialect::GatherIndexIsScalar(op->attributes(), dims);
+    const auto    selected = roles[axis];
+    roles.erase(roles.begin() + axis);
+    if (!scalar) roles.insert(roles.begin() + axis, dims.size(), selected);
+    PADDLE_ENFORCE_EQ(roles.size(), DenseDims(op->result(0)).size(),
+                      ::common::errors::InvalidArgument("Gather output rank disagrees with logical indices"));
+    return roles;
+}
+
+std::vector<AxisRole> GatherElementsRoles(Operation * op, const RoleAssignments & map) {
+    const auto roles = RolesOf(op->operand_source(0), map);
+    PADDLE_ENFORCE_EQ(roles.size(), DenseDims(op->result(0)).size(),
+                      ::common::errors::InvalidArgument("GatherElements output rank disagrees with data rank"));
+    return roles;
+}
+
+// --- Forward dispatch handlers ----------------------------------------------
+
+std::optional<std::vector<AxisRole>> ForwardPermuteSingleAxis(Operation * op, const RoleAssignments & map,
+                                                              std::string * /*defer_reason*/) {
+    return PermuteSingleAxisRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardConstantMatmul(Operation * op, const RoleAssignments & map,
+                                                           std::string * /*defer_reason*/) {
+    return ConstantMatmulRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardMatmul(Operation * op, const RoleAssignments & map,
+                                                   std::string * /*defer_reason*/) {
+    if (IsConstantMatmul(op)) {
+        return ConstantMatmulRoles(op, map);
+    }
+    return MatmulRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardRuntimeMatmul(Operation * op, const RoleAssignments & map,
+                                                          std::string * /*defer_reason*/) {
+    return MatmulRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardResize1dOr3d(Operation * op, const RoleAssignments & /*map*/,
+                                                         std::string * /*defer_reason*/) {
+    const auto rank   = op->result(0).type().cast<::pir::DenseTensorType>().dims().size();
+    const auto format = op->attribute<::pir::StrAttribute>("data_format");
+    if ((rank == 3 && format && format.AsString() == "NWC") ||
+        (rank == 5 && format && format.AsString() == "NDHWC")) {
+        std::vector<AxisRole> roles(rank, AxisRole::kSpatial);
+        roles.front() = AxisRole::kBatch;
+        roles.back()  = AxisRole::kChannel;
+        return roles;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<AxisRole>> ForwardRankFourNchwLayout(Operation * op, const RoleAssignments & /*map*/,
+                                                               std::string * /*defer_reason*/) {
+    return RankFourLayoutRoles(op, "NCHW");
+}
+
+std::optional<std::vector<AxisRole>> ForwardRankFourNhwcLayout(Operation * op, const RoleAssignments & /*map*/,
+                                                               std::string * /*defer_reason*/) {
+    return RankFourLayoutRoles(op, "NHWC");
+}
+
+std::optional<std::vector<AxisRole>> ForwardAttentionLike(Operation * op, const RoleAssignments & /*map*/,
+                                                          std::string * /*defer_reason*/) {
+    const auto rank = op->result(0).type().cast<::pir::DenseTensorType>().dims().size();
+    return rank == 3 ? std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kChannel}
+                     : std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kBatch, AxisRole::kSpatial,
+                                             AxisRole::kChannel};
+}
+
+std::optional<std::vector<AxisRole>> ForwardYoloDecode(Operation * /*op*/, const RoleAssignments & /*map*/,
+                                                       std::string * /*defer_reason*/) {
+    // The NCW output is a new semantic boundary, not an elementwise
+    // propagation through the DFL reduction channels.
+    return std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kChannel, AxisRole::kSpatial};
+}
+
+std::optional<std::vector<AxisRole>> ForwardPermuteExpandSingleAxis(Operation * /*op*/, const RoleAssignments & /*map*/,
+                                                                    std::string * /*defer_reason*/) {
+    // The move lands the channel last, so the result is a plain NHWC
+    // feature boundary like any conv activation.
+    return std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel};
+}
+
+std::optional<std::vector<AxisRole>> ForwardUnary(Operation * op, const RoleAssignments & map,
+                                                  std::string * /*defer_reason*/) {
+    return UnaryRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardBroadcast(Operation * op, const RoleAssignments & map,
+                                                      std::string * /*defer_reason*/) {
+    return BroadcastRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardReshape(Operation * op, const RoleAssignments & map,
+                                                    std::string * defer_reason) {
+    return ReshapeRoles(op, map, defer_reason);
+}
+
+std::optional<std::vector<AxisRole>> ForwardSoftmax(Operation * op, const RoleAssignments & map,
+                                                    std::string * /*defer_reason*/) {
+    return SoftmaxRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardReduce(Operation * op, const RoleAssignments & map,
+                                                   std::string * /*defer_reason*/) {
+    return ReduceRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardLayerNorm(Operation * op, const RoleAssignments & map,
+                                                      std::string * /*defer_reason*/) {
+    return LayerNormRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardGather(Operation * op, const RoleAssignments & map,
+                                                   std::string * /*defer_reason*/) {
+    return GatherRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardGatherElements(Operation * op, const RoleAssignments & map,
+                                                           std::string * /*defer_reason*/) {
+    return GatherElementsRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardSqueeze(Operation * op, const RoleAssignments & map,
+                                                    std::string * /*defer_reason*/) {
+    return SqueezeRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardUnsqueeze(Operation * op, const RoleAssignments & map,
+                                                      std::string * /*defer_reason*/) {
+    return UnsqueezeRoles(op, map);
+}
+
+std::optional<std::vector<AxisRole>> ForwardConcat(Operation * op, const RoleAssignments & map,
+                                                   std::string * /*defer_reason*/) {
+    return ConcatRoles(op, map);
+}
+
+// --- Backward dispatch handlers ---------------------------------------------
+
+// Roles that carry over axis for axis, right-aligned: the shapes differ only
+// in the axes the op itself consumes or prepends (a matmul's contraction
+// pair, a broadcast's leading axes). An operand axis that is broadcast (the
+// operand is size-1 where the result is larger) has no recoverable role.
+std::optional<std::vector<AxisRole>> BackwardAlignedRoles(const std::vector<int64_t> & operand_dims,
+                                                          const std::vector<int64_t> & out_dims,
+                                                          const std::vector<AxisRole> & out_roles) {
+    const auto rank = static_cast<int64_t>(operand_dims.size());
+    if (rank > static_cast<int64_t>(out_dims.size())) {
+        return std::nullopt;
+    }
+    const auto offset = static_cast<int64_t>(out_dims.size()) - rank;
+    for (int64_t i = 0; i < rank; ++i) {
+        if (operand_dims[static_cast<std::size_t>(i)] != out_dims[static_cast<std::size_t>(i + offset)]) {
+            return std::nullopt;
+        }
+    }
+    return std::vector<AxisRole>(out_roles.begin() + offset, out_roles.end());
+}
+
+std::optional<std::vector<AxisRole>> BackwardAlignedAnyOperand(Operation * /*op*/, uint32_t /*operand_index*/,
+                                                               const std::vector<int64_t> & operand_dims,
+                                                               const std::vector<int64_t> & out_dims,
+                                                               const std::vector<AxisRole> & out_roles) {
+    return BackwardAlignedRoles(operand_dims, out_dims, out_roles);
+}
+
+std::optional<std::vector<AxisRole>> BackwardAlignedOperand0(Operation * /*op*/, uint32_t operand_index,
+                                                             const std::vector<int64_t> & operand_dims,
+                                                             const std::vector<int64_t> & out_dims,
+                                                             const std::vector<AxisRole> & out_roles) {
+    return operand_index == 0 ? BackwardAlignedRoles(operand_dims, out_dims, out_roles) : std::nullopt;
+}
+
+using AttentionValidatorFn =
+    std::vector<int64_t> (*)(const std::vector<::pir::Type> &, const ::pir::AttributeMap &, bool);
+
+std::optional<std::vector<AxisRole>> BackwardAttentionFamily(Operation * op, uint32_t operand_index,
+                                                             const std::vector<int64_t> & operand_dims,
+                                                             const std::vector<int64_t> & out_dims,
+                                                             const std::vector<AxisRole> & out_roles,
+                                                             AttentionValidatorFn validate) {
+    if (operand_index >= 3) {
+        std::vector<::pir::Type> inputs;
+        for (const auto value : op->operands_source()) inputs.push_back(value ? value.type() : ::pir::Type());
+        const auto expected = validate(inputs, op->attributes(), /*require_static=*/true);
+        PADDLE_ENFORCE_EQ(expected, out_dims,
+                          ::common::errors::InvalidArgument("masked attention result shape disagrees with its schema"));
+        const auto                  rank = static_cast<int64_t>(operand_dims.size());
+        const std::vector<AxisRole> score{AxisRole::kBatch, AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial};
+        std::vector<AxisRole>       roles;
+        for (int64_t axis = 0; axis < rank; ++axis) {
+            roles.push_back(operand_dims[axis] == 1 ? AxisRole::kSingleton : score[4 - rank + axis]);
+        }
+        return roles;
+    }
+    return operand_index == 0 ? BackwardAlignedRoles(operand_dims, out_dims, out_roles) : std::nullopt;
+}
+
+std::optional<std::vector<AxisRole>> BackwardAttention(Operation * op, uint32_t operand_index,
+                                                       const std::vector<int64_t> & operand_dims,
+                                                       const std::vector<int64_t> & out_dims,
+                                                       const std::vector<AxisRole> & out_roles) {
+    return BackwardAttentionFamily(op, operand_index, operand_dims, out_dims, out_roles,
+                                   &::paddle::dialect::ValidateAttention);
+}
+
+std::optional<std::vector<AxisRole>> BackwardSwinAttention(Operation * op, uint32_t operand_index,
+                                                           const std::vector<int64_t> & operand_dims,
+                                                           const std::vector<int64_t> & out_dims,
+                                                           const std::vector<AxisRole> & out_roles) {
+    return BackwardAttentionFamily(op, operand_index, operand_dims, out_dims, out_roles,
+                                   &::paddle::dialect::ValidateSwinAttention);
+}
+
+std::optional<std::vector<AxisRole>> BackwardPermuteSingleAxis(Operation * op, uint32_t /*operand_index*/,
+                                                               const std::vector<int64_t> & operand_dims,
+                                                               const std::vector<int64_t> & /*out_dims*/,
+                                                               const std::vector<AxisRole> & out_roles) {
+    // The inverse move: the result's axis `to` came from the operand's
+    // `from`, and the axes in between shifted the other way.
+    const auto rank = static_cast<int64_t>(operand_dims.size());
+    int64_t    from = ScalarIntAttr(op, "from", 0);
+    int64_t    to   = ScalarIntAttr(op, "to", 0);
+    if (from < 0) { from += rank; }
+    if (to < 0) { to += rank; }
+    if (from < 0 || from >= rank || to < 0 || to >= rank) {
+        return std::nullopt;
+    }
+    std::vector<AxisRole> in(static_cast<std::size_t>(rank));
+    for (int64_t axis = 0; axis < rank; ++axis) {
+        const int64_t operand_axis = InversePermuteAxis(axis, from, to);
+        in[static_cast<std::size_t>(operand_axis)] = out_roles[static_cast<std::size_t>(axis)];
+    }
+    return in;
+}
+
+std::optional<std::vector<AxisRole>> BackwardFold(Operation * /*op*/, uint32_t /*operand_index*/,
+                                                  const std::vector<int64_t> & operand_dims,
+                                                  const std::vector<int64_t> & out_dims,
+                                                  const std::vector<AxisRole> & out_roles) {
+    return FoldRoles(out_dims, out_roles, operand_dims, nullptr);
+}
+
+std::optional<std::vector<AxisRole>> BackwardConstantMatmul(Operation * /*op*/, uint32_t operand_index,
+                                                            const std::vector<int64_t> & /*operand_dims*/,
+                                                            const std::vector<int64_t> & /*out_dims*/,
+                                                            const std::vector<AxisRole> & out_roles) {
+    if (operand_index != 0) {
+        return std::nullopt;
+    }
+    auto input_roles = out_roles;
+    // K is independently named by the projection's input-feature contract;
+    // it is not inferred from the unrelated new output coordinate N.
+    input_roles.back() = AxisRole::kChannel;
+    return input_roles;
+}
+
+std::optional<std::vector<AxisRole>> BackwardMatmul(Operation * op, uint32_t operand_index,
+                                                    const std::vector<int64_t> & operand_dims,
+                                                    const std::vector<int64_t> & out_dims,
+                                                    const std::vector<AxisRole> & out_roles) {
+    // The result does not identify either operand's contracted coordinate for a
+    // runtime matrix. A complete reverse role list would invent that missing fact.
+    if (!IsConstantMatmul(op)) {
+        return std::nullopt;
+    }
+    return BackwardConstantMatmul(op, operand_index, operand_dims, out_dims, out_roles);
+}
+
+// --- Projection-local prefix axis handlers ----------------------------------
+
+std::optional<AxisRole> ProjectionSameShapeOperand0Axis(Operation * producer, Value value, size_t axis,
+                                                        const RoleAssignments & map) {
+    if (DenseDims(value) == DenseDims(producer->operand_source(0))) {
+        return ProjectionAxisRole(producer->operand_source(0), axis, map);
+    }
+    return std::nullopt;
+}
+
+std::optional<AxisRole> ProjectionFoldAxis(Operation * producer, Value value, size_t axis,
+                                           const RoleAssignments & map) {
+    const auto source = producer->operand_source(0);
+    return FoldAxisRole(DenseDims(source), DenseDims(value), axis, [&](size_t input_axis) {
+        return ProjectionAxisRole(source, input_axis, map);
+    });
+}
+
+std::optional<AxisRole> ProjectionPermuteSingleAxis(Operation * producer, Value value, size_t axis,
+                                                    const RoleAssignments & map) {
+    const int64_t rank = DenseDims(value).size();
+    int64_t       from = ScalarIntAttr(producer, "from", 0);
+    int64_t       to   = ScalarIntAttr(producer, "to", 0);
+    if (from < 0) from += rank;
+    if (to < 0) to += rank;
+    PADDLE_ENFORCE_EQ(from >= 0 && from < rank && to >= 0 && to < rank, true,
+                      ::common::errors::InvalidArgument("permute_single_axis from/to is out of range"));
+    const int64_t source_axis = InversePermuteAxis(static_cast<int64_t>(axis), from, to);
+    return ProjectionAxisRole(producer->operand_source(0), static_cast<size_t>(source_axis), map);
+}
+
+// --- Unified per-op axis-role rule registry ---------------------------------
+
+enum class SignatureKind {
+    kNever,
+    kAlways,
+    kIfConstantMatmul,
+};
+
+enum class InputConstraintKind {
+    kNone,
+    kTransport,  // Shape-preserving pointwise unary/cast/copy chain (AxisRule::kPreserve)
+    kSeed,       // Equal-shape binary broadcast join (AxisRule::kBroadcast)
+};
+
+using ForwardRolesFn =
+    std::optional<std::vector<AxisRole>> (*)(Operation * op, const RoleAssignments & map, std::string * defer_reason);
+using BackwardRolesFn = std::optional<std::vector<AxisRole>> (*)(Operation * op,
+                                                                 uint32_t operand_index,
+                                                                 const std::vector<int64_t> & operand_dims,
+                                                                 const std::vector<int64_t> & out_dims,
+                                                                 const std::vector<AxisRole> & out_roles);
+using ProjectionAxisRoleFn = std::optional<AxisRole> (*)(Operation * producer,
+                                                         Value value,
+                                                         size_t axis,
+                                                         const RoleAssignments & map);
+
+struct AxisRoleOpRule {
+    SignatureKind        signature{SignatureKind::kNever};
+    InputConstraintKind  input_constraint{InputConstraintKind::kNone};
+    ForwardRolesFn       forward{nullptr};
+    BackwardRolesFn      backward{nullptr};
+    ProjectionAxisRoleFn projection_axis{nullptr};
+};
+
+using AxisRoleRuleMap = std::unordered_map<std::string_view, AxisRoleOpRule>;
+
+AxisRoleRuleMap BuildAxisRoleRuleRegistry() {
+    const auto &    skipped = SkippedOpsRegistry();
+    AxisRoleRuleMap registry;
+    registry.reserve(96);
+
+    const auto add = [&](std::string_view op_name, AxisRoleOpRule rule) {
+        PADDLE_ENFORCE_EQ(!op_name.empty() && rule.forward != nullptr, true,
+                          ::common::errors::InvalidArgument(
+                              "axis-role rule entry requires non-empty op name and forward handler"));
+        PADDLE_ENFORCE_EQ(skipped.count(op_name), 0U,
+                          ::common::errors::InvalidArgument("axis-role rule entry %s overlaps skipped ops",
+                                                            std::string(op_name)));
+        PADDLE_ENFORCE_NE(op_name, std::string_view("pd_op.full"),
+                          ::common::errors::InvalidArgument("pd_op.full is pre-seeded before propagation"));
+        const auto [it, inserted] = registry.emplace(op_name, rule);
+        PADDLE_ENFORCE_EQ(inserted, true,
+                          ::common::errors::InvalidArgument("duplicate axis-role rule entry for %s",
+                                                            std::string(op_name)));
+    };
+
+    // Ops that intentionally override AxisRoleInterface:
+    // - permute_single_axis derives the true moved axis roles from its operand
+    //   rather than the interface's role-less heuristic.
+    // - matmul_mmt4d_constant preserves proven LHS row coordinates and defers
+    //   when rows are unresolved rather than falling back to static [B...,S,C].
+    add("pd_op.permute_single_axis",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardPermuteSingleAxis, &BackwardPermuteSingleAxis,
+         &ProjectionPermuteSingleAxis});
+    add("pd_op.matmul_mmt4d_constant",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardConstantMatmul, &BackwardConstantMatmul, nullptr});
+
+    // Runtime / dual-mode matrix multiplications
+    add("pd_op.matmul",
+        {SignatureKind::kIfConstantMatmul, InputConstraintKind::kNone, &ForwardMatmul, &BackwardMatmul, nullptr});
+    add("pd_op.matmul_mmt4d",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardRuntimeMatmul, nullptr, nullptr});
+
+    // Layout, spatial, attention, and semantic boundary ops
+    add("pd_op.resize1d",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardResize1dOr3d, &BackwardAlignedOperand0, nullptr});
+    add("pd_op.resize3d",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardResize1dOr3d, &BackwardAlignedOperand0, nullptr});
+    add("pd_op.grid_sample",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardRankFourNchwLayout, &BackwardAlignedOperand0,
+         nullptr});
+    add("pd_op.depth_to_space",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardRankFourNchwLayout, &BackwardAlignedOperand0,
+         nullptr});
+    add("pd_op.resize2d",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardRankFourNhwcLayout, &BackwardAlignedOperand0,
+         nullptr});
+    add("pd_op.attention",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardAttentionLike, &BackwardAttention, nullptr});
+    add("pd_op.swin_attention",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardAttentionLike, &BackwardSwinAttention, nullptr});
+    add("pd_op.rotary_embedding",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardAttentionLike, nullptr, nullptr});
+    add("pd_op.yolo_decode",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardYoloDecode, &BackwardAlignedOperand0, nullptr});
+    add("pd_op.permute_expand_single_axis",
+        {SignatureKind::kAlways, InputConstraintKind::kNone, &ForwardPermuteExpandSingleAxis, &BackwardAlignedOperand0,
+         nullptr});
+
+    // View and shape-transform ops
+    add("pd_op.reshape",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardReshape, &BackwardFold, &ProjectionFoldAxis});
+    add("pd_op.flatten",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardReshape, &BackwardFold, &ProjectionFoldAxis});
+    add("pd_op.squeeze",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardSqueeze, &BackwardFold, nullptr});
+    add("pd_op.unsqueeze",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardUnsqueeze, &BackwardFold, nullptr});
+    add("pd_op.split",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardUnary, &BackwardAlignedAnyOperand, nullptr});
+    add("pd_op.slice",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardUnary, &BackwardAlignedAnyOperand, nullptr});
+    add("pd_op.concat",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardConcat, &BackwardAlignedAnyOperand, nullptr});
+
+    // Normalization, softmax, reductions, and gather
+    add("pd_op.layer_norm",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardLayerNorm, &BackwardAlignedOperand0,
+         &ProjectionSameShapeOperand0Axis});
+    add("pd_op.softmax",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardSoftmax, &BackwardAlignedAnyOperand, nullptr});
+    add("pd_op.log_softmax",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardSoftmax, &BackwardAlignedAnyOperand, nullptr});
+    add("pd_op.mean", {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardReduce, nullptr, nullptr});
+    add("pd_op.sum", {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardReduce, nullptr, nullptr});
+    add("pd_op.gather", {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardGather, nullptr, nullptr});
+    add("pd_op.gather_elements",
+        {SignatureKind::kNever, InputConstraintKind::kNone, &ForwardGatherElements, nullptr, nullptr});
+
+    // Pointwise ops derived from the single core/pointwise_ops.h table.
+    for (const auto & pointwise : ::spacemit::core::kPointwiseOps) {
+        switch (pointwise.axis_rule) {
+            case ::spacemit::core::AxisRule::kPreserve:
+                add(pointwise.pir_name,
+                    {SignatureKind::kNever, InputConstraintKind::kTransport, &ForwardUnary, &BackwardAlignedAnyOperand,
+                     &ProjectionSameShapeOperand0Axis});
+                break;
+            case ::spacemit::core::AxisRule::kBroadcast:
+                add(pointwise.pir_name,
+                    {SignatureKind::kNever, InputConstraintKind::kSeed, &ForwardBroadcast, &BackwardAlignedAnyOperand,
+                     nullptr});
+                break;
+            case ::spacemit::core::AxisRule::kSpecial:
+                break;
+            default:
+                PADDLE_THROW(::common::errors::InvalidArgument("unsupported pointwise axis_rule for %s",
+                                                               std::string(pointwise.pir_name)));
+        }
+    }
+
+    return registry;
+}
+
+const AxisRoleRuleMap & AxisRoleRuleRegistry() {
+    static const auto kRegistry = BuildAxisRoleRuleRegistry();
+    return kRegistry;
+}
+
+const AxisRoleOpRule * FindOpRule(const Operation * op) {
+    const auto & registry = AxisRoleRuleRegistry();
+    const auto   it       = registry.find(OpNameView(*op));
+    return it != registry.end() ? &it->second : nullptr;
+}
+
+// A constant projection needs only its LHS row coordinates. An unresolved
+// reshape may still prove those while its final contracted axis merges roles.
+std::optional<AxisRole> ProjectionAxisRole(Value value, size_t axis, const RoleAssignments & map) {
+    auto * producer = value.defining_op();
+    if (!producer || IsModuleInitOp(producer)) return RolesOf(value, map)[axis];
+    const auto known = map.operations.find(producer);
+    if (known != map.operations.end()) return RolesOf(value, map)[axis];
+    if (auto explicit_roles = ::paddle::dialect::GetReshapeResultRoles(producer)) return (*explicit_roles)[axis];
+    if (const auto * rule = FindOpRule(producer)) {
+        return rule->projection_axis ? rule->projection_axis(producer, value, axis, map) : std::nullopt;
+    }
+    // Never infer across an unresolved contraction or semantic producer.
+    return std::nullopt;
+}
+
 // True when dispatch can attempt an own or partial semantic relation before
 // every operand has a complete role list. Static signatures need no operands;
 // constant projections query only their preserved row prefixes and may defer.
 // This also lets consumers name a producer's unresolved contracted feature axis.
 bool IsSignatureOp(const Operation * op) {
     if (::paddle::dialect::GetReshapeResultRoles(op)) return true;
-    if (op->name() == "pd_op.matmul" || op->name() == "pd_op.matmul_mmt4d") {
-        return IsConstantMatmul(op);
-    }
-    if (op->name() == "pd_op.permute_single_axis") {
-        // Resolved in step 0 from the operand's roles, ahead of its interface
-        // (see ResolveOpRoles): the interface can only guess what the moved
-        // axis meant.
-        return false;
+    if (const auto * rule = FindOpRule(op)) {
+        switch (rule->signature) {
+            case SignatureKind::kAlways:
+                return true;
+            case SignatureKind::kIfConstantMatmul:
+                return IsConstantMatmul(op);
+            case SignatureKind::kNever:
+                return false;
+        }
     }
     // The dyn_cast result is an OpBase wrapper: it must be tested with its
     // bool conversion, because comparing it against nullptr calls operator
     // Operation*(), which asserts on a failed cast.
-    if (op->dyn_cast<::paddle::dialect::AxisRoleInterface>()) {
-        return true;
-    }
-    const std::string name = op->name();
-    return name == "pd_op.grid_sample" || name == "pd_op.resize1d" || name == "pd_op.resize3d" || name == "pd_op.depth_to_space" || name == "pd_op.resize2d" || name == "pd_op.yolo_decode" || name == "pd_op.attention" || name == "pd_op.swin_attention" ||
-           name == "pd_op.permute_expand_single_axis";
+    return static_cast<bool>(op->dyn_cast<::paddle::dialect::AxisRoleInterface>());
 }
 
 // The output-axis roles of `op`, derived from its operands. nullopt means the
@@ -732,142 +1244,30 @@ bool IsSignatureOp(const Operation * op) {
 std::optional<std::vector<AxisRole>> ResolveOpRoles(Operation * op, const RoleAssignments & map,
                                                     std::string * defer_reason) {
     if (auto roles = ::paddle::dialect::GetReshapeResultRoles(op)) return roles;
-    const std::string name = op->name();
-    // 0. Permute resolves BEFORE the interface. Its AxisRoleInterface can only
-    // see the operation, so it must guess what the moved axis meant; here the
-    // operand roles are known, so the true permutation is authoritative and
-    // wins. Reversing these two would make the guess shadow the fact.
-    if (name == "pd_op.permute_single_axis") {
-        return PermuteSingleAxisRoles(op, map);
+    if (const auto * rule = FindOpRule(op)) {
+        return rule->forward ? rule->forward(op, map, defer_reason) : std::nullopt;
     }
-    if (IsConstantMatmul(op)) return ConstantMatmulRoles(op, map);
-    if (name == "pd_op.matmul" || name == "pd_op.matmul_mmt4d") {
-        return MatmulRoles(op, map);
-    }
-    // 1. Static-signature algorithm ops.
+    // Static-signature algorithm ops registered via AxisRoleInterface.
     if (auto iface = op->dyn_cast<::paddle::dialect::AxisRoleInterface>()) {
         auto roles = iface.OutputRoles(op);
         if (!roles.empty()) {
             return roles;
         }
     }
-
-    if (name == "pd_op.resize1d" || name == "pd_op.resize3d") {
-        const auto rank = op->result(0).type().cast<::pir::DenseTensorType>().dims().size();
-        const auto format = op->attribute<::pir::StrAttribute>("data_format");
-        if ((rank == 3 && format && format.AsString() == "NWC") ||
-            (rank == 5 && format && format.AsString() == "NDHWC")) {
-            std::vector<AxisRole> roles(rank, AxisRole::kSpatial);
-            roles.front() = AxisRole::kBatch;
-            roles.back() = AxisRole::kChannel;
-            return roles;
-        }
-    }
-    if (name == "pd_op.grid_sample" || name == "pd_op.depth_to_space" || name == "pd_op.resize2d") {
-        return RankFourLayoutRoles(op);
-    }
-    if (name == "pd_op.attention" || name == "pd_op.swin_attention" || name == "pd_op.rotary_embedding") {
-        const auto rank = op->result(0).type().cast<::pir::DenseTensorType>().dims().size();
-        return rank == 3 ? std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kChannel} :
-                           std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kBatch, AxisRole::kSpatial,
-                                                 AxisRole::kChannel};
-    }
-    if (name == "pd_op.yolo_decode") {
-        // The NCW output is a new semantic boundary, not an elementwise
-        // propagation through the DFL reduction channels.
-        return std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kChannel, AxisRole::kSpatial};
-    }
-    if (name == "pd_op.permute_expand_single_axis") {
-        // The move lands the channel last, so the result is a plain NHWC
-        // feature boundary like any conv activation.
-        return std::vector<AxisRole>{AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial, AxisRole::kChannel};
-    }
-    // 2. Elementwise unary / cast / copy: role follows the operand.
-    if (IsUnary(name)) {
-        return UnaryRoles(op, map);
-    }
-    // 3. Elementwise binary: broadcast the two operands.
-    if (IsBinary(name)) {
-        return BroadcastRoles(op, map);
-    }
-    // 4. Reshape / flatten: order-preserving fold.
-    if (name == "pd_op.reshape" || name == "pd_op.flatten") {
-        return ReshapeRoles(op, map, defer_reason);
-    }
-    // 5. Softmax / log_softmax keep their input coordinate roles.
-    // Both keep their input shape, so one role rule covers them.
-    if (name == "pd_op.softmax" || name == "pd_op.log_softmax") {
-        return SoftmaxRoles(op, map);
-    }
-    // Mean/Sum remove reduced axes (or keep singleton outputs); independent
-    // output coordinates inherit the corresponding input roles.
-    if (name == "pd_op.mean" || name == "pd_op.sum") {
-        const auto input = RolesOf(op->operand_source(0), map);
-        const auto axes = ReadAxesAttr(op);
-        const bool keep = op->attribute("keepdim").dyn_cast<::pir::BoolAttribute>().data();
-        std::vector<AxisRole> output;
-        for (size_t axis = 0; axis < input.size(); ++axis) {
-            const bool reduced = std::find(axes.begin(), axes.end(), static_cast<int64_t>(axis)) != axes.end();
-            if (!reduced) output.push_back(input[axis]);
-            else if (keep) output.push_back(AxisRole::kSingleton);
-        }
-        return output;
-    }
-    // LayerNorm preserves coordinates; its operation-local full-axis contract
-    // keeps complete normalization rows.
-    if (name == "pd_op.layer_norm") {
-        return LayerNormRoles(op, map);
-    }
-    // Gather replaces one source coordinate by the logical index coordinates.
-    // Integer parameter storage never determines activation-axis semantics.
-    if (name == "pd_op.gather") {
-        auto roles = RolesOf(op->operand_source(0), map);
-        const int64_t axis = ::paddle::dialect::GatherAxis(op->attributes(), roles.size());
-        const auto dims = DenseDims(op->operand_source(1));
-        const bool scalar = ::paddle::dialect::GatherIndexIsScalar(op->attributes(), dims);
-        const auto selected = roles[axis];
-        roles.erase(roles.begin() + axis);
-        if (!scalar) roles.insert(roles.begin() + axis, dims.size(), selected);
-        PADDLE_ENFORCE_EQ(roles.size(), DenseDims(op->result(0)).size(),
-                         ::common::errors::InvalidArgument("Gather output rank disagrees with logical indices"));
-        return roles;
-    }
-    if (name == "pd_op.gather_elements") {
-        const auto roles = RolesOf(op->operand_source(0), map);
-        PADDLE_ENFORCE_EQ(roles.size(), DenseDims(op->result(0)).size(),
-                          ::common::errors::InvalidArgument("GatherElements output rank disagrees with data rank"));
-        return roles;
-    }
-
-    // 6. Squeeze: drop size-1 axes (empty axis list = drop all size-1).
-    if (name == "pd_op.squeeze") {
-        return SqueezeRoles(op, map);
-    }
-    // 7. Unsqueeze: insert size-1 (kSingleton) axes.
-    if (name == "pd_op.unsqueeze") {
-        return UnsqueezeRoles(op, map);
-    }
-    // 8. Split / concat: re-layout along one axis (split fans one operand into N
-    // sections, concat folds N operands into one). The split/concat axis does
-    // not change a section's axis semantics — a channel split still yields
-    // channel sections — so every output (split) and the single output (concat)
-    // carry the input's roles. All sections share one role list, so result(0)'s
-    // operand (the source) is the representative.
-    if (name == "pd_op.split" || name == "pd_op.concat" || name == "pd_op.slice") {
-        return name == "pd_op.concat" ? ConcatRoles(op, map) : UnaryRoles(op, map);
-    }
-
     return std::nullopt;
 }
-
-
 
 // Only identity axis relations can transport an external input constraint.
 // Ordinary views and permutations remain barriers, even at equal element count.
 Value ShapePreservingSource(Value value) {
     while (auto * op = value.defining_op()) {
-        if (IsSignatureOp(op) || !IsUnary(op->name()) || op->num_results() != 1 || op->num_operands() == 0 ||
-            !op->operand_source(0) || DenseDims(value) != DenseDims(op->operand_source(0))) {
+        if (IsSignatureOp(op)) {
+            break;
+        }
+        const auto * rule = FindOpRule(op);
+        if (!rule || rule->input_constraint != InputConstraintKind::kTransport || op->num_results() != 1 ||
+            op->num_operands() == 0 || !op->operand_source(0) ||
+            DenseDims(value) != DenseDims(op->operand_source(0))) {
             break;
         }
         value = op->operand_source(0);
@@ -893,8 +1293,7 @@ void ConstrainInputAxis(Value input, size_t axis, AxisRole role, RoleAssignments
 // cannot be recovered from the output. Established producers remain barriers.
 void ConstrainMatmulInputs(Operation * matrix, const std::vector<std::optional<AxisRole>> & roles,
                           RoleAssignments * map) {
-    if ((matrix->name() != "pd_op.matmul" && matrix->name() != "pd_op.matmul_mmt4d") ||
-        IsConstantMatmul(matrix) || roles.size() < 2) return;
+    if (!IsRuntimeMatmul(matrix) || roles.size() < 2) return;
     const auto output_dims = DenseDims(matrix->result(0));
     for (uint32_t operand = 0; operand < 2; ++operand) {
         const auto input = ShapePreservingSource(matrix->operand_source(operand));
@@ -920,7 +1319,11 @@ void ConstrainMatmulInputs(Operation * matrix, const std::vector<std::optional<A
 // Seed before propagation so every branch sees the same fact in any op order.
 void ConstrainExternalInputs(const std::vector<Operation *> & ops, RoleAssignments * map) {
     for (auto * op : ops) {
-        if (!IsBinary(op->name()) || op->num_operands() < 2 || op->num_results() != 1) continue;
+        const auto * rule = FindOpRule(op);
+        if (!rule || rule->input_constraint != InputConstraintKind::kSeed || op->num_operands() < 2 ||
+            op->num_results() != 1) {
+            continue;
+        }
         const auto dims = DenseDims(op->result(0));
         if (DenseDims(op->operand_source(0)) != dims || DenseDims(op->operand_source(1)) != dims) continue;
         for (uint32_t side = 0; side < 2; ++side) {
@@ -971,96 +1374,19 @@ std::optional<std::vector<AxisRole>> BackwardRoles(Operation * op, uint32_t oper
     // A restored semantic boundary names only the result, not the flattened
     // matrix input. Its producer retains its own matrix signature.
     if (::paddle::dialect::GetReshapeResultRoles(op)) return std::nullopt;
-    const std::string name         = op->name();
-    const auto        operand_dims = DenseDims(op->operand_source(operand_index));
-    const auto        out_dims     = DenseDims(op->result(0));
+    const auto operand_dims = DenseDims(op->operand_source(operand_index));
+    const auto out_dims     = DenseDims(op->result(0));
     if (out_roles.size() != out_dims.size()) {
         return std::nullopt;
     }
-    const auto rank = static_cast<int64_t>(operand_dims.size());
-
-    if ((name == "pd_op.attention" || name == "pd_op.swin_attention") && operand_index >= 3) {
-        std::vector<::pir::Type> inputs;
-        for (const auto value : op->operands_source()) inputs.push_back(value ? value.type() : ::pir::Type());
-        const auto expected = name == "pd_op.attention" ? ::paddle::dialect::ValidateAttention(inputs, op->attributes()) :
-                                                        ::paddle::dialect::ValidateSwinAttention(inputs, op->attributes());
-        PADDLE_ENFORCE_EQ(expected, out_dims,
-                         ::common::errors::InvalidArgument("masked attention result shape disagrees with its schema"));
-        const std::vector<AxisRole> score{AxisRole::kBatch, AxisRole::kBatch, AxisRole::kSpatial, AxisRole::kSpatial};
-        std::vector<AxisRole> roles;
-        for (int64_t axis = 0; axis < rank; ++axis) {
-            roles.push_back(operand_dims[axis] == 1 ? AxisRole::kSingleton : score[4 - rank + axis]);
-        }
-        return roles;
+    if (const auto * rule = FindOpRule(op)) {
+        return rule->backward ? rule->backward(op, operand_index, operand_dims, out_dims, out_roles) : std::nullopt;
     }
-
-    // Roles that carry over axis for axis, right-aligned: the shapes differ only
-    // in the axes the op itself consumes or prepends (a matmul's contraction
-    // pair, a broadcast's leading axes). An operand axis that is broadcast (the
-    // operand is size-1 where the result is larger) has no recoverable role.
-    const auto aligned = [&]() -> std::optional<std::vector<AxisRole>> {
-        if (rank > static_cast<int64_t>(out_dims.size())) {
-            return std::nullopt;
-        }
-        const auto offset = static_cast<int64_t>(out_dims.size()) - rank;
-        for (int64_t i = 0; i < rank; ++i) {
-            if (operand_dims[static_cast<std::size_t>(i)] != out_dims[static_cast<std::size_t>(i + offset)]) {
-                return std::nullopt;
-            }
-        }
-        return std::vector<AxisRole>(out_roles.begin() + offset, out_roles.end());
-    };
-
-    if (name == "pd_op.permute_single_axis") {
-        // The inverse move: the result's axis `to` came from the operand's
-        // `from`, and the axes in between shifted the other way.
-        int64_t from = ScalarIntAttr(op, "from", 0);
-        int64_t to   = ScalarIntAttr(op, "to", 0);
-        if (from < 0) { from += rank; }
-        if (to < 0) { to += rank; }
-        if (from < 0 || from >= rank || to < 0 || to >= rank) {
-            return std::nullopt;
-        }
-        std::vector<AxisRole> in(static_cast<std::size_t>(rank));
-        for (int64_t axis = 0; axis < rank; ++axis) {
-            int64_t operand_axis = axis;
-            if (axis == to) {
-                operand_axis = from;
-            } else if (from < to && axis >= from && axis < to) {
-                operand_axis = axis + 1;
-            } else if (to < from && axis > to && axis <= from) {
-                operand_axis = axis - 1;
-            }
-            in[static_cast<std::size_t>(operand_axis)] = out_roles[static_cast<std::size_t>(axis)];
-        }
-        return in;
-    }
-    if (name == "pd_op.reshape" || name == "pd_op.flatten" || name == "pd_op.squeeze" ||
-        name == "pd_op.unsqueeze") {
-        return FoldRoles(out_dims, out_roles, operand_dims, nullptr);
-    }
-    // Normalization preserves activation coordinates, but its parameter
-    // operands must not inherit output roles. FullOutputAxes owns reduction.
-    if (name == "pd_op.layer_norm") return operand_index == 0 ? aligned() : std::nullopt;
-    if (IsBinary(name) || IsUnary(name) || name == "pd_op.split" || name == "pd_op.concat" ||
-        name == "pd_op.slice" || name == "pd_op.softmax" || name == "pd_op.log_softmax") {
-        return aligned();
-    }
-    if (IsConstantMatmul(op) && operand_index == 0) {
-        auto input_roles = out_roles;
-        // K is independently named by the projection's input-feature contract;
-        // it is not inferred from the unrelated new output coordinate N.
-        input_roles.back() = AxisRole::kChannel;
-        return input_roles;
-    }
-    // The result does not identify either operand's contracted coordinate.
-    // A complete reverse role list would invent that missing fact.
-    if (name == "pd_op.matmul" || name == "pd_op.matmul_mmt4d") return std::nullopt;
     // A signature op states its activation operand's layout too. Operand 0 is
     // the activation; the rest are weights and per-channel parameters, whose
     // roles the analysis never needed.
-    if (operand_index == 0 && IsSignatureOp(op)) {
-        return aligned();
+    if (operand_index == 0 && static_cast<bool>(op->dyn_cast<::paddle::dialect::AxisRoleInterface>())) {
+        return BackwardAlignedRoles(operand_dims, out_dims, out_roles);
     }
     return std::nullopt;
 }
@@ -1083,7 +1409,7 @@ AxisRoleMap RunAxisRoleAnalysis(::pir::Program * program) {
         // BroadcastRoles can read it instead of hard-erroring on a missing map
         // entry. A 0-d full yields an empty role list (broadcastable to any
         // rank).
-        if (op->name() == "pd_op.full") {
+        if (OpNameView(*op) == "pd_op.full") {
             map.operations[op] = std::vector<AxisRole>(DenseDims(op->result(0)).size(), AxisRole::kSingleton);
         }
     }
