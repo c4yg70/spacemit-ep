@@ -208,6 +208,26 @@ python3 test/ci_test/common/report.py \
 恢复不重跑模型，未完成项标记 ERROR，已有 SKIP 和运行错误保留；报告策略会重新读取
 原始证据，不能通过恢复把缺日志或已有导出错误的运行变成成功。
 
+## GitHub Actions 单元测试流水线
+
+[Build EP](../.github/workflows/build.yml) 在 `approve`（`build-approval` 人工审批）和三平台 `build` 完成后，
+直接消费 `build` 产出的自包含单元测试包，在 **x86_64** 与 **K3 riscv64** 上执行 C++ 单元测试（不含 E2E 模型）：
+
+- **`build` 阶段打包**：对 `x86_64` 与 `riscv64` 打开 `-DSPACEMIT_EP_BUILD_TESTS=ON`，通过
+  [`scripts/package_unit_tests.sh`](../scripts/package_unit_tests.sh) 对 5 个 C++ 测试二进制与配套共享库
+  （`libspacemit_core.so*`、`libonnxruntime.so*`、`libspert.so*`）做 `strip` 裁剪后，连同
+  [`scripts/run_unit_tests.sh`](../scripts/run_unit_tests.sh)、`scripts/check_gtest_results.py` 与 `SHA256SUMS.txt`
+  压缩为 `unit-tests-<platform>.tar.xz`（约 21–23 MiB）上传为 `unit-tests-<platform>` 制品（`release.yml` 保持 `build-tests: false` 不受影响）。
+- **`test-x86_64`（`ubuntu-24.04`）**：下载 `unit-tests-x86_64` 制品，校验 SHA-256 与动态库解析路径后运行
+  对应分层的全部 5 个测试二进制，并附跑 `SPERT_BACKEND=spacemit-k1` 快速集；GTest JSON 结果归档为 `unit-test-results-x86_64`。
+- **`test-k3`（`[self-hosted, linux, riscv64, spacemit-k3]`）**：零 JavaScript Action 依赖，先校验 `riscv64` 与
+  SpacemiT K3 设备树，通过 GitHub REST API（`permissions: { actions: read }`，使用 `0600` 临时 `curl` 配置文件并按 1 MiB 并发 HTTP Range 分片拉取，签名 URL 到期前自动刷新，下载完成即清除配置文件与 `GH_TOKEN`）获取 `unit-tests-riscv64` 制品，校验 SHA-256 与全部 5 个二进制的 `ldd` 装载路径，随后在真机上执行对应分层测试并由 `check_gtest_results.py` 汇总结果。
+- **分层策略**：`pull_request` 默认跑 `fast` 集，`push` 到 `main` 跑 `full` 集，`workflow_dispatch` 可通过
+  `test_tier` 选择 `fast` 或 `full`。
+- **公开仓库自托管 Runner 安全要求**：由于 `test-k3` 会在自托管 K3 硬件上执行 PR 编译产物，仓库设置
+  **Settings → Actions → General → Fork pull request workflows** 必须开启
+  **Require approval for all outside collaborators**，维护者在审批 `build-approval` 前应先审查 PR 改动（包含工作流、脚本与 C++ 测试代码）。
+
 ## GitLab CI 接入
 
 任务定义见 [ci-build-package-test.yml](../.gitlab/ci-build-package-test.yml)。
