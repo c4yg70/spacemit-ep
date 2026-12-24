@@ -5,9 +5,12 @@
 
 #pragma once
 
+#include <algorithm>
+#include <initializer_list>
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
@@ -50,467 +53,497 @@ struct PdAttributeSpec {
   bool materialize_as_input{false};
 };
 
-inline std::size_t GetPdRegularInputCount(std::string_view op_name);
+// Construction metadata only. Inference and output selection use OpInferRule.
+struct PdOpSchema {
+  std::string_view name;
+  std::size_t regular_input_count;
+  std::initializer_list<PdAttributeSpec> attributes;
+};
+
+template <std::size_t N>
+inline const PdOpSchema& LookupOpSchema(const PdOpSchema (&schemas)[N],
+                                        std::string_view op_name) {
+  const auto* end = schemas + N;
+  const auto* it = std::lower_bound(
+      schemas, end, op_name, [](const PdOpSchema& schema, std::string_view name) {
+        return schema.name < name;
+      });
+  // Handwritten ops can use the generic builder without a YAML entry.
+  static constexpr PdOpSchema fallback{"", 1, {}};
+  return it != end && it->name == op_name ? *it : fallback;
+}
+
+inline const PdOpSchema& GetPdOpSchema(std::string_view op_name) {
+  using Kind = PdAttributeKind;
+  static constexpr PdOpSchema schemas[] = {
+    {"pd_op.abs", 5, {{"precision", Kind::kString}}},
+    {"pd_op.accuracy_check", 2, {
+      {"fn_name", Kind::kString},
+      {"rtol", Kind::kDouble},
+      {"atol", Kind::kDouble},
+      {"equal_nan", Kind::kBool},
+    }},
+    {"pd_op.add", 8, {{"precision", Kind::kString}}},
+    {"pd_op.all", 1, {{"axis", Kind::kInt64Array}, {"keepdim", Kind::kBool}}},
+    {"pd_op.arange", 0, {
+      {"start", Kind::kScalar, true},
+      {"end", Kind::kScalar, true},
+      {"step", Kind::kScalar, true},
+      {"dtype", Kind::kDataType},
+    }},
+    {"pd_op.argmax", 1, {
+      {"axis", Kind::kInt64},
+      {"keepdims", Kind::kBool},
+      {"flatten", Kind::kBool},
+      {"dtype", Kind::kDataType},
+      {"select_last_index", Kind::kBool},
+    }},
+    {"pd_op.argmin", 1, {
+      {"axis", Kind::kInt64},
+      {"keepdims", Kind::kBool},
+      {"flatten", Kind::kBool},
+      {"dtype", Kind::kDataType},
+      {"select_last_index", Kind::kBool},
+    }},
+    {"pd_op.assign", 1, {}},
+    {"pd_op.assign_value", 0, {
+      {"shape", Kind::kInt64Array},
+      {"dtype", Kind::kDataType},
+      {"values", Kind::kScalarArray},
+      {"place", Kind::kPlace},
+    }},
+    {"pd_op.assign_value_", 1, {
+      {"shape", Kind::kInt32Array},
+      {"dtype", Kind::kDataType},
+      {"values", Kind::kScalarArray},
+      {"place", Kind::kPlace},
+    }},
+    {"pd_op.atan2", 2, {}},
+    {"pd_op.attention", 4, {
+      {"q_num_heads", Kind::kInt64},
+      {"q_scale", Kind::kFloat},
+      {"k_scale", Kind::kFloat},
+      {"v_scale", Kind::kFloat},
+      {"qk_scale", Kind::kFloat},
+      {"kv_num_heads", Kind::kInt64},
+    }},
+    {"pd_op.batch_norm", 5, {
+      {"epsilon", Kind::kFloat},
+      {"momentum", Kind::kFloat},
+      {"is_test", Kind::kBool},
+      {"use_global_stats", Kind::kBool},
+      {"channel_axis", Kind::kInt64},
+    }},
+    {"pd_op.bitwise_and", 2, {}},
+    {"pd_op.bitwise_left_shift", 2, {}},
+    {"pd_op.bitwise_not", 1, {}},
+    {"pd_op.bitwise_or", 2, {}},
+    {"pd_op.bitwise_right_shift", 2, {}},
+    {"pd_op.bitwise_xor", 2, {}},
+    {"pd_op.cast", 1, {{"dtype", Kind::kDataType}}},
+    {"pd_op.ceil", 5, {{"precision", Kind::kString}}},
+    {"pd_op.celu", 5, {{"alpha", Kind::kFloat}, {"precision", Kind::kString}}},
+    {"pd_op.clip", 1, {{"min", Kind::kScalar, true}, {"max", Kind::kScalar, true}}},
+    {"pd_op.concat", 1, {{"axis", Kind::kScalar, true}}},
+    {"pd_op.conv1d", 9, {
+      {"strides", Kind::kInt32Array},
+      {"paddings", Kind::kInt32Array},
+      {"padding_algorithm", Kind::kString},
+      {"dilations", Kind::kInt32Array},
+      {"groups", Kind::kInt32},
+      {"data_format", Kind::kString},
+      {"precision", Kind::kString},
+      {"out_dtype", Kind::kDataType},
+    }},
+    {"pd_op.conv1d_transpose", 9, {
+      {"strides", Kind::kInt64Array},
+      {"paddings", Kind::kInt64Array},
+      {"output_padding", Kind::kInt64Array},
+      {"output_size", Kind::kInt64Array},
+      {"padding_algorithm", Kind::kString},
+      {"groups", Kind::kInt64},
+      {"dilations", Kind::kInt64Array},
+      {"data_format", Kind::kString},
+      {"weight_format", Kind::kString},
+      {"precision", Kind::kString},
+      {"out_dtype", Kind::kDataType},
+    }},
+    {"pd_op.conv2d", 9, {
+      {"strides", Kind::kInt32Array},
+      {"paddings", Kind::kInt32Array},
+      {"padding_algorithm", Kind::kString},
+      {"dilations", Kind::kInt32Array},
+      {"groups", Kind::kInt32},
+      {"data_format", Kind::kString},
+      {"precision", Kind::kString},
+      {"out_dtype", Kind::kDataType},
+    }},
+    {"pd_op.conv2d_expand", 9, {
+      {"strides", Kind::kInt32Array},
+      {"paddings", Kind::kInt32Array},
+      {"padding_algorithm", Kind::kString},
+      {"dilations", Kind::kInt32Array},
+      {"groups", Kind::kInt32},
+      {"data_format", Kind::kString},
+      {"precision", Kind::kString},
+      {"out_dtype", Kind::kDataType},
+    }},
+    {"pd_op.conv2d_transpose", 9, {
+      {"strides", Kind::kInt64Array},
+      {"paddings", Kind::kInt64Array},
+      {"output_padding", Kind::kInt64Array},
+      {"output_size", Kind::kInt64Array},
+      {"padding_algorithm", Kind::kString},
+      {"groups", Kind::kInt64},
+      {"dilations", Kind::kInt64Array},
+      {"data_format", Kind::kString},
+      {"weight_format", Kind::kString},
+      {"precision", Kind::kString},
+      {"out_dtype", Kind::kDataType},
+    }},
+    {"pd_op.conv3d", 9, {
+      {"strides", Kind::kInt32Array},
+      {"paddings", Kind::kInt32Array},
+      {"padding_algorithm", Kind::kString},
+      {"dilations", Kind::kInt32Array},
+      {"groups", Kind::kInt32},
+      {"data_format", Kind::kString},
+      {"precision", Kind::kString},
+      {"out_dtype", Kind::kDataType},
+    }},
+    {"pd_op.conv3d_transpose", 9, {
+      {"strides", Kind::kInt64Array},
+      {"paddings", Kind::kInt64Array},
+      {"output_padding", Kind::kInt64Array},
+      {"output_size", Kind::kInt64Array},
+      {"padding_algorithm", Kind::kString},
+      {"groups", Kind::kInt64},
+      {"dilations", Kind::kInt64Array},
+      {"data_format", Kind::kString},
+      {"weight_format", Kind::kString},
+      {"precision", Kind::kString},
+      {"out_dtype", Kind::kDataType},
+    }},
+    {"pd_op.cos", 5, {{"precision", Kind::kString}}},
+    {"pd_op.cosh", 5, {{"precision", Kind::kString}}},
+    {"pd_op.data", 0, {
+      {"name", Kind::kString},
+      {"shape", Kind::kIntArray, true},
+      {"dtype", Kind::kDataType},
+      {"place", Kind::kPlace},
+    }},
+    {"pd_op.deform_conv2d", 4, {
+      {"kernel_size", Kind::kInt64Array},
+      {"strides", Kind::kInt64Array},
+      {"paddings", Kind::kInt64Array},
+      {"dilations", Kind::kInt64Array},
+      {"data_format", Kind::kString},
+    }},
+    {"pd_op.deform_conv2d_mmt4d", 4, {
+      {"kernel_size", Kind::kInt64Array},
+      {"strides", Kind::kInt64Array},
+      {"paddings", Kind::kInt64Array},
+      {"dilations", Kind::kInt64Array},
+      {"logical_weight_shape", Kind::kInt64Array},
+      {"mb", Kind::kInt64},
+      {"nb", Kind::kInt64},
+      {"kb", Kind::kInt64},
+      {"perm_inner", Kind::kBool},
+      {"data_format", Kind::kString},
+    }},
+    {"pd_op.depth_to_space", 1, {
+      {"blocksize", Kind::kInt64},
+      {"mode", Kind::kString},
+      {"data_format", Kind::kString},
+      {"out_shape", Kind::kInt64Array},
+    }},
+    {"pd_op.dequantize_linear", 3, {
+      {"quant_axis", Kind::kInt32},
+      {"bit_length", Kind::kInt32},
+      {"round_type", Kind::kInt32},
+      {"data_format", Kind::kString},
+      {"dtype", Kind::kDataType},
+    }},
+    {"pd_op.divide", 8, {{"precision", Kind::kString}}},
+    {"pd_op.dynamic_quantize_linear", 1, {{"dtype", Kind::kDataType}, {"min_scale", Kind::kFloat}}},
+    {"pd_op.einsum", 1, {{"equation", Kind::kString}}},
+    {"pd_op.elementwise_pow", 2, {}},
+    {"pd_op.elu", 5, {{"alpha", Kind::kFloat}, {"precision", Kind::kString}}},
+    {"pd_op.empty", 0, {
+      {"shape", Kind::kIntArray, true},
+      {"dtype", Kind::kDataType},
+      {"place", Kind::kPlace},
+    }},
+    {"pd_op.equal", 2, {}},
+    {"pd_op.erf", 5, {{"precision", Kind::kString}}},
+    {"pd_op.exp", 5, {{"precision", Kind::kString}}},
+    {"pd_op.expm1", 5, {{"precision", Kind::kString}}},
+    {"pd_op.feed", 0, {{"name", Kind::kString}, {"col", Kind::kInt32}}},
+    {"pd_op.flatten", 1, {{"start_axis", Kind::kInt32}, {"stop_axis", Kind::kInt32}}},
+    {"pd_op.flip", 1, {{"axis", Kind::kInt32Array}}},
+    {"pd_op.floor", 5, {{"precision", Kind::kString}}},
+    {"pd_op.floor_divide", 2, {}},
+    {"pd_op.full", 0, {
+      {"shape", Kind::kIntArray, true},
+      {"value", Kind::kScalar, true},
+      {"dtype", Kind::kDataType},
+      {"place", Kind::kPlace},
+    }},
+    {"pd_op.full_with_tensor", 1, {{"shape", Kind::kIntArray, true}, {"dtype", Kind::kDataType}}},
+    {"pd_op.gather", 2, {{"axis", Kind::kInt64}, {"index_is_scalar", Kind::kBool}}},
+    {"pd_op.gather_elements", 2, {{"axis", Kind::kInt64}}},
+    {"pd_op.gather_nd", 2, {}},
+    {"pd_op.geglu", 2, {{"approximate", Kind::kString}}},
+    {"pd_op.gelu", 5, {{"approximate", Kind::kBool}, {"precision", Kind::kString}}},
+    {"pd_op.greater_equal", 2, {}},
+    {"pd_op.greater_than", 2, {}},
+    {"pd_op.grid_sample", 2, {
+      {"mode", Kind::kString},
+      {"padding_mode", Kind::kString},
+      {"align_corners", Kind::kBool},
+      {"data_format", Kind::kString},
+    }},
+    {"pd_op.group_norm", 7, {
+      {"epsilon", Kind::kFloat},
+      {"groups", Kind::kInt64},
+      {"channel_axis", Kind::kInt64},
+      {"group_affine", Kind::kInt64},
+      {"round_normalized", Kind::kInt64},
+      {"stash_type", Kind::kInt64},
+      {"precision", Kind::kString},
+    }},
+    {"pd_op.hard_sigmoid", 5, {
+      {"slope", Kind::kFloat},
+      {"offset", Kind::kFloat},
+      {"precision", Kind::kString},
+    }},
+    {"pd_op.hard_swish", 5, {{"precision", Kind::kString}}},
+    {"pd_op.instance_norm", 7, {
+      {"epsilon", Kind::kFloat},
+      {"channel_axis", Kind::kInt64},
+      {"stash_type", Kind::kInt64},
+      {"precision", Kind::kString},
+    }},
+    {"pd_op.is_nan", 1, {}},
+    {"pd_op.isclose", 2, {
+      {"rtol", Kind::kScalar, true},
+      {"atol", Kind::kScalar, true},
+      {"equal_nan", Kind::kBool},
+    }},
+    {"pd_op.layer_norm", 7, {
+      {"epsilon", Kind::kDouble},
+      {"axis", Kind::kInt64},
+      {"precision", Kind::kString},
+      {"stash_type", Kind::kInt32},
+    }},
+    {"pd_op.leaky_relu", 5, {{"negative_slope", Kind::kDouble}, {"precision", Kind::kString}}},
+    {"pd_op.less_equal", 2, {}},
+    {"pd_op.less_than", 2, {}},
+    {"pd_op.log", 5, {{"precision", Kind::kString}}},
+    {"pd_op.log1p", 5, {{"precision", Kind::kString}}},
+    {"pd_op.log_softmax", 1, {{"axis", Kind::kInt32}}},
+    {"pd_op.logical_and", 2, {}},
+    {"pd_op.logical_not", 1, {}},
+    {"pd_op.logical_or", 2, {}},
+    {"pd_op.logical_xor", 2, {}},
+    {"pd_op.lstm_recurrence", 5, {}},
+    {"pd_op.matmul", 9, {
+      {"transA", Kind::kBool},
+      {"transB", Kind::kBool},
+      {"precision", Kind::kString},
+      {"out_dtype", Kind::kDataType},
+    }},
+    {"pd_op.matmul_integer", 4, {}},
+    {"pd_op.max", 1, {{"axis", Kind::kIntArray, true}, {"keepdim", Kind::kBool}}},
+    {"pd_op.max_n", 1, {}},
+    {"pd_op.maximum", 2, {}},
+    {"pd_op.mean", 1, {{"axis", Kind::kIntArray, true}, {"keepdim", Kind::kBool}}},
+    {"pd_op.mean_n", 1, {}},
+    {"pd_op.min", 1, {{"axis", Kind::kIntArray, true}, {"keepdim", Kind::kBool}}},
+    {"pd_op.min_n", 1, {}},
+    {"pd_op.minimum", 2, {}},
+    {"pd_op.mish", 5, {{"precision", Kind::kString}}},
+    {"pd_op.mod", 8, {{"fmod", Kind::kInt32}, {"precision", Kind::kString}}},
+    {"pd_op.multiply", 8, {{"precision", Kind::kString}}},
+    {"pd_op.neg", 5, {{"precision", Kind::kString}}},
+    {"pd_op.not_equal", 2, {}},
+    {"pd_op.pad", 1, {
+      {"paddings", Kind::kInt32Array},
+      {"pad_value", Kind::kScalar},
+      {"mode", Kind::kString},
+      {"pad_value_bits", Kind::kInt64},
+    }},
+    {"pd_op.pow", 8, {{"precision", Kind::kString}}},
+    {"pd_op.prelu", 8, {
+      {"data_format", Kind::kString},
+      {"mode", Kind::kString},
+      {"precision", Kind::kString},
+    }},
+    {"pd_op.prod", 1, {
+      {"axis", Kind::kIntArray, true},
+      {"keepdim", Kind::kBool},
+      {"reduce_all", Kind::kBool},
+    }},
+    {"pd_op.quantize_linear", 3, {
+      {"quant_axis", Kind::kInt32},
+      {"bit_length", Kind::kInt32},
+      {"round_type", Kind::kInt32},
+      {"is_test", Kind::kBool},
+      {"only_scale", Kind::kBool},
+      {"data_format", Kind::kString},
+      {"dtype", Kind::kDataType},
+    }},
+    {"pd_op.reciprocal", 5, {{"precision", Kind::kString}}},
+    {"pd_op.reduce_as", 2, {}},
+    {"pd_op.reduce_l2", 1, {{"axis", Kind::kIntArray, true}, {"keepdim", Kind::kBool}}},
+    {"pd_op.relu", 5, {{"precision", Kind::kString}}},
+    {"pd_op.remainder", 2, {}},
+    {"pd_op.requantize_linear", 5, {}},
+    {"pd_op.reshape", 1, {
+      {"shape", Kind::kIntArray, true},
+      {"result_axis_roles", Kind::kInt32Array},
+    }},
+    {"pd_op.reshape_", 1, {{"shape", Kind::kIntArray, true}}},
+    {"pd_op.resize1d", 1, {
+      {"out_shape", Kind::kInt64Array},
+      {"data_format", Kind::kString},
+      {"mode", Kind::kString},
+      {"coordinate_transformation_mode", Kind::kString},
+      {"nearest_mode", Kind::kString},
+    }},
+    {"pd_op.resize2d", 1, {
+      {"out_shape", Kind::kInt64Array},
+      {"data_format", Kind::kString},
+      {"mode", Kind::kString},
+      {"coordinate_transformation_mode", Kind::kString},
+      {"nearest_mode", Kind::kString},
+    }},
+    {"pd_op.resize3d", 1, {
+      {"out_shape", Kind::kInt64Array},
+      {"data_format", Kind::kString},
+      {"mode", Kind::kString},
+      {"coordinate_transformation_mode", Kind::kString},
+      {"nearest_mode", Kind::kString},
+    }},
+    {"pd_op.rms_norm", 6, {
+      {"axis", Kind::kInt64},
+      {"epsilon", Kind::kFloat},
+      {"stash_type", Kind::kInt64},
+      {"precision", Kind::kString},
+    }},
+    {"pd_op.rotary_embedding", 3, {
+      {"num_heads", Kind::kInt64},
+      {"interleaved", Kind::kInt64},
+      {"rotary_embedding_dim", Kind::kInt64},
+    }},
+    {"pd_op.round", 5, {{"precision", Kind::kString}}},
+    {"pd_op.rsqrt", 5, {{"precision", Kind::kString}}},
+    {"pd_op.scale", 1, {
+      {"scale", Kind::kScalar, true},
+      {"bias", Kind::kScalar, true},
+      {"bias_after_scale", Kind::kBool},
+    }},
+    {"pd_op.scatter_nd", 3, {}},
+    {"pd_op.selu", 5, {
+      {"scale", Kind::kFloat},
+      {"alpha", Kind::kFloat},
+      {"precision", Kind::kString},
+    }},
+    {"pd_op.shape64", 1, {}},
+    {"pd_op.share_data_", 1, {}},
+    {"pd_op.shrink", 5, {
+      {"bias", Kind::kFloat},
+      {"lambd", Kind::kFloat},
+      {"precision", Kind::kString},
+    }},
+    {"pd_op.sigmoid", 5, {{"precision", Kind::kString}}},
+    {"pd_op.sign", 5, {{"precision", Kind::kString}}},
+    {"pd_op.simplified_layer_norm", 6, {
+      {"axis", Kind::kInt64},
+      {"epsilon", Kind::kFloat},
+      {"stash_type", Kind::kInt64},
+      {"output_mask", Kind::kInt64},
+      {"precision", Kind::kString},
+    }},
+    {"pd_op.sin", 5, {{"precision", Kind::kString}}},
+    {"pd_op.sinh", 5, {{"precision", Kind::kString}}},
+    {"pd_op.skip_simplified_layer_norm", 10, {
+      {"epsilon", Kind::kFloat},
+      {"axis", Kind::kInt64},
+      {"stash_type", Kind::kInt64},
+      {"output_mask", Kind::kInt64},
+      {"precision", Kind::kString},
+    }},
+    {"pd_op.slice", 1, {
+      {"axes", Kind::kInt64Array},
+      {"starts", Kind::kIntArray, true},
+      {"ends", Kind::kIntArray, true},
+      {"infer_flags", Kind::kInt64Array},
+      {"decrease_axis", Kind::kInt64Array},
+    }},
+    {"pd_op.softmax", 1, {{"axis", Kind::kInt32}}},
+    {"pd_op.softplus", 5, {
+      {"beta", Kind::kDouble},
+      {"threshold", Kind::kDouble},
+      {"precision", Kind::kString},
+    }},
+    {"pd_op.softsign", 5, {{"precision", Kind::kString}}},
+    {"pd_op.split", 1, {{"sections", Kind::kIntArray, true}, {"axis", Kind::kScalar, true}}},
+    {"pd_op.split_with_num", 1, {{"num", Kind::kInt32}, {"axis", Kind::kScalar, true}}},
+    {"pd_op.sqrt", 5, {{"precision", Kind::kString}}},
+    {"pd_op.squeeze", 1, {{"axis", Kind::kIntArray, true}}},
+    {"pd_op.subtract", 8, {{"precision", Kind::kString}}},
+    {"pd_op.sum", 1, {
+      {"axis", Kind::kIntArray, true},
+      {"dtype", Kind::kDataType},
+      {"keepdim", Kind::kBool},
+    }},
+    {"pd_op.sum_n", 1, {}},
+    {"pd_op.swiglu", 2, {}},
+    {"pd_op.swin_attention", 5, {
+      {"q_num_heads", Kind::kInt64},
+      {"q_scale", Kind::kFloat},
+      {"k_scale", Kind::kFloat},
+      {"v_scale", Kind::kFloat},
+      {"qk_scale", Kind::kFloat},
+      {"kv_num_heads", Kind::kInt64},
+    }},
+    {"pd_op.swish", 5, {{"precision", Kind::kString}}},
+    {"pd_op.tan", 5, {{"precision", Kind::kString}}},
+    {"pd_op.tanh", 5, {{"precision", Kind::kString}}},
+    {"pd_op.thresholded_relu", 5, {{"alpha", Kind::kFloat}, {"precision", Kind::kString}}},
+    {"pd_op.tile", 1, {{"repeat_times", Kind::kInt64Array}}},
+    {"pd_op.transpose", 1, {{"perm", Kind::kInt32Array}}},
+    {"pd_op.uniform", 0, {
+      {"shape", Kind::kIntArray, true},
+      {"dtype", Kind::kDataType},
+      {"min", Kind::kScalar, true},
+      {"max", Kind::kScalar, true},
+      {"seed", Kind::kInt32},
+      {"place", Kind::kPlace},
+    }},
+    {"pd_op.unsqueeze", 1, {{"axis", Kind::kIntArray, true}}},
+    {"pd_op.variance", 1, {{"axis", Kind::kInt64Array}, {"keepdim", Kind::kBool}}},
+    {"pd_op.where", 3, {}},
+    {"pd_op.window_partition", 1, {{"window_size", Kind::kInt32}}},
+    {"pd_op.window_reverse", 1, {{"window_size", Kind::kInt32}}},
+    {"pd_op.yolo_decode", 6, {
+      {"classnum", Kind::kInt64},
+      {"gridnum", Kind::kInt64},
+      {"data_format", Kind::kString},
+      {"out_format", Kind::kString},
+    }},
+  };
+  return LookupOpSchema(schemas, op_name);
+}
+
+inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
+  return GetPdOpSchema(op_name).regular_input_count;
+}
 
 inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     std::string_view op_name) {
-  using Kind = PdAttributeKind;
-  if (op_name == "pd_op.accuracy_check")
-    return {{"fn_name", Kind::kString},
-            {"rtol", Kind::kDouble},
-            {"atol", Kind::kDouble},
-            {"equal_nan", Kind::kBool}};
-  if (op_name == "pd_op.all")
-    return {{"axis", Kind::kInt64Array},
-            {"keepdim", Kind::kBool}};
-  if (op_name == "pd_op.argmax")
-    return {{"axis", Kind::kInt64},
-            {"keepdims", Kind::kBool},
-            {"flatten", Kind::kBool},
-            {"dtype", Kind::kDataType},
-            {"select_last_index", Kind::kBool}};
-  if (op_name == "pd_op.argmin")
-    return {{"axis", Kind::kInt64},
-            {"keepdims", Kind::kBool},
-            {"flatten", Kind::kBool},
-            {"dtype", Kind::kDataType},
-            {"select_last_index", Kind::kBool}};
-  if (op_name == "pd_op.assign_value_")
-    return {{"shape", Kind::kInt32Array},
-            {"dtype", Kind::kDataType},
-            {"values", Kind::kScalarArray},
-            {"place", Kind::kPlace}};
-  if (op_name == "pd_op.cast")
-    return {{"dtype", Kind::kDataType}};
-  if (op_name == "pd_op.concat")
-    return {{"axis", Kind::kScalar, true}};
-  if (op_name == "pd_op.conv1d")
-    return {{"strides", Kind::kInt32Array},
-            {"paddings", Kind::kInt32Array},
-            {"padding_algorithm", Kind::kString},
-            {"dilations", Kind::kInt32Array},
-            {"groups", Kind::kInt32},
-            {"data_format", Kind::kString},
-            {"precision", Kind::kString},
-            {"out_dtype", Kind::kDataType}};
-  if (op_name == "pd_op.conv2d")
-    return {{"strides", Kind::kInt32Array},
-            {"paddings", Kind::kInt32Array},
-            {"padding_algorithm", Kind::kString},
-            {"dilations", Kind::kInt32Array},
-            {"groups", Kind::kInt32},
-            {"data_format", Kind::kString},
-            {"precision", Kind::kString},
-            {"out_dtype", Kind::kDataType}};
-  if (op_name == "pd_op.conv2d_expand")
-    return {{"strides", Kind::kInt32Array},
-            {"paddings", Kind::kInt32Array},
-            {"padding_algorithm", Kind::kString},
-            {"dilations", Kind::kInt32Array},
-            {"groups", Kind::kInt32},
-            {"data_format", Kind::kString},
-            {"precision", Kind::kString},
-            {"out_dtype", Kind::kDataType}};
-  if (op_name == "pd_op.conv3d")
-    return {{"strides", Kind::kInt32Array},
-            {"paddings", Kind::kInt32Array},
-            {"padding_algorithm", Kind::kString},
-            {"dilations", Kind::kInt32Array},
-            {"groups", Kind::kInt32},
-            {"data_format", Kind::kString},
-            {"precision", Kind::kString},
-            {"out_dtype", Kind::kDataType}};
-  if (op_name == "pd_op.data")
-    return {{"name", Kind::kString},
-            {"shape", Kind::kIntArray, true},
-            {"dtype", Kind::kDataType},
-            {"place", Kind::kPlace}};
-  if (op_name == "pd_op.empty")
-    return {{"shape", Kind::kIntArray, true},
-            {"dtype", Kind::kDataType},
-            {"place", Kind::kPlace}};
-  if (op_name == "pd_op.exp")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.expm1")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.mish")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.round")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.shrink")
-    return {{"bias", Kind::kFloat},
-            {"lambd", Kind::kFloat},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.sign")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.thresholded_relu")
-    return {{"alpha", Kind::kFloat},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.flatten")
-    return {{"start_axis", Kind::kInt32},
-            {"stop_axis", Kind::kInt32}};
-  if (op_name == "pd_op.flip")
-    return {{"axis", Kind::kInt32Array}};
-  if (op_name == "pd_op.full")
-    return {{"shape", Kind::kIntArray, true},
-            {"value", Kind::kScalar, true},
-            {"dtype", Kind::kDataType},
-            {"place", Kind::kPlace}};
-  if (op_name == "pd_op.full_with_tensor")
-    return {{"shape", Kind::kIntArray, true},
-            {"dtype", Kind::kDataType}};
-  if (op_name == "pd_op.gather")
-    return {{"axis", Kind::kInt64},
-            {"index_is_scalar", Kind::kBool}};
-  if (op_name == "pd_op.gather_elements")
-    return {{"axis", Kind::kInt64}};
-  if (op_name == "pd_op.isclose")
-    return {{"rtol", Kind::kScalar, true},
-            {"atol", Kind::kScalar, true},
-            {"equal_nan", Kind::kBool}};
-  if (op_name == "pd_op.max")
-    return {{"axis", Kind::kIntArray, true},
-            {"keepdim", Kind::kBool}};
-  if (op_name == "pd_op.pow")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.prod")
-    return {{"axis", Kind::kIntArray, true},
-            {"keepdim", Kind::kBool},
-            {"reduce_all", Kind::kBool}};
-  if (op_name == "pd_op.relu")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.reshape")
-    return {{"shape", Kind::kIntArray, true},
-            {"result_axis_roles", Kind::kInt32Array}};
-  if (op_name == "pd_op.rsqrt")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.scale")
-    return {{"scale", Kind::kScalar, true},
-            {"bias", Kind::kScalar, true},
-            {"bias_after_scale", Kind::kBool}};
-  if (op_name == "pd_op.sigmoid")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.slice")
-    return {{"axes", Kind::kInt64Array},
-            {"starts", Kind::kIntArray, true},
-            {"ends", Kind::kIntArray, true},
-            {"infer_flags", Kind::kInt64Array},
-            {"decrease_axis", Kind::kInt64Array}};
-  if (op_name == "pd_op.split")
-    return {{"sections", Kind::kIntArray, true},
-            {"axis", Kind::kScalar, true}};
-  if (op_name == "pd_op.split_with_num")
-    return {{"num", Kind::kInt32},
-            {"axis", Kind::kScalar, true}};
-  if (op_name == "pd_op.sqrt")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.squeeze")
-    return {{"axis", Kind::kIntArray, true}};
-  if (op_name == "pd_op.sum")
-    return {{"axis", Kind::kIntArray, true},
-            {"dtype", Kind::kDataType},
-            {"keepdim", Kind::kBool}};
-  if (op_name == "pd_op.tanh")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.transpose")
-    return {{"perm", Kind::kInt32Array}};
-  if (op_name == "pd_op.uniform")
-    return {{"shape", Kind::kIntArray, true},
-            {"dtype", Kind::kDataType},
-            {"min", Kind::kScalar, true},
-            {"max", Kind::kScalar, true},
-            {"seed", Kind::kInt32},
-            {"place", Kind::kPlace}};
-  if (op_name == "pd_op.unsqueeze")
-    return {{"axis", Kind::kIntArray, true}};
-  if (op_name == "pd_op.variance")
-    return {{"axis", Kind::kInt64Array},
-            {"keepdim", Kind::kBool}};
-  if (op_name == "pd_op.abs")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.ceil")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.celu")
-    return {{"alpha", Kind::kFloat},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.clip")
-    return {{"min", Kind::kScalar, true},
-            {"max", Kind::kScalar, true}};
-  if (op_name == "pd_op.conv1d_transpose")
-    return {{"strides", Kind::kInt64Array},
-            {"paddings", Kind::kInt64Array},
-            {"output_padding", Kind::kInt64Array},
-            {"output_size", Kind::kInt64Array},
-            {"padding_algorithm", Kind::kString},
-            {"groups", Kind::kInt64},
-            {"dilations", Kind::kInt64Array},
-            {"data_format", Kind::kString},
-            {"weight_format", Kind::kString},
-            {"precision", Kind::kString},
-            {"out_dtype", Kind::kDataType}};
-  if (op_name == "pd_op.conv2d_transpose")
-    return {{"strides", Kind::kInt64Array},
-            {"paddings", Kind::kInt64Array},
-            {"output_padding", Kind::kInt64Array},
-            {"output_size", Kind::kInt64Array},
-            {"padding_algorithm", Kind::kString},
-            {"groups", Kind::kInt64},
-            {"dilations", Kind::kInt64Array},
-            {"data_format", Kind::kString},
-            {"weight_format", Kind::kString},
-            {"precision", Kind::kString},
-            {"out_dtype", Kind::kDataType}};
-  if (op_name == "pd_op.conv3d_transpose")
-    return {{"strides", Kind::kInt64Array},
-            {"paddings", Kind::kInt64Array},
-            {"output_padding", Kind::kInt64Array},
-            {"output_size", Kind::kInt64Array},
-            {"padding_algorithm", Kind::kString},
-            {"groups", Kind::kInt64},
-            {"dilations", Kind::kInt64Array},
-            {"data_format", Kind::kString},
-            {"weight_format", Kind::kString},
-            {"precision", Kind::kString},
-            {"out_dtype", Kind::kDataType}};
-  if (op_name == "pd_op.cos")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.cosh")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.elu")
-    return {{"alpha", Kind::kFloat},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.erf")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.floor")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.gelu")
-    return {{"approximate", Kind::kBool},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.group_norm")
-    return {{"epsilon", Kind::kFloat},
-            {"groups", Kind::kInt64},
-            {"channel_axis", Kind::kInt64},
-            {"group_affine", Kind::kInt64},
-            {"round_normalized", Kind::kInt64},
-            {"stash_type", Kind::kInt64},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.instance_norm")
-    return {{"epsilon", Kind::kFloat},
-            {"channel_axis", Kind::kInt64},
-            {"stash_type", Kind::kInt64},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.leaky_relu")
-    return {{"negative_slope", Kind::kDouble},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.log")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.log1p")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.log_softmax")
-    return {{"axis", Kind::kInt32}};
-  if (op_name == "pd_op.reduce_l2")
-    return {{"axis", Kind::kIntArray, true},
-            {"keepdim", Kind::kBool}};
-  if (op_name == "pd_op.mean")
-    return {{"axis", Kind::kIntArray, true},
-            {"keepdim", Kind::kBool}};
-  if (op_name == "pd_op.pad")
-    return {{"paddings", Kind::kInt32Array},
-            {"pad_value", Kind::kScalar},
-            {"mode", Kind::kString},
-            {"pad_value_bits", Kind::kInt64}};
-  if (op_name == "pd_op.prelu")
-    return {{"data_format", Kind::kString},
-            {"mode", Kind::kString},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.reciprocal")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.simplified_layer_norm")
-    return {{"axis", Kind::kInt64},
-            {"epsilon", Kind::kFloat},
-            {"stash_type", Kind::kInt64},
-            {"output_mask", Kind::kInt64},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.skip_simplified_layer_norm")
-    return {{"epsilon", Kind::kFloat},
-            {"axis", Kind::kInt64},
-            {"stash_type", Kind::kInt64},
-            {"output_mask", Kind::kInt64},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.rms_norm")
-    return {{"axis", Kind::kInt64},
-            {"epsilon", Kind::kFloat},
-            {"stash_type", Kind::kInt64},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.selu")
-    return {{"scale", Kind::kFloat},
-            {"alpha", Kind::kFloat},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.sin")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.sinh")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.softplus")
-    return {{"beta", Kind::kDouble},
-            {"threshold", Kind::kDouble},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.softsign")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.swish")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.tan")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.deform_conv2d")
-    return {{"kernel_size", Kind::kInt64Array},
-            {"strides", Kind::kInt64Array},
-            {"paddings", Kind::kInt64Array},
-            {"dilations", Kind::kInt64Array},
-            {"data_format", Kind::kString}};
-  if (op_name == "pd_op.deform_conv2d_mmt4d")
-    return {{"kernel_size", Kind::kInt64Array},
-            {"strides", Kind::kInt64Array},
-            {"paddings", Kind::kInt64Array},
-            {"dilations", Kind::kInt64Array},
-            {"logical_weight_shape", Kind::kInt64Array},
-            {"mb", Kind::kInt64},
-            {"nb", Kind::kInt64},
-            {"kb", Kind::kInt64},
-            {"perm_inner", Kind::kBool},
-            {"data_format", Kind::kString}};
-  if (op_name == "pd_op.grid_sample")
-    return {{"mode", Kind::kString},
-            {"padding_mode", Kind::kString},
-            {"align_corners", Kind::kBool},
-            {"data_format", Kind::kString}};
-  if (op_name == "pd_op.layer_norm")
-    return {{"epsilon", Kind::kDouble},
-            {"axis", Kind::kInt64},
-            {"precision", Kind::kString},
-            {"stash_type", Kind::kInt32}};
-  if (op_name == "pd_op.add")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.subtract")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.multiply")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.divide")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.mod")
-    return {{"fmod", Kind::kInt32},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.einsum")
-    return {{"equation", Kind::kString}};
-  if (op_name == "pd_op.matmul")
-    return {{"transA", Kind::kBool},
-            {"transB", Kind::kBool},
-            {"precision", Kind::kString},
-            {"out_dtype", Kind::kDataType}};
-  if (op_name == "pd_op.min")
-    return {{"axis", Kind::kIntArray, true},
-            {"keepdim", Kind::kBool}};
-  if (op_name == "pd_op.arange")
-    return {{"start", Kind::kScalar, true},
-            {"end", Kind::kScalar, true},
-            {"step", Kind::kScalar, true},
-            {"dtype", Kind::kDataType}};
-  if (op_name == "pd_op.assign_value")
-    return {{"shape", Kind::kInt64Array},
-            {"dtype", Kind::kDataType},
-            {"values", Kind::kScalarArray},
-            {"place", Kind::kPlace}};
-  if (op_name == "pd_op.feed")
-    return {{"name", Kind::kString},
-            {"col", Kind::kInt32}};
-  if (op_name == "pd_op.reshape_")
-    return {{"shape", Kind::kIntArray, true}};
-  if (op_name == "pd_op.quantize_linear")
-    return {{"quant_axis", Kind::kInt32},
-            {"bit_length", Kind::kInt32},
-            {"round_type", Kind::kInt32},
-            {"is_test", Kind::kBool},
-            {"only_scale", Kind::kBool},
-            {"data_format", Kind::kString},
-            {"dtype", Kind::kDataType}};
-  if (op_name == "pd_op.dequantize_linear")
-    return {{"quant_axis", Kind::kInt32},
-            {"bit_length", Kind::kInt32},
-            {"round_type", Kind::kInt32},
-            {"data_format", Kind::kString},
-            {"dtype", Kind::kDataType}};
-  if (op_name == "pd_op.batch_norm")
-    return {{"epsilon", Kind::kFloat},
-            {"momentum", Kind::kFloat},
-            {"is_test", Kind::kBool},
-            {"use_global_stats", Kind::kBool},
-            {"channel_axis", Kind::kInt64}};
-  if (op_name == "pd_op.hard_sigmoid")
-    return {{"slope", Kind::kFloat},
-            {"offset", Kind::kFloat},
-            {"precision", Kind::kString}};
-  if (op_name == "pd_op.hard_swish")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.neg")
-    return {{"precision", Kind::kString}};
-  if (op_name == "pd_op.depth_to_space")
-    return {{"blocksize", Kind::kInt64},
-            {"mode", Kind::kString},
-            {"data_format", Kind::kString},
-            {"out_shape", Kind::kInt64Array}};
-  if (op_name == "pd_op.resize1d")
-    return {{"out_shape", Kind::kInt64Array},
-            {"data_format", Kind::kString},
-            {"mode", Kind::kString},
-            {"coordinate_transformation_mode", Kind::kString},
-            {"nearest_mode", Kind::kString}};
-  if (op_name == "pd_op.resize2d")
-    return {{"out_shape", Kind::kInt64Array},
-            {"data_format", Kind::kString},
-            {"mode", Kind::kString},
-            {"coordinate_transformation_mode", Kind::kString},
-            {"nearest_mode", Kind::kString}};
-  if (op_name == "pd_op.resize3d")
-    return {{"out_shape", Kind::kInt64Array},
-            {"data_format", Kind::kString},
-            {"mode", Kind::kString},
-            {"coordinate_transformation_mode", Kind::kString},
-            {"nearest_mode", Kind::kString}};
-  if (op_name == "pd_op.softmax")
-    return {{"axis", Kind::kInt32}};
-  if (op_name == "pd_op.tile")
-    return {{"repeat_times", Kind::kInt64Array}};
-  if (op_name == "pd_op.attention")
-    return {{"q_num_heads", Kind::kInt64},
-            {"q_scale", Kind::kFloat},
-            {"k_scale", Kind::kFloat},
-            {"v_scale", Kind::kFloat},
-            {"qk_scale", Kind::kFloat},
-            {"kv_num_heads", Kind::kInt64}};
-  if (op_name == "pd_op.swin_attention")
-    return {{"q_num_heads", Kind::kInt64},
-            {"q_scale", Kind::kFloat},
-            {"k_scale", Kind::kFloat},
-            {"v_scale", Kind::kFloat},
-            {"qk_scale", Kind::kFloat},
-            {"kv_num_heads", Kind::kInt64}};
-  if (op_name == "pd_op.rotary_embedding")
-    return {{"num_heads", Kind::kInt64},
-            {"interleaved", Kind::kInt64},
-            {"rotary_embedding_dim", Kind::kInt64}};
-  if (op_name == "pd_op.window_partition")
-    return {{"window_size", Kind::kInt32}};
-  if (op_name == "pd_op.window_reverse")
-    return {{"window_size", Kind::kInt32}};
-  if (op_name == "pd_op.yolo_decode")
-    return {{"classnum", Kind::kInt64},
-            {"gridnum", Kind::kInt64},
-            {"data_format", Kind::kString},
-            {"out_format", Kind::kString}};
-  if (op_name == "pd_op.dynamic_quantize_linear")
-    return {{"dtype", Kind::kDataType},
-            {"min_scale", Kind::kFloat}};
-  if (op_name == "pd_op.geglu")
-    return {{"approximate", Kind::kString}};
-  return {};
+  return GetPdOpSchema(op_name).attributes;
 }
 
 inline ::pir::Attribute MakePdAttribute(PdAttributeKind kind, bool value) {
@@ -665,27 +698,19 @@ inline ::pir::Value MaterializePdAttributeInput(
     const ::pir::Attribute& attribute);
 
 struct PdBuildState {
-  PdBuildState(::pir::Builder& build,
-               ::pir::OperationArgument& operation_argument,
-               std::vector<PdAttributeSpec> specifications)
-      : builder(build),
-        argument(operation_argument),
-        attribute_specs(std::move(specifications)),
-        op_name(GetPdOpName(operation_argument)),
-        regular_input_count(GetPdRegularInputCount(op_name)) {}
   ::pir::Builder& builder;
   ::pir::OperationArgument& argument;
-  std::vector<PdAttributeSpec> attribute_specs;
-  std::string op_name;
+  const std::string& op_name;
+  const PdOpSchema& schema;
   std::size_t attribute_index{0};
   std::size_t value_input_count{0};
-  std::size_t regular_input_count{0};
 };
 
 inline void CollectPdBuildArgument(PdBuildState& state, ::pir::Value value) {
-  if (state.value_input_count >= state.regular_input_count &&
-      state.attribute_index < state.attribute_specs.size() &&
-      state.attribute_specs[state.attribute_index].materialize_as_input) {
+  const auto& attrs = state.schema.attributes;
+  if (state.value_input_count >= state.schema.regular_input_count &&
+      state.attribute_index < attrs.size() &&
+      attrs.begin()[state.attribute_index].materialize_as_input) {
     ++state.attribute_index;
   }
   ++state.value_input_count;
@@ -724,7 +749,7 @@ inline void CollectPdBuildArgument(PdBuildState& state,
     }
   }
   auto remaining = attributes;
-  for (const auto& specification : state.attribute_specs) {
+  for (const auto& specification : state.schema.attributes) {
     if (!specification.materialize_as_input) continue;
     const auto iterator = remaining.find(specification.name);
     if (iterator == remaining.end()) continue;
@@ -746,12 +771,12 @@ inline void CollectPdBuildArgument(PdBuildState& state,
 
 template <typename T>
 inline void CollectPdBuildArgument(PdBuildState& state, const T& value) {
-  if (state.attribute_index >= state.attribute_specs.size()) {
+  if (state.attribute_index >= state.schema.attributes.size()) {
     throw std::invalid_argument("unexpected attribute argument for " +
                                 state.op_name);
   }
   const auto& specification =
-      state.attribute_specs[state.attribute_index++];
+      state.schema.attributes.begin()[state.attribute_index++];
   auto attribute = MakePdAttribute(specification.kind, value);
   if (specification.materialize_as_input) {
     state.argument.AddInput(MaterializePdAttributeInput(
@@ -1056,13 +1081,14 @@ template <typename... Args>
 inline void BuildPdOperation(::pir::Builder& builder,
                              ::pir::OperationArgument& argument,
                              const Args&... args) {
-  PdBuildState state{builder, argument, GetPdAttributeSpecs(GetPdOpName(argument))};
+  const auto op_name = GetPdOpName(argument);
+  PdBuildState state{builder, argument, op_name, GetPdOpSchema(op_name)};
   (CollectPdBuildArgument(state, args), ...);
   AddPdDefaultAttributes(builder, argument);
-  NormalizeQuantizationOperands(GetPdOpName(argument), &argument.inputs,
+  NormalizeQuantizationOperands(op_name, &argument.inputs,
                                 &argument.attributes, builder.ir_context());
   AddPdOutputTypes(argument);
-  if (GetPdOpName(argument) == "pd_op.reshape") {
+  if (op_name == "pd_op.reshape") {
     if (argument.output_types.size() != 1)
       throw std::invalid_argument("reshape requires one result");
     (void)GetReshapeResultRoles(argument.attributes, argument.output_types.front());
@@ -1160,116 +1186,6 @@ inline ::pir::Value MaterializePdAttributeInput(
     return MaterializePdIntArrayInput(builder, attribute);
   }
   throw std::invalid_argument("unsupported PD mutable attribute kind");
-}
-
-inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
-  if (op_name == "pd_op.accuracy_check") return 2;
-  if (op_name == "pd_op.atan2") return 2;
-  if (op_name == "pd_op.bitwise_and") return 2;
-  if (op_name == "pd_op.bitwise_left_shift") return 2;
-  if (op_name == "pd_op.bitwise_or") return 2;
-  if (op_name == "pd_op.bitwise_right_shift") return 2;
-  if (op_name == "pd_op.bitwise_xor") return 2;
-  if (op_name == "pd_op.conv1d") return 9;
-  if (op_name == "pd_op.conv2d") return 9;
-  if (op_name == "pd_op.conv2d_expand") return 9;
-  if (op_name == "pd_op.conv3d") return 9;
-  if (op_name == "pd_op.data") return 0;
-  if (op_name == "pd_op.empty") return 0;
-  if (op_name == "pd_op.exp") return 5;
-  if (op_name == "pd_op.expm1") return 5;
-  if (op_name == "pd_op.mish") return 5;
-  if (op_name == "pd_op.round") return 5;
-  if (op_name == "pd_op.shrink") return 5;
-  if (op_name == "pd_op.sign") return 5;
-  if (op_name == "pd_op.thresholded_relu") return 5;
-  if (op_name == "pd_op.full") return 0;
-  if (op_name == "pd_op.gather_nd") return 2;
-  if (op_name == "pd_op.gather") return 2;
-  if (op_name == "pd_op.gather_elements") return 2;
-  if (op_name == "pd_op.isclose") return 2;
-  if (op_name == "pd_op.logical_and") return 2;
-  if (op_name == "pd_op.logical_or") return 2;
-  if (op_name == "pd_op.logical_xor") return 2;
-  if (op_name == "pd_op.pow") return 8;
-  if (op_name == "pd_op.reduce_as") return 2;
-  if (op_name == "pd_op.relu") return 5;
-  if (op_name == "pd_op.rsqrt") return 5;
-  if (op_name == "pd_op.sigmoid") return 5;
-  if (op_name == "pd_op.sqrt") return 5;
-  if (op_name == "pd_op.tanh") return 5;
-  if (op_name == "pd_op.uniform") return 0;
-  if (op_name == "pd_op.abs") return 5;
-  if (op_name == "pd_op.ceil") return 5;
-  if (op_name == "pd_op.celu") return 5;
-  if (op_name == "pd_op.conv1d_transpose") return 9;
-  if (op_name == "pd_op.conv2d_transpose") return 9;
-  if (op_name == "pd_op.conv3d_transpose") return 9;
-  if (op_name == "pd_op.cos") return 5;
-  if (op_name == "pd_op.cosh") return 5;
-  if (op_name == "pd_op.elu") return 5;
-  if (op_name == "pd_op.erf") return 5;
-  if (op_name == "pd_op.floor") return 5;
-  if (op_name == "pd_op.gelu") return 5;
-  if (op_name == "pd_op.group_norm") return 7;
-  if (op_name == "pd_op.instance_norm") return 7;
-  if (op_name == "pd_op.leaky_relu") return 5;
-  if (op_name == "pd_op.log") return 5;
-  if (op_name == "pd_op.log1p") return 5;
-  if (op_name == "pd_op.prelu") return 8;
-  if (op_name == "pd_op.reciprocal") return 5;
-  if (op_name == "pd_op.simplified_layer_norm") return 6;
-  if (op_name == "pd_op.skip_simplified_layer_norm") return 10;
-  if (op_name == "pd_op.rms_norm") return 6;
-  if (op_name == "pd_op.selu") return 5;
-  if (op_name == "pd_op.sin") return 5;
-  if (op_name == "pd_op.sinh") return 5;
-  if (op_name == "pd_op.softplus") return 5;
-  if (op_name == "pd_op.softsign") return 5;
-  if (op_name == "pd_op.swish") return 5;
-  if (op_name == "pd_op.tan") return 5;
-  if (op_name == "pd_op.where") return 3;
-  if (op_name == "pd_op.deform_conv2d") return 4;
-  if (op_name == "pd_op.deform_conv2d_mmt4d") return 4;
-  if (op_name == "pd_op.grid_sample") return 2;
-  if (op_name == "pd_op.layer_norm") return 7;
-  if (op_name == "pd_op.add") return 8;
-  if (op_name == "pd_op.subtract") return 8;
-  if (op_name == "pd_op.multiply") return 8;
-  if (op_name == "pd_op.divide") return 8;
-  if (op_name == "pd_op.mod") return 8;
-  if (op_name == "pd_op.elementwise_pow") return 2;
-  if (op_name == "pd_op.equal") return 2;
-  if (op_name == "pd_op.not_equal") return 2;
-  if (op_name == "pd_op.greater_than") return 2;
-  if (op_name == "pd_op.greater_equal") return 2;
-  if (op_name == "pd_op.less_than") return 2;
-  if (op_name == "pd_op.less_equal") return 2;
-  if (op_name == "pd_op.maximum") return 2;
-  if (op_name == "pd_op.minimum") return 2;
-  if (op_name == "pd_op.floor_divide") return 2;
-  if (op_name == "pd_op.remainder") return 2;
-  if (op_name == "pd_op.matmul_integer") return 4;
-  if (op_name == "pd_op.matmul") return 9;
-  if (op_name == "pd_op.arange") return 0;
-  if (op_name == "pd_op.assign_value") return 0;
-  if (op_name == "pd_op.feed") return 0;
-  if (op_name == "pd_op.quantize_linear") return 3;
-  if (op_name == "pd_op.requantize_linear") return 5;
-  if (op_name == "pd_op.dequantize_linear") return 3;
-  if (op_name == "pd_op.batch_norm") return 5;
-  if (op_name == "pd_op.hard_sigmoid") return 5;
-  if (op_name == "pd_op.hard_swish") return 5;
-  if (op_name == "pd_op.neg") return 5;
-  if (op_name == "pd_op.scatter_nd") return 3;
-  if (op_name == "pd_op.attention") return 4;
-  if (op_name == "pd_op.swin_attention") return 5;
-  if (op_name == "pd_op.rotary_embedding") return 3;
-  if (op_name == "pd_op.yolo_decode") return 6;
-  if (op_name == "pd_op.lstm_recurrence") return 5;
-  if (op_name == "pd_op.geglu") return 2;
-  if (op_name == "pd_op.swiglu") return 2;
-  return 1;
 }
 
 #define PD_DEFINE_GENERIC_OP(op_type, op_name)                             \

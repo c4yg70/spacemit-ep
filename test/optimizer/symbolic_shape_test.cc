@@ -7,12 +7,15 @@
 #include <vector>
 
 #include "optimizer_test_utils.h"
+#include "paddle/cinn/hlir/dialect/operator/ir/cinn_op.h"
+#include "paddle/cinn/hlir/dialect/operator/ir/op_dialect.h"
 #include "paddle/cinn/hlir/dialect/operator/transforms/group_merge/simplify_dim_expr_pass.h"
 #include "paddle/cinn/ir/ir.h"
 #include "paddle/fluid_meta/pir/dialect/operator/interface/infer_rule.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h"
+#include "paddle/fluid_meta/pir/dialect/operator/ir/spine_op.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_fusion_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/attention_precision_pass.h"
 #include "paddle/fluid_meta/pir/transforms/general/remove_redundant_transpose_pass.h"
@@ -109,6 +112,9 @@ TEST(OptimizerInferRule, EveryGeneratedOpHasAnExplicitRule) {
 #undef PD_OP_NAME
     for (const auto * name : names) {
         SCOPED_TRACE(name);
+        // A generated op with one input and no attributes must still have
+        // its own entry instead of silently inheriting the fallback.
+        EXPECT_EQ(pd::GetPdOpSchema(name).name, name);
         const auto * rule = pd::FindOpInferRule(name);
         ASSERT_NE(rule, nullptr);
         if (rule->build_policy != pd::BuildPolicy::kGeneric) {
@@ -116,6 +122,33 @@ TEST(OptimizerInferRule, EveryGeneratedOpHasAnExplicitRule) {
         }
     }
     EXPECT_EQ(pd::FindOpInferRule("pd_op.unknown"), nullptr);
+}
+
+TEST(OptimizerInferRule, HandwrittenPoolsHaveBothInferenceCallbacks) {
+    namespace pd = paddle::dialect;
+    for (const auto * name : { pd::Pool1DAvgOp::name(), pd::Pool1DMaxOp::name(), pd::Pool2DAvgOp::name(),
+                               pd::Pool2DMaxOp::name(), pd::Pool3DAvgOp::name(), pd::Pool3DMaxOp::name(),
+                               pd::PoolNdGlobalAvgOp::name(), pd::PoolNdGlobalMaxOp::name() }) {
+        SCOPED_TRACE(name);
+        const auto * rule = pd::FindOpInferRule(name);
+        ASSERT_NE(rule, nullptr);
+        EXPECT_NE(rule->meta, nullptr);
+        EXPECT_NE(rule->symbolic, nullptr);
+    }
+
+    ShapeProgram      p;
+    const auto        x = p.Input({ 1, 2, 4, 6, 8 });
+    pir::AttributeMap attrs{
+        { "kernel_size", p.Array({ 2, 2, 2 }) },
+        { "strides", p.Array({ 2, 2, 2 }) },
+        { "paddings", p.Array({ 0, 0, 0, 0, 0, 0 }) },
+        { "dilations", p.Array({ 1, 1, 1 }) },
+        { "data_format", pir::StrAttribute::get(p.ctx, "NCDHW") }
+    };
+    const auto types = pd::Pool3DMaxOp::InferMeta({ x }, &attrs);
+    ASSERT_EQ(types.size(), 1U);
+    EXPECT_EQ(common::vectorize(types.front().cast<pir::DenseTensorType>().dims()),
+              (ShapeProgram::Dims{ 1, 2, 2, 3, 4 }));
 }
 
 TEST(OptimizerInferRule, BuildPolicyIsIndependentOfTheInferenceFamily) {
@@ -165,6 +198,80 @@ TEST(OptimizerInferRule, BuildResolvesViewsAndKeepsSplitAsOneVector) {
     ASSERT_TRUE(split.out().type().isa<pir::VectorType>());
     EXPECT_EQ(split.out().type().cast<pir::VectorType>().size(), 2U);
     EXPECT_EQ(p.builder.Build<pd::ExpandOp>(x, p.Literal(2)).out().type(), x.type());
+}
+
+TEST(OptimizerInferRule, SplitKeepsOneVectorEvenWhenMetaCanInferBothResults) {
+    namespace pd = paddle::dialect;
+    ShapeProgram           p;
+    // The typed builder materializes sections as an operand, which makes
+    // InferMeta return an empty list and masks a mistaken MetaFirst policy.
+    pir::OperationArgument args(p.ctx, pd::SplitOp::name());
+    args.AddInput(p.Input({ 2, 3 }));
+    args.AddAttribute("sections", p.Array({ 1, 2 }));
+    args.AddAttribute("axis", p.builder.int64_attr(1));
+    ASSERT_EQ(pd::InferMetaForOp(pd::SplitOp::name(), args.inputs, args.attributes).size(), 2U);
+    pd::AddPdOutputTypes(args);
+    ASSERT_EQ(args.output_types.size(), 1U);
+    ASSERT_TRUE(args.output_types.front().isa<pir::VectorType>());
+    EXPECT_EQ(args.output_types.front().cast<pir::VectorType>().size(), 2U);
+}
+
+TEST(OptimizerOpSchema, PreservesInputCountsAndAttributeDefaults) {
+    namespace pd = paddle::dialect;
+    EXPECT_EQ(pd::GetPdRegularInputCount("pd_op.full"), 0U);
+    EXPECT_EQ(pd::GetPdRegularInputCount("pd_op.concat"), 1U);
+    EXPECT_EQ(pd::GetPdRegularInputCount("pd_op.lstm_recurrence"), 5U);
+    EXPECT_TRUE(pd::GetPdAttributeSpecs("pd_op.lstm_recurrence").empty());
+    EXPECT_EQ(pd::GetPdRegularInputCount("pd_op.add"), 8U);
+    for (const auto * name : { "", "pd_op.ad", "pd_op.add_tail", "pd_op.expand", "cinn_op.arange" }) {
+        SCOPED_TRACE(name);
+        EXPECT_EQ(pd::GetPdRegularInputCount(name), 1U);
+        EXPECT_TRUE(pd::GetPdAttributeSpecs(name).empty());
+    }
+    EXPECT_TRUE(cinn::dialect::GetCinnAttributeSpecs("pd_op.arange").empty());
+    for (const auto * name : { "cinn_op.arange", "cinn_op.gather", "cinn_op.isclose", "cinn_op.uniform_random" }) {
+        SCOPED_TRACE(name);
+        const auto & schema = cinn::dialect::GetCinnOpSchema(name);
+        EXPECT_EQ(schema.name, name);
+        EXPECT_EQ(schema.regular_input_count, 1U);
+    }
+    const auto pd_attrs   = pd::GetPdAttributeSpecs("pd_op.arange");
+    const auto cinn_attrs = cinn::dialect::GetCinnAttributeSpecs("cinn_op.arange");
+    ASSERT_EQ(pd_attrs.size(), 4U);
+    ASSERT_EQ(cinn_attrs.size(), 4U);
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_STREQ(pd_attrs[i].name, cinn_attrs[i].name);
+        EXPECT_EQ(pd_attrs[i].kind, cinn_attrs[i].kind);
+        EXPECT_EQ(pd_attrs[i].materialize_as_input, i < 3);
+        EXPECT_FALSE(cinn_attrs[i].materialize_as_input);
+    }
+}
+
+TEST(OptimizerOpSchema, BuildPreservesMutableInputsAndDialectSpecificAttributes) {
+    namespace pd = paddle::dialect;
+    ShapeProgram p;
+    const auto   x       = p.Input({ 2, 3 });
+    const auto   reshape = p.builder.Build<pd::ReshapeOp>(x, ShapeProgram::Dims{ 3, 2 });
+    ASSERT_EQ(reshape.num_operands(), 2U);
+    EXPECT_FALSE(reshape->HasAttribute("shape"));
+    // Supplying an existing shape operand must advance past the mutable slot.
+    const auto with_roles = p.builder.Build<pd::ReshapeOp>(
+        x, reshape.operand_source(1),
+        ShapeProgram::Dims{ static_cast<int64_t>(pd::AxisRole::kBatch), static_cast<int64_t>(pd::AxisRole::kChannel) });
+    ASSERT_EQ(with_roles.num_operands(), 2U);
+    EXPECT_EQ(with_roles.operand_source(1), reshape.operand_source(1));
+    const auto roles = pd::GetReshapeResultRoles(with_roles.operation());
+    ASSERT_TRUE(roles);
+    EXPECT_EQ(*roles, (std::vector<pd::AxisRole>{ pd::AxisRole::kBatch, pd::AxisRole::kChannel }));
+
+    const auto pad = p.builder.Build<pd::PadOp>(x, ShapeProgram::Dims{ 1, 0, 0, 1 }, phi::Scalar(2.f));
+    EXPECT_EQ(pad.num_operands(), 1U);
+    EXPECT_TRUE(pad->attribute("pad_value").isa<pd::ScalarAttribute>());
+    p.ctx->GetOrRegisterDialect<cinn::dialect::OperatorDialect>();
+    const auto cinn_view = p.builder.Build<cinn::dialect::ReshapeOp>(x, ShapeProgram::Dims{ 3, 2 });
+    EXPECT_EQ(cinn_view.num_operands(), 1U);
+    EXPECT_TRUE(cinn_view->HasAttribute("shape"));
+    EXPECT_EQ(pir::ValueDims(cinn_view.result(0)), pir::ValueDims(reshape.out()));
 }
 
 TEST(OptimizerInferRule, DistinguishesMissingRulesFromInvalidOperands) {
