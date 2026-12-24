@@ -10,6 +10,7 @@ spine_add_executable(
   qdq_fusion_test.cc
   pattern_fusion_test.cc
   canonicalization_test.cc
+  spine_graph_importer_test.cc
   symbolic_shape_test.cc)
 
 target_include_directories(

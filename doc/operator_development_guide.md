@@ -63,9 +63,14 @@ Default 还将影响动态 `Reshape` 目标的运行时整数输入值计入签�
    逐节点校验实际分区。Default 复用同一份能力判定；其他后端（如 `tile_compiler`）在此阶段校验各自的收窄约束，
    未通过时报告携带后端、节点名和算子类型的编译错误。
    支持表中 Default 和 TileCompiler 各自的条件以各后端实际闭合的路径为准。
-3. `SpineGraphImporter` 将源节点归一化为 PIR。ONNX 名称、opset 差异、缺省属性、
-   负轴、可选输入和控制常量在这一层转换。空间算子按 domain、语义 rank 和布局属性确定轴，
-   已由 ORT 转为 channel-last 的节点按转换后的布局解释。激活的轴变换和权重的布局分别处理。
+3. `SpineGraphImporter` 通过 `ImportOpRule` 映射表分 6 个阶段将源节点归一化为 PIR（目标 `pd_op`
+   解析、属性归一化、`OperandPolicy` 操作数收集、量化前准备或直接展开、量化槽位补齐与
+   `ResultTypePolicy` 结果类型构造、后置规范化与默认发射），`LookupPdOp` 直接读取同一张表。
+   ONNX 名称、opset 差异、缺省属性、负轴、可选输入和控制常量在这一层转换；新增或调整导入行为时
+   只需在 `MakeImportOpRules()` 注册对应规则钩子，并用
+   `spacemit_ep_test_optimizer --gtest_filter='SpineGraphImporterDispatch.*'` 验证派发契约。
+   空间算子按 domain、语义 rank 和布局属性确定轴，已由 ORT 转为 channel-last 的节点按转换后的布局解释。
+   激活的轴变换和权重的布局分别处理。
 
 准入和 PIR 导入共用的 ONNX 算子校验与参数解析，统一在 [op_utils.h](../src/paddle/frontend/op_utils.h)
 声明，在 [op_utils.cc](../src/paddle/frontend/op_utils.cc) 实现。优先复用已有的 Resolve 函数，
