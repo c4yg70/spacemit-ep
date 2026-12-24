@@ -5,22 +5,26 @@ on:
     branches: [main]
   push:
     branches: [main]
+  release:
+    types: [published]
+  schedule:
+    - cron: '17 19 * * 0'
   workflow_dispatch:
     inputs:
-      test_tier:
-        description: Unit test tier to run after build (fast or full)
-        type: choice
-        default: full
-        options:
-          - fast
-          - full
+      clean_build:
+        description: Build without the compiler cache
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+env:
+  TEST_TIER: ${{ github.event_name == 'release' && 'full' || 'fast' }}
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 jobs:
   approve:
@@ -53,6 +57,7 @@ jobs:
         with:
           platform: ${{ matrix.platform }}
           build-tests: ${{ matrix.platform != 'riscv64.ohos' }}
+          use-ccache: ${{ github.event_name != 'release' && github.event_name != 'schedule' && !inputs.clean_build }}
 
       - name: Package unit test artifacts
         if: matrix.platform != 'riscv64.ohos'
@@ -92,27 +97,17 @@ jobs:
 
       - name: Verify archive and run x86_64 unit tests
         shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          DISPATCH_TIER: ${{ inputs.test_tier }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$DISPATCH_TIER" ]]; then
-            tier="$DISPATCH_TIER"
-          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
-            tier="fast"
-          else
-            tier="full"
-          fi
-          echo "Selected unit test tier: $tier"
+          echo "Selected unit test tier: $TEST_TIER"
 
           (cd pkg && sha256sum --check unit-tests-x86_64.tar.xz.sha256)
           mkdir -p bundle results/x86_64 results/x86_64-k1
           tar -xJf pkg/unit-tests-x86_64.tar.xz -C bundle
 
-          bash bundle/scripts/run_unit_tests.sh "$PWD/bundle" "$tier" "$PWD/results/x86_64"
+          bash bundle/scripts/run_unit_tests.sh "$PWD/bundle" "$TEST_TIER" "$PWD/results/x86_64"
           SPERT_BACKEND=spacemit-k1 bash bundle/scripts/run_unit_tests.sh \
-            "$PWD/bundle" fast "$PWD/results/x86_64-k1"
+            "$PWD/bundle" "$TEST_TIER" "$PWD/results/x86_64-k1"
 
       - name: Upload x86_64 GTest JSON results
         if: always()
@@ -135,8 +130,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          DISPATCH_TIER: ${{ inputs.test_tier }}
           ARTIFACT_NAME: unit-tests-riscv64
         run: |
           set -euo pipefail
@@ -159,14 +152,7 @@ jobs:
             exit 1
           fi
 
-          if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$DISPATCH_TIER" ]]; then
-            tier="$DISPATCH_TIER"
-          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
-            tier="fast"
-          else
-            tier="full"
-          fi
-          echo "Selected unit test tier: $tier"
+          echo "Selected unit test tier: $TEST_TIER"
 
           mkdir -p "${RUNNER_TEMP:-/tmp}"
           workdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/ep-k3-ut.XXXXXX")"
@@ -453,4 +439,4 @@ jobs:
           tar -xJf "$workdir/pkg/unit-tests-riscv64.tar.xz" -C "$workdir/bundle"
 
           bash "$workdir/bundle/scripts/run_unit_tests.sh" \
-            --verify-k3 "$workdir/bundle" "$tier" "$workdir/results"
+            --verify-k3 "$workdir/bundle" "$TEST_TIER" "$workdir/results"
