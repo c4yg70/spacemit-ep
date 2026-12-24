@@ -5,6 +5,8 @@
 
 #include <limits>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -542,135 +544,83 @@ bool SupportsStridedPermuteOutput(const ::pir::Operation & op,
     return HasNonOverlappingPositiveStrides(shape, strides_elements);
 }
 
-bool SupportsStridedWholeOperatorOutput(const ::pir::Operation & op,
-                                        const std::vector<int64_t> & shape,
-                                        const std::vector<int64_t> & strides_elements) {
-    if (!HasNonOverlappingPositiveStrides(shape, strides_elements)) {
-        return false;
+namespace {
+
+std::string_view OpNameView(const ::pir::Operation & op) {
+    const auto info = op.info();
+    if (!info) {
+        return {};
     }
-    const auto & name = op.name();
-    if (name == "pd_op.grid_sample") {
-        return shape.size() == 4;
-    }
-    if (name == "pd_op.permute_expand_single_axis") {
-        // PermuteExpandSingleAxisForward supports pitched pixels via per-column
-        // fill_n and passes out.strides[2] to permute; only the innermost
-        // channel axis must stay unit-stride (RVV WordFormAvailable guards its
-        // own compact fast path).
-        return shape.size() == 4 && strides_elements[3] == 1;
-    }
-    if (name == "pd_op.attention" || name == "pd_op.swin_attention" || name == "pd_op.rotary_embedding") {
-        return strides_elements.back() == 1;
-    }
-    if (name == "pd_op.yolo_decode") {
-        return shape.back() == 1 || strides_elements.back() == 1;
-    }
-    return false;
+    const char * name = info.name();
+    return name != nullptr ? std::string_view(name) : std::string_view{};
 }
 
-bool AcceptsSectionStorage(const ::pir::Operation & op, uint32_t slot, bool output,
-                           const common::Type & dtype, const std::vector<int64_t> & shape,
-                           const std::vector<int64_t> & strides_elements) {
-    if (op.name() == "pd_op.layer_norm") {
-        try {
-            const auto feature = op.operand_source(0).type().cast<::pir::DenseTensorType>();
-            const auto feature_shape = ::common::vectorize(feature.dims());
-            const auto axis = paddle::dialect::LayerNormAxis(op.attributes(), feature_shape.size());
-            if (output || slot == 0)
-                return (!output || slot == 0) && paddle::dialect::LayerNormSuffixStep(shape, strides_elements, axis).has_value();
-            if (slot == 1 || slot == 2) {
-                const auto step = paddle::dialect::LayerNormSuffixStep(shape, strides_elements, 0);
-                return paddle::dialect::LayerNormAffineMatches(feature_shape, axis, shape) && step && *step == 1;
-            }
-            return true;
-        } catch (const std::invalid_argument &) { return false; }
-    }
-    if (output) { return true; }
-    if (op.name() == "pd_op.attention" || op.name() == "pd_op.swin_attention") {
-        if (slot < 3) {
-            // Match AttentionForward's Packed<T> contract (attention_impl.cc):
-            // Q/K/V require rank 4 (for swin/masked attention) or 3/4 (for
-            // 3-input attention), contiguous inner axis, and positive row pitch
-            // so strided QKV views do not silently drop to Reference<T>.
-            const size_t rank = shape.size();
-            const bool   need_rank4 = op.name() == "pd_op.swin_attention" || op.num_operands() > 3;
-            if ((need_rank4 ? rank != 4 : (rank != 3 && rank != 4)) || strides_elements.size() != rank) return false;
-            const size_t row_axis = rank == 3 ? 1 : 2;
-            return strides_elements.back() == 1 && strides_elements[row_axis] > 0 &&
-                   HasNonOverlappingPositiveStrides(shape, strides_elements);
-        }
-        return true;
-    }
-    if (op.name() == "pd_op.rotary_embedding") {
-        if (slot < 3) {
-            // Match RotaryEmbedding's schema and packed fast path
-            // (rotary_embedding_utils.h / rotary_embedding.cc): data (slot 0,
-            // rank 3/4) and cos/sin caches (slots 1..2, rank 3 {B, S, D/2})
-            // require a contiguous innermost axis and non-overlapping positive
-            // strides.
-            const size_t rank = shape.size();
-            if (strides_elements.size() != rank) return false;
-            if (slot == 0 && rank != 3 && rank != 4) return false;
-            if (slot > 0 && rank != 3) return false;
-            return strides_elements.back() == 1 && HasNonOverlappingPositiveStrides(shape, strides_elements);
-        }
-        return true;
-    }
-    if (slot != 0) { return true; }
-    if (op.name() == "pd_op.permute_expand_single_axis") {
-        // PermuteExpandSingleAxisForward requires a 4D channel-last contiguous input.
-        return shape.size() == 4 && strides_elements.size() == 4 && strides_elements[3] == 1 &&
-               HasNonOverlappingPositiveStrides(shape, strides_elements);
-    }
-    if (const auto permute = op.dyn_cast<paddle::dialect::PermuteSingleAxisOp>()) {
-        if (shape.size() < 2 || shape.size() != strides_elements.size()) return false;
-        const auto rank = static_cast<int64_t>(shape.size());
-        auto       from = permute.from(), to = permute.to();
-        if (from < 0) { from += rank; }
-        if (to < 0) { to += rank; }
-        if (from < 0 || to < 0 || from >= rank || to >= rank || from == to) return false;
-        if (PermuteMoveAdmissible(shape, from, to)) {
-            const auto input_n = std::max(from, to);
-            if (shape[input_n] > 1 && strides_elements[input_n] != 1) return false;
-        }
-        return HasNonOverlappingPositiveStrides(shape, strides_elements);
-    }
-    if (op.name() == "pd_op.mean" || op.name() == "pd_op.sum") {
-        // Multi-axis reduction is one accumulation. A section with row gaps
-        // must be materialized by bufferization before its axes can flatten.
-        if (shape.size() != strides_elements.size()) return false;
-        const auto axes = op.attribute("axis").dyn_cast<::pir::ArrayAttribute>();
-        if (!axes || axes.empty()) return false;
-        int64_t previous = -1;
-        for (const auto attr : axes.AsVector()) {
-            const auto value = attr.dyn_cast<::pir::Int64Attribute>();
-            if (!value) return false;
-            int64_t axis = value.data();
-            if (axis < 0) axis += static_cast<int64_t>(shape.size());
-            if (axis < 0 || axis >= static_cast<int64_t>(shape.size()) || shape[axis] <= 0 ||
-                strides_elements[axis] <= 0) return false;
-            if (previous >= 0 &&
-                (axis != previous + 1 || shape[axis] > std::numeric_limits<int64_t>::max() / strides_elements[axis] ||
-                 strides_elements[previous] != shape[axis] * strides_elements[axis])) return false;
-            previous = axis;
-        }
-        return true;
-    }
-    int64_t axis = -1;
-    if (op.name() == "pd_op.softmax" || op.name() == "pd_op.log_softmax") {
-        if (op.HasAttribute("axis")) {
-            const auto attr = op.attribute("axis");
-            if (const auto value = attr.dyn_cast<::pir::Int64Attribute>()) { axis = value.data(); }
-            else if (const auto value = attr.dyn_cast<::pir::Int32Attribute>()) { axis = value.data(); }
-            else { return false; }
-        }
-        if (axis < 0) { axis += static_cast<int64_t>(shape.size()); }
-    } else if (op.name() == "pd_op.yolo_decode") {
-        if (shape.size() != 3) { return false; }
-        axis = 1;
-    } else {
-        return true;
-    }
+using StridedWholeOutputFn = bool (*)(const std::vector<int64_t> & shape,
+                                      const std::vector<int64_t> & strides_elements);
+
+bool SupportsStridedGridSampleOutput(const std::vector<int64_t> & shape,
+                                     const std::vector<int64_t> & /*strides_elements*/) {
+    return shape.size() == 4;
+}
+
+bool SupportsStridedPermuteExpandOutput(const std::vector<int64_t> & shape,
+                                        const std::vector<int64_t> & strides_elements) {
+    // PermuteExpandSingleAxisForward supports pitched pixels via per-column
+    // fill_n and passes out.strides[2] to permute; only the innermost
+    // channel axis must stay unit-stride (RVV WordFormAvailable guards its
+    // own compact fast path).
+    return shape.size() == 4 && strides_elements[3] == 1;
+}
+
+bool SupportsUnitInnerStrideOutput(const std::vector<int64_t> & /*shape*/,
+                                   const std::vector<int64_t> & strides_elements) {
+    return strides_elements.back() == 1;
+}
+
+bool SupportsStridedYoloDecodeOutput(const std::vector<int64_t> & shape,
+                                     const std::vector<int64_t> & strides_elements) {
+    return shape.back() == 1 || strides_elements.back() == 1;
+}
+
+std::unordered_map<std::string_view, StridedWholeOutputFn> BuildStridedWholeOutputRegistry() {
+    std::unordered_map<std::string_view, StridedWholeOutputFn> registry;
+    registry.reserve(8);
+    const auto add = [&](const char * op_name, StridedWholeOutputFn check) {
+        PADDLE_ENFORCE_EQ(op_name != nullptr && op_name[0] != '\0' && check != nullptr, true,
+                          ::common::errors::InvalidArgument(
+                              "strided whole-op output entry requires non-empty name and predicate"));
+        const auto [it, inserted] = registry.emplace(op_name, check);
+        PADDLE_ENFORCE_EQ(inserted, true,
+                          ::common::errors::InvalidArgument("duplicate strided whole-op output entry for %s", op_name));
+    };
+    add("pd_op.grid_sample", &SupportsStridedGridSampleOutput);
+    add("pd_op.permute_expand_single_axis", &SupportsStridedPermuteExpandOutput);
+    add("pd_op.attention", &SupportsUnitInnerStrideOutput);
+    add("pd_op.swin_attention", &SupportsUnitInnerStrideOutput);
+    add("pd_op.rotary_embedding", &SupportsUnitInnerStrideOutput);
+    add("pd_op.yolo_decode", &SupportsStridedYoloDecodeOutput);
+    return registry;
+}
+
+const std::unordered_map<std::string_view, StridedWholeOutputFn> & StridedWholeOutputRegistry() {
+    static const auto kRegistry = BuildStridedWholeOutputRegistry();
+    return kRegistry;
+}
+
+using SectionStorageFn = bool (*)(const ::pir::Operation &     op,
+                                  uint32_t                     slot,
+                                  bool                         output,
+                                  const std::vector<int64_t> & shape,
+                                  const std::vector<int64_t> & strides_elements);
+
+struct SectionStorageEntry {
+    SectionStorageFn check{ nullptr };
+    bool             checks_output{ false };
+};
+
+bool HasContiguousSuffix(const std::vector<int64_t> & shape,
+                         const std::vector<int64_t> & strides_elements,
+                         int64_t                      axis) {
     if (axis < 0 || static_cast<size_t>(axis) >= shape.size() || shape.size() != strides_elements.size()) {
         return false;
     }
@@ -679,178 +629,438 @@ bool AcceptsSectionStorage(const ::pir::Operation & op, uint32_t slot, bool outp
     int64_t compact = 1;
     for (size_t i = shape.size(); i-- > static_cast<size_t>(axis);) {
         if (shape[i] <= 0 || (shape[i] > 1 && strides_elements[i] != compact) ||
-            shape[i] > std::numeric_limits<int64_t>::max() / compact) { return false; }
+            shape[i] > std::numeric_limits<int64_t>::max() / compact) {
+            return false;
+        }
         compact *= shape[i];
     }
     return true;
 }
 
+bool AcceptsLayerNormSectionStorage(const ::pir::Operation &     op,
+                                    uint32_t                     slot,
+                                    bool                         output,
+                                    const std::vector<int64_t> & shape,
+                                    const std::vector<int64_t> & strides_elements) {
+    try {
+        const auto feature       = op.operand_source(0).type().cast<::pir::DenseTensorType>();
+        const auto feature_shape = ::common::vectorize(feature.dims());
+        const auto axis          = paddle::dialect::LayerNormAxis(op.attributes(), feature_shape.size());
+        if (output || slot == 0) {
+            return (!output || slot == 0) &&
+                   paddle::dialect::LayerNormSuffixStep(shape, strides_elements, axis).has_value();
+        }
+        if (slot == 1 || slot == 2) {
+            const auto step = paddle::dialect::LayerNormSuffixStep(shape, strides_elements, 0);
+            return paddle::dialect::LayerNormAffineMatches(feature_shape, axis, shape) && step && *step == 1;
+        }
+        return true;
+    } catch (const std::invalid_argument &) {
+        return false;
+    }
+}
+
+bool AcceptsAttentionLikeSectionStorage(uint32_t                     slot,
+                                        bool                         require_rank4,
+                                        const std::vector<int64_t> & shape,
+                                        const std::vector<int64_t> & strides_elements) {
+    if (slot >= 3) {
+        return true;
+    }
+    // Match AttentionForward's Packed<T> contract (attention_impl.cc):
+    // Q/K/V require rank 4 (for swin/masked attention) or 3/4 (for
+    // 3-input attention), contiguous inner axis, and positive row pitch
+    // so strided QKV views do not silently drop to Reference<T>.
+    const size_t rank = shape.size();
+    if ((require_rank4 ? rank != 4 : (rank != 3 && rank != 4)) || strides_elements.size() != rank) {
+        return false;
+    }
+    const size_t row_axis = rank == 3 ? 1 : 2;
+    return strides_elements.back() == 1 && strides_elements[row_axis] > 0 &&
+           HasNonOverlappingPositiveStrides(shape, strides_elements);
+}
+
+bool AcceptsAttentionSectionStorage(const ::pir::Operation &     op,
+                                    uint32_t                     slot,
+                                    bool                         /*output*/,
+                                    const std::vector<int64_t> & shape,
+                                    const std::vector<int64_t> & strides_elements) {
+    return AcceptsAttentionLikeSectionStorage(slot, op.num_operands() > 3, shape, strides_elements);
+}
+
+bool AcceptsSwinAttentionSectionStorage(const ::pir::Operation &     /*op*/,
+                                        uint32_t                     slot,
+                                        bool                         /*output*/,
+                                        const std::vector<int64_t> & shape,
+                                        const std::vector<int64_t> & strides_elements) {
+    return AcceptsAttentionLikeSectionStorage(slot, /*require_rank4=*/true, shape, strides_elements);
+}
+
+bool AcceptsRotaryEmbeddingSectionStorage(const ::pir::Operation &     /*op*/,
+                                          uint32_t                     slot,
+                                          bool                         /*output*/,
+                                          const std::vector<int64_t> & shape,
+                                          const std::vector<int64_t> & strides_elements) {
+    if (slot >= 3) {
+        return true;
+    }
+    // Match RotaryEmbedding's schema and packed fast path
+    // (rotary_embedding_utils.h / rotary_embedding.cc): data (slot 0,
+    // rank 3/4) and cos/sin caches (slots 1..2, rank 3 {B, S, D/2})
+    // require a contiguous innermost axis and non-overlapping positive
+    // strides.
+    const size_t rank = shape.size();
+    if (strides_elements.size() != rank) {
+        return false;
+    }
+    if (slot == 0 && rank != 3 && rank != 4) {
+        return false;
+    }
+    if (slot > 0 && rank != 3) {
+        return false;
+    }
+    return strides_elements.back() == 1 && HasNonOverlappingPositiveStrides(shape, strides_elements);
+}
+
+bool AcceptsPermuteExpandSectionStorage(const ::pir::Operation &     /*op*/,
+                                        uint32_t                     slot,
+                                        bool                         /*output*/,
+                                        const std::vector<int64_t> & shape,
+                                        const std::vector<int64_t> & strides_elements) {
+    if (slot != 0) {
+        return true;
+    }
+    // PermuteExpandSingleAxisForward requires a 4D channel-last contiguous input.
+    return shape.size() == 4 && strides_elements.size() == 4 && strides_elements[3] == 1 &&
+           HasNonOverlappingPositiveStrides(shape, strides_elements);
+}
+
+bool AcceptsPermuteSingleAxisSectionStorage(const ::pir::Operation &     op,
+                                            uint32_t                     slot,
+                                            bool                         /*output*/,
+                                            const std::vector<int64_t> & shape,
+                                            const std::vector<int64_t> & strides_elements) {
+    if (slot != 0) {
+        return true;
+    }
+    const auto permute = op.dyn_cast<paddle::dialect::PermuteSingleAxisOp>();
+    if (!permute) {
+        return true;
+    }
+    if (shape.size() < 2 || shape.size() != strides_elements.size()) {
+        return false;
+    }
+    const auto rank = static_cast<int64_t>(shape.size());
+    auto       from = permute.from(), to = permute.to();
+    if (from < 0) {
+        from += rank;
+    }
+    if (to < 0) {
+        to += rank;
+    }
+    if (from < 0 || to < 0 || from >= rank || to >= rank || from == to) {
+        return false;
+    }
+    if (PermuteMoveAdmissible(shape, from, to)) {
+        const auto input_n = std::max(from, to);
+        if (shape[input_n] > 1 && strides_elements[input_n] != 1) {
+            return false;
+        }
+    }
+    return HasNonOverlappingPositiveStrides(shape, strides_elements);
+}
+
+bool AcceptsReductionSectionStorage(const ::pir::Operation &     op,
+                                    uint32_t                     slot,
+                                    bool                         /*output*/,
+                                    const std::vector<int64_t> & shape,
+                                    const std::vector<int64_t> & strides_elements) {
+    if (slot != 0) {
+        return true;
+    }
+    // Multi-axis reduction is one accumulation. A section with row gaps
+    // must be materialized by bufferization before its axes can flatten.
+    if (shape.size() != strides_elements.size()) {
+        return false;
+    }
+    const auto axes = op.attribute("axis").dyn_cast<::pir::ArrayAttribute>();
+    if (!axes || axes.empty()) {
+        return false;
+    }
+    int64_t previous = -1;
+    for (const auto attr : axes.AsVector()) {
+        const auto value = attr.dyn_cast<::pir::Int64Attribute>();
+        if (!value) {
+            return false;
+        }
+        int64_t axis = value.data();
+        if (axis < 0) {
+            axis += static_cast<int64_t>(shape.size());
+        }
+        if (axis < 0 || axis >= static_cast<int64_t>(shape.size()) || shape[axis] <= 0 || strides_elements[axis] <= 0) {
+            return false;
+        }
+        if (previous >= 0 &&
+            (axis != previous + 1 || shape[axis] > std::numeric_limits<int64_t>::max() / strides_elements[axis] ||
+             strides_elements[previous] != shape[axis] * strides_elements[axis])) {
+            return false;
+        }
+        previous = axis;
+    }
+    return true;
+}
+
+bool AcceptsSoftmaxSectionStorage(const ::pir::Operation &     op,
+                                  uint32_t                     slot,
+                                  bool                         /*output*/,
+                                  const std::vector<int64_t> & shape,
+                                  const std::vector<int64_t> & strides_elements) {
+    if (slot != 0) {
+        return true;
+    }
+    int64_t axis = -1;
+    if (op.HasAttribute("axis")) {
+        const auto attr = op.attribute("axis");
+        if (const auto value = attr.dyn_cast<::pir::Int64Attribute>()) {
+            axis = value.data();
+        } else if (const auto value = attr.dyn_cast<::pir::Int32Attribute>()) {
+            axis = value.data();
+        } else {
+            return false;
+        }
+    }
+    if (axis < 0) {
+        axis += static_cast<int64_t>(shape.size());
+    }
+    return HasContiguousSuffix(shape, strides_elements, axis);
+}
+
+bool AcceptsYoloDecodeSectionStorage(const ::pir::Operation &     /*op*/,
+                                     uint32_t                     slot,
+                                     bool                         /*output*/,
+                                     const std::vector<int64_t> & shape,
+                                     const std::vector<int64_t> & strides_elements) {
+    if (slot != 0) {
+        return true;
+    }
+    if (shape.size() != 3) {
+        return false;
+    }
+    return HasContiguousSuffix(shape, strides_elements, 1);
+}
+
+std::unordered_map<std::string_view, SectionStorageEntry> BuildSectionStorageRegistry() {
+    std::unordered_map<std::string_view, SectionStorageEntry> registry;
+    registry.reserve(16);
+    const auto add = [&](const char * op_name, SectionStorageFn check, bool checks_output = false) {
+        PADDLE_ENFORCE_EQ(op_name != nullptr && op_name[0] != '\0' && check != nullptr, true,
+                          ::common::errors::InvalidArgument(
+                              "section storage entry requires non-empty name and predicate"));
+        const auto [it, inserted] = registry.emplace(op_name, SectionStorageEntry{ check, checks_output });
+        PADDLE_ENFORCE_EQ(inserted, true,
+                          ::common::errors::InvalidArgument("duplicate section storage entry for %s", op_name));
+    };
+    add("pd_op.layer_norm", &AcceptsLayerNormSectionStorage, /*checks_output=*/true);
+    add("pd_op.attention", &AcceptsAttentionSectionStorage);
+    add("pd_op.swin_attention", &AcceptsSwinAttentionSectionStorage);
+    add("pd_op.rotary_embedding", &AcceptsRotaryEmbeddingSectionStorage);
+    add("pd_op.permute_expand_single_axis", &AcceptsPermuteExpandSectionStorage);
+    add(::paddle::dialect::PermuteSingleAxisOp::name(), &AcceptsPermuteSingleAxisSectionStorage);
+    add("pd_op.mean", &AcceptsReductionSectionStorage);
+    add("pd_op.sum", &AcceptsReductionSectionStorage);
+    add("pd_op.softmax", &AcceptsSoftmaxSectionStorage);
+    add("pd_op.log_softmax", &AcceptsSoftmaxSectionStorage);
+    add("pd_op.yolo_decode", &AcceptsYoloDecodeSectionStorage);
+    return registry;
+}
+
+const std::unordered_map<std::string_view, SectionStorageEntry> & SectionStorageRegistry() {
+    static const auto kRegistry = BuildSectionStorageRegistry();
+    return kRegistry;
+}
+
+using LowerOpFn = ir::stmt::BlockRef (*)(const OpTileInvocation &, const TileLoweringContext &);
+
+struct LowerDispatchEntry {
+    LowerOpFn     lower{ nullptr };
+    ::pir::TypeId required_type_id{};
+};
+
+using LowerDispatchMap = std::unordered_map<std::string_view, LowerDispatchEntry>;
+
+LowerDispatchMap BuildSingleOutputLowerRegistry() {
+    LowerDispatchMap registry;
+    registry.reserve(128);
+
+    const auto add_entry = [&](std::string_view op_name, LowerOpFn lower, ::pir::TypeId required_type_id) {
+        PADDLE_ENFORCE_EQ(!op_name.empty() && lower != nullptr, true,
+                          ::common::errors::InvalidArgument(
+                              "lowering dispatch entry requires non-empty op name and handler"));
+        const auto [it, inserted] = registry.emplace(op_name, LowerDispatchEntry{ lower, required_type_id });
+        PADDLE_ENFORCE_EQ(inserted, true,
+                          ::common::errors::InvalidArgument("duplicate lowering dispatch entry for %s", op_name));
+    };
+    const auto add_named = [&](const char * op_name, LowerOpFn lower) {
+        PADDLE_ENFORCE_NOT_NULL(op_name, ::common::errors::InvalidArgument("lowering dispatch op name must not be null"));
+        add_entry(op_name, lower, ::pir::TypeId());
+    };
+    const auto add_typed = [&](auto tag, LowerOpFn lower) {
+        using OpT = decltype(tag);
+        add_entry(OpT::name(), lower, ::pir::TypeId::get<OpT>());
+    };
+
+    // Typed convolution and window pooling ops
+    add_typed(::paddle::dialect::Conv2dTransposeMmt4dOp(nullptr), &LowerConv2dTransposeMmt4d);
+    add_typed(::paddle::dialect::Conv2dTransposeMmt4dPackWeightOp(nullptr), &LowerConv2dTransposePackWeight);
+    add_typed(::paddle::dialect::Conv2dIm2colMmt4dOp(nullptr), &LowerConv2dIm2colMmt4d);
+    add_typed(::paddle::dialect::Conv2dExpandIm2colMmt4dOp(nullptr), &LowerConv2dExpandIm2colMmt4d);
+    add_typed(::paddle::dialect::Conv2dDirectOp(nullptr), &LowerConv2dDirect);
+    add_typed(::paddle::dialect::Conv2dDwOp(nullptr), &LowerDwConv);
+    add_typed(::paddle::dialect::Conv2dGdwOp(nullptr), &LowerGdwConv);
+    add_typed(::paddle::dialect::Pool2DAvgOp(nullptr), &LowerPool2dAvg);
+    add_typed(::paddle::dialect::Pool2DMaxOp(nullptr), &LowerPool2dMax);
+
+    // Auxiliary quantized-convolution parameter ops
+    add_typed(::paddle::dialect::ColScaleOp(nullptr), &LowerColScale);
+    add_typed(::paddle::dialect::ColSumOp(nullptr), &LowerColSum);
+
+    // Spatial transforms
+    add_named("pd_op.depth_to_space", &LowerDepthToSpace);
+    add_named("pd_op.resize2d", &LowerResize2d);
+
+    // Global pool ops
+    add_typed(::paddle::dialect::PoolNdGlobalAvgOp(nullptr), &LowerPoolNdGlobalAvg);
+    add_typed(::paddle::dialect::PoolNdGlobalMaxOp(nullptr), &LowerPoolNdGlobalMax);
+
+    // Prepack weight ops (hoisted into pd_op.module_init by PrepackHoist)
+    add_typed(::paddle::dialect::Conv2dMmt4dPackWeightOp(nullptr), &LowerConv2dPackWeight);
+    add_typed(::paddle::dialect::Conv2dDirectPackWeightOp(nullptr), &LowerConv2dDirectPackWeight);
+    add_typed(::paddle::dialect::Conv2dDwPackWeightOp(nullptr), &LowerConv2dDwPackWeight);
+    add_typed(::paddle::dialect::Conv2dGdwPackWeightOp(nullptr), &LowerConv2dGdwPackWeight);
+    add_typed(::paddle::dialect::MatmulMmt4dPackWeightOp(nullptr), &LowerMatmulPackWeight);
+
+    // Quantization boundary, cast, copy and constant fill
+    add_named("pd_op.requantize_linear", &LowerRequantizeLinear);
+    add_named("pd_op.cast", &LowerCast);
+    add_named("pd_op.copy", &LowerCopy);
+    add_named("pd_op.assign_value", &LowerAssignValue);
+
+    // Permute, gather and zero-copy view ops
+    add_named("pd_op.permute_single_axis", &LowerPermuteSingleAxis);
+    add_named("pd_op.gather", &LowerGather);
+    add_named("pd_op.gather_elements", &LowerGatherElements);
+    add_named("pd_op.flatten", &LowerFlatten);
+    add_named("pd_op.reshape", &LowerFlatten);
+    add_named("pd_op.squeeze", &LowerFlatten);
+    add_named("pd_op.unsqueeze", &LowerFlatten);
+    add_named("pd_op.slice", &LowerFlatten);
+
+    // Normalization, reductions and softmax
+    add_named("pd_op.layer_norm", &LowerLayerNormalization);
+    add_named("pd_op.mean", &LowerMean);
+    add_named("pd_op.sum", &LowerMean);
+    add_named("pd_op.softmax", &LowerSoftmax);
+    add_named("pd_op.log_softmax", &LowerSoftmax);
+
+    // Matrix and fused SE ops
+    add_typed(::paddle::dialect::MatmulMmt4dConstantOp(nullptr), &LowerMatmulMmt4dConstant);
+    add_named("pd_op.matmul_mmt4d", &LowerMatmulMmt4d);
+    add_typed(::paddle::dialect::SEModuleOp(nullptr), &LowerSEModule);
+
+    // Pointwise elementwise ops derived from the single core/pointwise_ops.h table.
+    for (const auto & pointwise : ::spacemit::core::kPointwiseOps) {
+        if (!pointwise.tile_elementwise) {
+            continue;
+        }
+        PADDLE_ENFORCE_EQ(pointwise.data_arity == 1U || pointwise.data_arity == 2U, true,
+                          ::common::errors::InvalidArgument("unsupported tile_elementwise arity for %s",
+                                                            pointwise.pir_name));
+        add_entry(pointwise.pir_name, pointwise.data_arity == 2U ? &LowerBinary : &LowerUnary, ::pir::TypeId());
+    }
+
+    return registry;
+}
+
+const LowerDispatchMap & SingleOutputLowerRegistry() {
+    static const auto kRegistry = BuildSingleOutputLowerRegistry();
+    return kRegistry;
+}
+
+LowerDispatchMap BuildMultiOutputLowerRegistry() {
+    const auto &     single_registry = SingleOutputLowerRegistry();
+    LowerDispatchMap registry;
+    registry.reserve(8);
+
+    const auto add_entry = [&](std::string_view op_name, LowerOpFn lower, ::pir::TypeId required_type_id) {
+        PADDLE_ENFORCE_EQ(!op_name.empty() && lower != nullptr, true,
+                          ::common::errors::InvalidArgument(
+                              "multi-output lowering entry requires non-empty op name and handler"));
+        PADDLE_ENFORCE_EQ(single_registry.count(op_name), 0U,
+                          ::common::errors::InvalidArgument(
+                              "multi-output lowering entry %s overlaps single-output registry", op_name));
+        const auto [it, inserted] = registry.emplace(op_name, LowerDispatchEntry{ lower, required_type_id });
+        PADDLE_ENFORCE_EQ(inserted, true,
+                          ::common::errors::InvalidArgument("duplicate multi-output lowering entry for %s", op_name));
+    };
+
+    add_entry("pd_op.split", &LowerSplit, ::pir::TypeId());
+    add_entry("pd_op.concat", &LowerConcat, ::pir::TypeId());
+    add_entry(::paddle::dialect::ColSumColScaleHpOp::name(), &LowerColsumColscaleHp,
+              ::pir::TypeId::get<::paddle::dialect::ColSumColScaleHpOp>());
+
+    return registry;
+}
+
+const LowerDispatchMap & MultiOutputLowerRegistry() {
+    static const auto kRegistry = BuildMultiOutputLowerRegistry();
+    return kRegistry;
+}
+
+LowerOpFn FindLowerOp(const LowerDispatchMap & registry, const ::pir::Operation & op) {
+    const auto it = registry.find(OpNameView(op));
+    if (it == registry.end()) {
+        return nullptr;
+    }
+    const auto & entry = it->second;
+    if (entry.required_type_id != ::pir::TypeId() && op.info().id() != entry.required_type_id) {
+        return nullptr;
+    }
+    return entry.lower;
+}
+
+}  // namespace
+
+bool SupportsStridedWholeOperatorOutput(const ::pir::Operation & op,
+                                        const std::vector<int64_t> & shape,
+                                        const std::vector<int64_t> & strides_elements) {
+    if (!HasNonOverlappingPositiveStrides(shape, strides_elements)) {
+        return false;
+    }
+    const auto & registry = StridedWholeOutputRegistry();
+    const auto   it       = registry.find(OpNameView(op));
+    return it != registry.end() && it->second(shape, strides_elements);
+}
+
+bool AcceptsSectionStorage(const ::pir::Operation & op, uint32_t slot, bool output,
+                           const common::Type & /*dtype*/, const std::vector<int64_t> & shape,
+                           const std::vector<int64_t> & strides_elements) {
+    const auto & registry = SectionStorageRegistry();
+    const auto   it       = registry.find(OpNameView(op));
+    if (it == registry.end()) {
+        return true;
+    }
+    if (output && !it->second.checks_output) {
+        return true;
+    }
+    return it->second.check(op, slot, output, shape, strides_elements);
+}
+
 ir::stmt::BlockRef LowerOp(const OpTileInvocation & invocation, const TileLoweringContext & ctx) {
     const auto * op = invocation.op;
-
     PADDLE_ENFORCE_NOT_NULL(op, ::common::errors::InvalidArgument("LowerOp requires a source op"));
-
-    if (op->isa<::paddle::dialect::Conv2dTransposeMmt4dOp>()) {
-        return LowerConv2dTransposeMmt4d(invocation, ctx);
+    if (const auto lower = FindLowerOp(SingleOutputLowerRegistry(), *op)) {
+        return lower(invocation, ctx);
     }
-    if (op->isa<::paddle::dialect::Conv2dTransposeMmt4dPackWeightOp>()) {
-        return LowerConv2dTransposePackWeight(invocation, ctx);
-    }
-    if (op->isa<::paddle::dialect::Conv2dIm2colMmt4dOp>()) {
-        return LowerConv2dIm2colMmt4d(invocation, ctx);
-    }
-    if (op->isa<::paddle::dialect::Conv2dExpandIm2colMmt4dOp>()) {
-        return LowerConv2dExpandIm2colMmt4d(invocation, ctx);
-    }
-    if (op->isa<::paddle::dialect::Conv2dDirectOp>()) {
-        return LowerConv2dDirect(invocation, ctx);
-    }
-    if (op->isa<::paddle::dialect::Conv2dDwOp>()) {
-        return LowerDwConv(invocation, ctx);
-    }
-    if (op->isa<::paddle::dialect::Conv2dGdwOp>()) {
-        return LowerGdwConv(invocation, ctx);
-    }
-    if (op->isa<::paddle::dialect::Pool2DAvgOp>()) {
-        return LowerPool2dAvg(invocation, ctx);
-    }
-    if (op->isa<::paddle::dialect::Pool2DMaxOp>()) {
-        return LowerPool2dMax(invocation, ctx);
-    }
-
-    if (const auto * pointwise = ::spacemit::core::FindPointwise(op->name());
-        pointwise && pointwise->tile_elementwise) {
-        return pointwise->data_arity == 2 ? LowerBinary(invocation, ctx) : LowerUnary(invocation, ctx);
-    }
-
-    // Auxiliary quantized-convolution parameter operations.
-    if (const auto scale = op->dyn_cast<::paddle::dialect::ColScaleOp>()) {
-        return LowerColScale(invocation, ctx);
-    }
-    if (const auto sum = op->dyn_cast<::paddle::dialect::ColSumOp>()) {
-        return LowerColSum(invocation, ctx);
-    }
-
-    if (op->name() == "pd_op.depth_to_space") {
-        return LowerDepthToSpace(invocation, ctx);
-    }
-    if (op->name() == "pd_op.resize2d") {
-        return LowerResize2d(invocation, ctx);
-    }
-
-    // Global pool operations retain their existing full-axis lowerer.
-
-    if (const auto pool = op->dyn_cast<::paddle::dialect::PoolNdGlobalAvgOp>()) {
-        return LowerPoolNdGlobalAvg(invocation, ctx);
-    }
-    if (const auto pool = op->dyn_cast<::paddle::dialect::PoolNdGlobalMaxOp>()) {
-        return LowerPoolNdGlobalMax(invocation, ctx);
-    }
-
-    // Conv2d weight pack (pd_op.conv2d_mmt4d_pack_weight), hoisted into
-    // pd_op.module_init by PrepackHoist.
-    if (const auto pack = op->dyn_cast<::paddle::dialect::Conv2dMmt4dPackWeightOp>()) {
-        return LowerConv2dPackWeight(invocation, ctx);
-    }
-
-    // Direct-conv weight pack (pd_op.conv2d_direct_pack_weight), hoisted by
-    // PrepackHoist.
-    if (const auto pack = op->dyn_cast<::paddle::dialect::Conv2dDirectPackWeightOp>()) {
-        return LowerConv2dDirectPackWeight(invocation, ctx);
-    }
-
-    // Depthwise weight pack (pd_op.conv2d_dw_pack_weight), hoisted by PrepackHoist.
-    if (const auto pack = op->dyn_cast<::paddle::dialect::Conv2dDwPackWeightOp>()) {
-        return LowerConv2dDwPackWeight(invocation, ctx);
-    }
-
-    // Grouped depthwise weight pack (pd_op.conv2d_gdw_pack_weight), hoisted by PrepackHoist.
-    if (const auto pack = op->dyn_cast<::paddle::dialect::Conv2dGdwPackWeightOp>()) {
-        return LowerConv2dGdwPackWeight(invocation, ctx);
-    }
-
-    // Matmul rhs pack (pd_op.matmul_mmt4d_pack_weight): the rank-2 rhs packs
-    // through the generic spe_pack kernel.
-    if (const auto pack = op->dyn_cast<::paddle::dialect::MatmulMmt4dPackWeightOp>()) {
-        return LowerMatmulPackWeight(invocation, ctx);
-    }
-
-    // Fused int8 -> int8 requantization (pd_op.requantize_linear): one
-    // spe_requantize_2d with explicit byte offsets/row strides and scalar
-    // encodings. Preserve the established row/column partition independently
-    // of ordinary elementwise coalescing.
-    if (op->name() == "pd_op.requantize_linear") {
-        return LowerRequantizeLinear(invocation, ctx);
-    }
-
-    // Cast (pd_op.cast): dtype-changing unary op lowered through spe_cast_2d. The
-    // specialization pass may also insert one for init-time bias conversion.
-    if (op->name() == "pd_op.cast") {
-        return LowerCast(invocation, ctx);
-    }
-
-    // Copy (pd_op.copy): initializer ownership during init, or a windowed
-    // transfer from prepared storage into the caller's runtime output buffer.
-    if (op->name() == "pd_op.copy") {
-        return LowerCopy(invocation, ctx);
-    }
-
-    if (op->name() == "pd_op.assign_value") {
-        return LowerAssignValue(invocation, ctx);
-    }
-
-    // Permute single axis (pd_op.permute_single_axis): one elementary axis move
-    // -> spe_permute / spe_memcpy. Atomic (untiled) so it reads/writes full
-    // tensors on one worker. A general transpose is decomposed into a chain of
-    // these by the specialization pass, so lowering never sees an arbitrary perm.
-    if (op->name() == "pd_op.permute_single_axis") {
-        return LowerPermuteSingleAxis(invocation, ctx);
-    }
-
-    // Gather materializes independent output stripes from explicit index coordinates.
-    if (op->name() == "pd_op.gather") {
-        return LowerGather(invocation, ctx);
-    }
-    if (op->name() == "pd_op.gather_elements") {
-        return LowerGatherElements(invocation, ctx);
-    }
-
-    // Bufferization owns the bound result views and any required storage
-    // copies. These alias operations emit no data movement themselves.
-    if (op->name() == "pd_op.flatten" || op->name() == "pd_op.reshape" || op->name() == "pd_op.squeeze" ||
-        op->name() == "pd_op.unsqueeze" || op->name() == "pd_op.slice") {
-        return LowerFlatten(invocation, ctx);
-    }
-
-    // LayerNorm consumes complete normalization rows in the worker's region.
-    if (op->name() == "pd_op.layer_norm") {
-        return LowerLayerNormalization(invocation, ctx);
-    }
-
-    if (op->name() == "pd_op.mean" || op->name() == "pd_op.sum") { return LowerMean(invocation, ctx); }
-
-    // Both variants share partitioning, worker geometry and workspace; only
-    // their final numerical kernels differ.
-    if (op->name() == "pd_op.softmax" || op->name() == "pd_op.log_softmax") {
-        return LowerSoftmax(invocation, ctx);
-    }
-
-    // Matmul with a pre-packed constant rhs (pd_op.matmul_mmt4d_constant).
-    if (const auto mm = op->dyn_cast<::paddle::dialect::MatmulMmt4dConstantOp>()) {
-        return LowerMatmulMmt4dConstant(invocation, ctx);
-    }
-    // Matmul with a runtime rhs (pd_op.matmul_mmt4d): attention's QK^T / PV.
-    // Nothing is pre-packed, so both operands are packed inside the group.
-    if (op->name() == "pd_op.matmul_mmt4d") {
-        return LowerMatmulMmt4d(invocation, ctx);
-    }
-
-    // Squeeze-and-excitation module (pd_op.se_module): GAP + two 1x1 FCs
-    // (spe_mv) + independent activations + broadcast mul.
-    if (const auto se = op->dyn_cast<::paddle::dialect::SEModuleOp>()) {
-        return LowerSEModule(invocation, ctx);
-    }
-
     PADDLE_THROW(::common::errors::InvalidArgument("pd_op %s has no spine-kernel lowering", op->name()));
 }
 
@@ -913,14 +1123,8 @@ ir::stmt::BlockRef LowerOpMulti(const OpTileInvocation & invocation, const TileL
                       ::common::errors::InvalidArgument("lowering requires explicitly registered operand accesses"));
     PADDLE_ENFORCE_GE(invocation.outputs.size(), 1U,
                       ::common::errors::InvalidArgument("lowering requires at least one output"));
-    if (invocation.op->name() == "pd_op.split") {
-        return LowerSplit(invocation, ctx);
-    }
-    if (invocation.op->name() == "pd_op.concat") {
-        return LowerConcat(invocation, ctx);
-    }
-    if (invocation.op->isa<::paddle::dialect::ColSumColScaleHpOp>()) {
-        return LowerColsumColscaleHp(invocation, ctx);
+    if (const auto lower = FindLowerOp(MultiOutputLowerRegistry(), *invocation.op)) {
+        return lower(invocation, ctx);
     }
     PADDLE_ENFORCE_EQ(invocation.outputs.size(), 1U,
                       ::common::errors::InvalidArgument("this compute family requires one output"));
