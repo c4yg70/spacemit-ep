@@ -16,6 +16,14 @@ MatMul 绑定原节点的结果和来源信息。
 
 ## 通用算子
 
+[生成器] 从两个方言各自的 `ops.yaml` 生成只读的 [PD 构图描述表] 和 [CINN 构图描述表]。
+通用构造器按完整算子名查一次 `PdOpSchema`，按声明顺序收集参数。描述表保存常规输入计数、属性名、类型和物化标志。
+`OpInferRule` 独立选择静态推断、符号推断和输出类型构造策略。
+
+PD 构造器将每个 `Tensor` 或 `Tensor[]` 参数计为一个常规输入。常规输入之后的 SSA 值可以占用可物化的属性槽，
+例如 `reshape` 接受已有的形状张量后，下个参数对应 `result_axis_roles`。`pad` 的 `pad_value` 保留为属性。
+未登记的名称沿用一个常规输入和空属性列表。CINN 保留全部属性，参数收集器沿用计数 1，此值不限制实际的张量输入数量。
+
 下表按 YAML 的张量参数和结果次序列出定义。`?` 表示 schema 明确标注为可选的张量槽位，`Tensor[]` 表示张量列表。构造参数的 `*` 表示通用 `BuildPdOperation` 可把该参数物化成 SSA 操作数，标量用 `pd_op.full`，整数数组用一维 INT64 `pd_op.assign_value`。未标星号的构造参数为属性。 [YAML 定义] [通用构造]
 
 表中的 `=` 为 YAML 声明值。通用 `Build` 自动补齐的值集中在 `AddPdDefaultAttributes`，包括 `gather`、`concat`、`empty`、`full`、`scale`、`accuracy_check`、`isclose`、`yolo_decode` 的部分参数。量化槽位补齐和各自的 InferMeta、符号推断或执行属性解析还有独立的缺省规则。通用 `Build` 允许调用方传入显式结果类型，通用类挂接静态和符号形状推断接口。 [通用构造] [静态推断] [符号推断] [量化操作数]
@@ -337,7 +345,9 @@ PIR 运行时的顶层模块、张量列表和 region 终结操作如下。 [PIR
 [方言注册]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/op_dialect.cc#L21
 [YAML 定义]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/ops.yaml
 [生成器]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/gen_generic_op.py
-[通用构造]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h#L1027
+[PD 构图描述表]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h#L57
+[CINN 构图描述表]: ../src/paddle/cinn/hlir/dialect/operator/ir/cinn_op.h#L14
+[通用构造]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/pd_op.h#L1052
 [推断规则表]: ../src/paddle/fluid_meta/pir/dialect/operator/interface/infer_rule.cc
 [字面量读取]: ../src/paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h
 [初始化准备]: tile_compiler/frontend_canonicalization.md#preparation-and-runtime-consumers

@@ -5,9 +5,9 @@
 # Lightweight generic-op codegen for the Paddle operator dialects used by the
 # CINN lowering (pd_op in paddle::dialect, cinn_op in cinn::dialect).
 #
-# Reads two attribute-spec YAML files and emits, next to each source YAML:
-#   pd_op:           pd_op.h            / pd_op_type_ids.cc
-#   cinn_op_attrs:   cinn_op.h          / cinn_op_type_ids.cc
+# Reads each dialect's ops.yaml and emits the header and type IDs beside it:
+#   pd_op:   pd_op.h   / pd_op_type_ids.cc
+#   cinn_op: cinn_op.h / cinn_op_type_ids.cc
 #
 # The generated ops are *generic*: every op carries a uniform Build() that
 # routes attribute materialization and output-type inference through the shared
@@ -124,10 +124,21 @@ def parse_args(args_str):
     return inputs, attrs
 
 
-def gen_attr_specs_fn(ops, prefix, materialize):
+def gen_op_schemas(ops, prefix):
+    """Sort only the lookup table. Registration and type IDs retain YAML order."""
     lines = []
-    for op in ops:
-        _, attrs = parse_args(op["args"])
+    materialize = prefix == "pd_op"
+    previous = None
+    for op in sorted(ops, key=lambda entry: entry["op"]):
+        op_name = f'{prefix}.{op["op"]}'
+        if op_name == previous:
+            raise ValueError(f"Duplicate operator schema: {op_name}")
+        previous = op_name
+        inputs, attrs = parse_args(op["args"])
+        # CINN never materializes attributes. Its shared argument collector
+        # has always used the default input threshold, regardless of arity.
+        if not materialize:
+            inputs = 1
         specs = []
         for typ, name in attrs:
             kind = attr_kind(typ)
@@ -137,26 +148,14 @@ def gen_attr_specs_fn(ops, prefix, materialize):
             )
             specs.append('{{"{}", Kind::{}{}}}'.format(
                 name, kind, ", true" if mat else ""))
-        if not specs:
-            continue
-        if len(specs) == 1:
-            lines.append('  if (op_name == "{}.{}")\n    return {{{}}};'.format(
-                prefix, op["op"], specs[0]))
+        start = f'    {{"{op_name}", {inputs}, {{'
+        row = start + ", ".join(specs) + "}},"
+        if len(row) <= 100:
+            lines.append(row)
         else:
-            rest = ",\n".join("            " + s for s in specs[1:])
-            lines.append(
-                '  if (op_name == "{}.{}")\n    return {{{},\n{}}};'.format(
-                    prefix, op["op"], specs[0], rest))
-    return "\n".join(lines)
-
-
-def gen_regular_inputs(ops, prefix):
-    lines = []
-    for op in ops:
-        inputs, _ = parse_args(op["args"])
-        if inputs != 1:
-            lines.append('  if (op_name == "{}.{}") return {};'.format(
-                prefix, op["op"], inputs))
+            lines.append(start)
+            lines.extend(f"      {spec}," for spec in specs)
+            lines.append("    }},")
     return "\n".join(lines)
 
 
@@ -196,9 +195,12 @@ PD_OP_H_TEMPLATE = r"""// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. A
 
 #pragma once
 
+#include <algorithm>
+#include <initializer_list>
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "paddle/fluid_meta/pir/dialect/operator/ir/assign_value.h"
 #include "paddle/fluid_meta/pir/dialect/operator/ir/op_attribute.h"
@@ -241,13 +243,41 @@ struct PdAttributeSpec {
   bool materialize_as_input{false};
 };
 
-inline std::size_t GetPdRegularInputCount(std::string_view op_name);
+// Construction metadata only. Inference and output selection use OpInferRule.
+struct PdOpSchema {
+  std::string_view name;
+  std::size_t regular_input_count;
+  std::initializer_list<PdAttributeSpec> attributes;
+};
+
+template <std::size_t N>
+inline const PdOpSchema& LookupOpSchema(const PdOpSchema (&schemas)[N],
+                                        std::string_view op_name) {
+  const auto* end = schemas + N;
+  const auto* it = std::lower_bound(
+      schemas, end, op_name, [](const PdOpSchema& schema, std::string_view name) {
+        return schema.name < name;
+      });
+  // Handwritten ops can use the generic builder without a YAML entry.
+  static constexpr PdOpSchema fallback{"", 1, {}};
+  return it != end && it->name == op_name ? *it : fallback;
+}
+
+inline const PdOpSchema& GetPdOpSchema(std::string_view op_name) {
+  using Kind = PdAttributeKind;
+  static constexpr PdOpSchema schemas[] = {
+@@OP_SCHEMAS@@
+  };
+  return LookupOpSchema(schemas, op_name);
+}
+
+inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
+  return GetPdOpSchema(op_name).regular_input_count;
+}
 
 inline std::vector<PdAttributeSpec> GetPdAttributeSpecs(
     std::string_view op_name) {
-  using Kind = PdAttributeKind;
-@@ATTR_SPECS@@
-  return {};
+  return GetPdOpSchema(op_name).attributes;
 }
 
 inline ::pir::Attribute MakePdAttribute(PdAttributeKind kind, bool value) {
@@ -402,27 +432,19 @@ inline ::pir::Value MaterializePdAttributeInput(
     const ::pir::Attribute& attribute);
 
 struct PdBuildState {
-  PdBuildState(::pir::Builder& build,
-               ::pir::OperationArgument& operation_argument,
-               std::vector<PdAttributeSpec> specifications)
-      : builder(build),
-        argument(operation_argument),
-        attribute_specs(std::move(specifications)),
-        op_name(GetPdOpName(operation_argument)),
-        regular_input_count(GetPdRegularInputCount(op_name)) {}
   ::pir::Builder& builder;
   ::pir::OperationArgument& argument;
-  std::vector<PdAttributeSpec> attribute_specs;
-  std::string op_name;
+  const std::string& op_name;
+  const PdOpSchema& schema;
   std::size_t attribute_index{0};
   std::size_t value_input_count{0};
-  std::size_t regular_input_count{0};
 };
 
 inline void CollectPdBuildArgument(PdBuildState& state, ::pir::Value value) {
-  if (state.value_input_count >= state.regular_input_count &&
-      state.attribute_index < state.attribute_specs.size() &&
-      state.attribute_specs[state.attribute_index].materialize_as_input) {
+  const auto& attrs = state.schema.attributes;
+  if (state.value_input_count >= state.schema.regular_input_count &&
+      state.attribute_index < attrs.size() &&
+      attrs.begin()[state.attribute_index].materialize_as_input) {
     ++state.attribute_index;
   }
   ++state.value_input_count;
@@ -461,7 +483,7 @@ inline void CollectPdBuildArgument(PdBuildState& state,
     }
   }
   auto remaining = attributes;
-  for (const auto& specification : state.attribute_specs) {
+  for (const auto& specification : state.schema.attributes) {
     if (!specification.materialize_as_input) continue;
     const auto iterator = remaining.find(specification.name);
     if (iterator == remaining.end()) continue;
@@ -483,12 +505,12 @@ inline void CollectPdBuildArgument(PdBuildState& state,
 
 template <typename T>
 inline void CollectPdBuildArgument(PdBuildState& state, const T& value) {
-  if (state.attribute_index >= state.attribute_specs.size()) {
+  if (state.attribute_index >= state.schema.attributes.size()) {
     throw std::invalid_argument("unexpected attribute argument for " +
                                 state.op_name);
   }
   const auto& specification =
-      state.attribute_specs[state.attribute_index++];
+      state.schema.attributes.begin()[state.attribute_index++];
   auto attribute = MakePdAttribute(specification.kind, value);
   if (specification.materialize_as_input) {
     state.argument.AddInput(MaterializePdAttributeInput(
@@ -793,13 +815,14 @@ template <typename... Args>
 inline void BuildPdOperation(::pir::Builder& builder,
                              ::pir::OperationArgument& argument,
                              const Args&... args) {
-  PdBuildState state{builder, argument, GetPdAttributeSpecs(GetPdOpName(argument))};
+  const auto op_name = GetPdOpName(argument);
+  PdBuildState state{builder, argument, op_name, GetPdOpSchema(op_name)};
   (CollectPdBuildArgument(state, args), ...);
   AddPdDefaultAttributes(builder, argument);
-  NormalizeQuantizationOperands(GetPdOpName(argument), &argument.inputs,
+  NormalizeQuantizationOperands(op_name, &argument.inputs,
                                 &argument.attributes, builder.ir_context());
   AddPdOutputTypes(argument);
-  if (GetPdOpName(argument) == "pd_op.reshape") {
+  if (op_name == "pd_op.reshape") {
     if (argument.output_types.size() != 1)
       throw std::invalid_argument("reshape requires one result");
     (void)GetReshapeResultRoles(argument.attributes, argument.output_types.front());
@@ -899,11 +922,6 @@ inline ::pir::Value MaterializePdAttributeInput(
   throw std::invalid_argument("unsupported PD mutable attribute kind");
 }
 
-inline std::size_t GetPdRegularInputCount(std::string_view op_name) {
-@@REGULAR_INPUTS@@
-  return 1;
-}
-
 #define PD_DEFINE_GENERIC_OP(op_type, op_name)                             \
   class op_type : public ::pir::Op<op_type,                               \
                                    ::paddle::dialect::InferMetaInterface,  \
@@ -974,7 +992,7 @@ PD_TYPE_IDS_TEMPLATE = r"""// SPDX-FileCopyrightText: Copyright (c) 2026 Spacemi
 CINN_OP_H_TEMPLATE = r"""// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT. All rights reserved.
 // SPDX-License-Identifier: MIT
 //
-// GENERATED by gen_generic_op.py from cinn_op_attrs.yaml — do not edit.
+// GENERATED by gen_generic_op.py from ops.yaml — do not edit.
 
 #pragma once
 
@@ -984,11 +1002,18 @@ CINN_OP_H_TEMPLATE = r"""// SPDX-FileCopyrightText: Copyright (c) 2026 SpacemiT.
 
 namespace cinn::dialect {
 
-inline std::vector<paddle::dialect::PdAttributeSpec> GetCinnAttributeSpecs(
+inline const paddle::dialect::PdOpSchema& GetCinnOpSchema(
     std::string_view op_name) {
   using Kind = paddle::dialect::PdAttributeKind;
-@@ATTR_SPECS@@
-  return {};
+  static constexpr paddle::dialect::PdOpSchema schemas[] = {
+@@OP_SCHEMAS@@
+  };
+  return paddle::dialect::LookupOpSchema(schemas, op_name);
+}
+
+inline std::vector<paddle::dialect::PdAttributeSpec> GetCinnAttributeSpecs(
+    std::string_view op_name) {
+  return GetCinnOpSchema(op_name).attributes;
 }
 
 inline bool GetCinnBooleanAttribute(const ::pir::OperationArgument& argument,
@@ -1160,9 +1185,9 @@ template <typename... Args>
 inline void BuildCinnOperation(::pir::Builder& builder,
                                ::pir::OperationArgument& argument,
                                const Args&... args) {
-  paddle::dialect::PdBuildState state{builder,
-                                      argument,
-                                      GetCinnAttributeSpecs(paddle::dialect::GetPdOpName(argument))};
+  const auto op_name = paddle::dialect::GetPdOpName(argument);
+  paddle::dialect::PdBuildState state{builder, argument, op_name,
+                                      GetCinnOpSchema(op_name)};
   (paddle::dialect::CollectPdBuildArgument(state, args), ...);
   AddCinnDefaultAttributes(argument);
   if (argument.output_types.empty())
@@ -1213,8 +1238,7 @@ def main():
     pd_ops = load_ops(pd_yaml)
     pd_h = render(
         PD_OP_H_TEMPLATE,
-        ATTR_SPECS=gen_attr_specs_fn(pd_ops, "pd_op", materialize=True),
-        REGULAR_INPUTS=gen_regular_inputs(pd_ops, "pd_op"),
+        OP_SCHEMAS=gen_op_schemas(pd_ops, "pd_op"),
         OP_LIST=gen_op_list(pd_ops, "PD_DEFINE_GENERIC_OP", "pd_op."),
         TYPE_ID_DECLS=gen_decl_type_ids(pd_ops, "paddle::dialect"),
         OP_XMACRO=gen_op_xmacro(pd_ops),
@@ -1231,7 +1255,7 @@ def main():
     cinn_dir = cinn_yaml.parent
     cinn_h = render(
         CINN_OP_H_TEMPLATE,
-        ATTR_SPECS=gen_attr_specs_fn(cinn_ops, "cinn_op", materialize=False),
+        OP_SCHEMAS=gen_op_schemas(cinn_ops, "cinn_op"),
         OP_LIST=gen_op_list(cinn_ops, "CINN_DEFINE_GENERATED_OP", "cinn_op."),
         TYPE_ID_DECLS=gen_decl_type_ids(cinn_ops, "cinn::dialect"),
     )
