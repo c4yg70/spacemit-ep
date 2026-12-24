@@ -142,9 +142,17 @@ include(ExternalProject)
 # ISL uses Autotools even when the parent project uses Ninja.
 find_program(ISL_MAKE_EXECUTABLE NAMES gmake make REQUIRED)
 set(ISL_INSTALL_DIR ${CMAKE_BINARY_DIR}/thirdparty/isl)
+# Autotools does not consume CMake's compiler launchers. Only prepend the
+# optional executable for ISL, keeping toolchain discovery on the real CC.
+set(_isl_launcher "")
+if(ISL_COMPILER_LAUNCHER)
+  set(_isl_launcher "${ISL_COMPILER_LAUNCHER} ")
+endif()
 set(ISL_CONFIGURE_ENV
-    CC=${CMAKE_C_COMPILER} CXX=${CMAKE_CXX_COMPILER} AR=${CMAKE_AR}
+    "CC=${_isl_launcher}${CMAKE_C_COMPILER}"
+    "CXX=${_isl_launcher}${CMAKE_CXX_COMPILER}" AR=${CMAKE_AR}
     RANLIB=${CMAKE_RANLIB} CFLAGS=-fPIC CXXFLAGS=-fPIC)
+unset(_isl_launcher)
 set(ISL_CONFIGURE_HOST_ARGS)
 if(CMAKE_CROSSCOMPILING)
   execute_process(

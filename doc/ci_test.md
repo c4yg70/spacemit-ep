@@ -219,14 +219,41 @@ python3 test/ci_test/common/report.py \
   [`scripts/run_unit_tests.sh`](../scripts/run_unit_tests.sh)、`scripts/check_gtest_results.py` 与 `SHA256SUMS.txt`
   压缩为 `unit-tests-<platform>.tar.xz`（约 21–23 MiB）上传为 `unit-tests-<platform>` 制品（`release.yml` 保持 `build-tests: false` 不受影响）。
 - **`test-x86_64`（`ubuntu-24.04`）**：下载 `unit-tests-x86_64` 制品，校验 SHA-256 与动态库解析路径后运行
-  对应分层的全部 5 个测试二进制，并附跑 `SPERT_BACKEND=spacemit-k1` 快速集；GTest JSON 结果归档为 `unit-test-results-x86_64`。
+  对应分层的全部 5 个测试二进制，并以 `SPERT_BACKEND=spacemit-k1` 再跑同一分层。GTest JSON 结果归档为 `unit-test-results-x86_64`。
 - **`test-k3`（`[self-hosted, linux, riscv64, spacemit-k3]`）**：零 JavaScript Action 依赖，先校验 `riscv64` 与
   SpacemiT K3 设备树，通过 GitHub REST API（`permissions: { actions: read }`，使用 `0600` 临时 `curl` 配置文件并按 1 MiB 并发 HTTP Range 分片拉取，签名 URL 到期前自动刷新，下载完成即清除配置文件与 `GH_TOKEN`）获取 `unit-tests-riscv64` 制品，校验 SHA-256 与全部 5 个二进制的 `ldd` 装载路径，随后在真机上执行对应分层测试并由 `check_gtest_results.py` 汇总结果。
-- **分层策略**：`pull_request` 默认跑 `fast` 集，`push` 到 `main` 跑 `full` 集，`workflow_dispatch` 可通过
-  `test_tier` 选择 `fast` 或 `full`。
+- 仅 GitHub Release 发布事件（`release.published`）运行 `full`。PR、`main` 推送、手动和定期构建统一运行
+  `fast`。手动触发时用 `clean_build` 控制是否绕过编译缓存，已移除 `test_tier` 输入。
+  发布事件下的单测与 [发布打包](../.github/workflows/release.yml) 独立执行，单测结果不控制发布。
 - **公开仓库自托管 Runner 安全要求**：由于 `test-k3` 会在自托管 K3 硬件上执行 PR 编译产物，仓库设置
   **Settings → Actions → General → Fork pull request workflows** 必须开启
   **Require approval for all outside collaborators**，维护者在审批 `build-approval` 前应先审查 PR 改动（包含工作流、脚本与 C++ 测试代码）。
+
+### 编译缓存
+
+[build-ep](../.github/actions/build-ep/action.yml) 默认关闭 ccache。Build EP 的三个平台分别缓存编译结果，
+每次仍会重新配置、链接、安装并检查 SDK。工作流不缓存构建目录、安装目录或测试包。
+
+| 触发条件 | 测试分层 | 编译缓存 |
+| --- | --- | --- |
+| PR、普通手动构建 | fast | 恢复匹配的归档，不上传 |
+| 推送到 main | fast | 恢复后在 SDK 检查通过时保存新归档 |
+| 每周一北京时间 03:17、手动勾选 `clean_build` | fast | 不读取或写入，也不启用编译器 launcher |
+| 发布 GitHub Release | full | 同上 |
+
+所有 Build EP 触发方式仍需 `build-approval` 审批。工具链压缩包沿用单独的 SHA-256 校验与缓存。
+首次运行或缓存恢复失败时从源码构建，ccache 安装失败时回退到常规编译。
+
+编译缓存按运行系统、架构、目标平台、测试开关、编译器、工具链、SDK 依赖和构建参数隔离。
+完整键包含提交 SHA，未精确命中时按相同配置的前缀恢复最近归档。ccache 逐个检查源文件、头文件与编译命令。
+每个平台的本地缓存上限合计为 768 MiB。x86_64 将其中 512 MiB 分给宿主 SDK，另外两份各 128 MiB
+分给嵌套的 glibc 和 musl 设备 core。缓存构建关闭 C++20 模块扫描，避免对未使用模块的 CINN
+引入 ccache 不支持的 GCC 参数。ISL 经 `ISL_COMPILER_LAUNCHER` 把同一个启动脚本传给 Autotools。
+
+在构建作业的 Summary 中分别查看 `sdk`（其余目标）、`cinn`、`isl`、`glibc-core` 和 `musl-core`
+（后两项仅 x86_64）的 `Cacheable calls`、`Hits`、`Misses` 和不可缓存原因。统计日志只覆盖本次构建。
+验证复用时可在 main 成功保存归档后对同一提交手动触发普通构建，检查各组的编译次数与命中率，
+再勾选 `clean_build` 对照。Actions 恢复归档成功只说明拿到了缓存文件。
 
 ## GitLab CI 接入
 
