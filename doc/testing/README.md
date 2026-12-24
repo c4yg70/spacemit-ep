@@ -12,6 +12,7 @@ test/
   common/                        共享图构建器与测试辅助
   framework/                     EP 框架核心类型、分区算法与 ORT 图导入
   plugin/                        公共头文件命名空间编译期校验（随 framework 构建）
+  python/                        onnxruntime_ep_spacemit Python 包单元测试
   optimizer/                     共享 PIR 前端优化器、QDQ/模式融合、规范化与符号形状
   backend/
     default/
@@ -57,6 +58,7 @@ CTest 注册项如下：
 | `backend.default.fast` / `backend.default.extended` | `fast;full` / `full` | Default 运行时与算子快速 / 扩展集 |
 | `contrib_ops.fast` / `contrib_ops.extended` | `fast;full` / `full` | Contrib 算子快速集 / 死亡测试扩展集 |
 | `spine_kernel_ext.fast` / `spine_kernel_ext.extended` | `fast;full` / `full` | 扩展核快速集 / 大矩阵扩展集 |
+| `python.onnxruntime_ep_spacemit` | `fast;full` | `onnxruntime_ep_spacemit` Python 包单测（标准库离线用例 + 安装 ORT 时的真实 `SessionOptions` 用例） |
 | `e2e_models.unit_tests` | `fast;full` | `test/e2e_models/` 框架自身离线单测（仅依赖 Python 标准库） |
 | `e2e_models.fast` / `e2e_models.full` | `e2e` | 可选（需 `SPACEMIT_EP_ENABLE_E2E_TESTS=ON` 且 `SPACEMIT_EP_BUILD_TOOLS=ON`）：真实 ONNX 模型端到端验证 |
 

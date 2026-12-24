@@ -51,7 +51,9 @@ EP 不加载算子插件，注册内容不参与图分区、后端校验或执�
 C++ 帮助函数 `AppendSpacemiTEpToSessionOptions` 会在缺省时启用 INT8 QDQ 并关闭 ORT intra-op、inter-op
 spinning。它在调用方未指定优化器禁用列表时默认禁用 `WeightBiasQuantization`。EPC 编译入口
 直接禁用此变换。这样可以避免 ORT 在分区前将源图中的浮点 bias 额外舍入到 INT32。
-Python 的 `onnxruntime_ep_spacemit` 提供库路径与 EP 名称，SessionOptions 由调用方设置。
+Python 的 `onnxruntime_ep_spacemit` 提供库路径、EP 名称查询及 `init_default_session_config`
+默认 `SessionOptions` 装载辅助函数（补齐上述 4 项配置并将未设置的 ORT intra/inter-op 线程数缺省设为 1，保留显式配置），
+EP 注册与设备挂载仍由调用方显式完成。
 [工厂入口](../src/frontend/onnxruntime/spacemit_ep_lib_entry.cc) ·
 [C++ SDK](../include/onnxruntime_ep_spacemit_env.h.in) ·
 [Python 及参数示例](configuration_reference.md#ort-sessionoptions)

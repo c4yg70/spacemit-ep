@@ -4,6 +4,7 @@
 if(SPACEMIT_EP_BUILD_TESTS)
   add_subdirectory(common)
   add_subdirectory(plugin)
+  add_subdirectory(python)
   add_subdirectory(framework)
   add_subdirectory(optimizer)
   add_subdirectory(backend)

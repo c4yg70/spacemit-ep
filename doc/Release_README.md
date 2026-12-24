@@ -127,11 +127,7 @@ import onnxruntime_ep_spacemit
 ort.register_execution_provider_library("spacemit_ep", onnxruntime_ep_spacemit.get_library_path())
 device = next(d for d in ort.get_ep_devices() if d.ep_name == onnxruntime_ep_spacemit.get_ep_name())
 
-options = ort.SessionOptions()
-options.add_session_config_entry("session.qdqisint8allowed", "1")
-options.add_session_config_entry("optimization.disable_specified_optimizers", "WeightBiasQuantization")
-options.add_session_config_entry("session.inter_op.allow_spinning", "0")
-options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+options = onnxruntime_ep_spacemit.init_default_session_config()
 options.add_provider_for_devices(
     [device],
     {"SPACEMIT_EP_IMPL_BACKEND": "default", "SPACEMIT_EP_INTRA_THREAD_NUM": "4"},
@@ -142,7 +138,8 @@ input_data = np.ones((1, 3, 224, 224), dtype=np.float32)
 outputs = session.run(None, {session.get_inputs()[0].name: input_data})
 ```
 
-导入 `onnxruntime_ep_spacemit` 仅提供库路径和 EP 名称查询，不会隐式修改 ORT；配置 `add_provider_for_devices` 后不要再用 `providers=` 覆盖。
+- `init_default_session_config(session_options=None)` 一步装载 SpacemiT EP 推荐的 ORT 默认会话配置（`session.qdqisint8allowed=1`、`optimization.disable_specified_optimizers=WeightBiasQuantization`、`session.inter_op.allow_spinning=0`、`session.intra_op.allow_spinning=0`，以及未设置时将 `intra_op_num_threads` 与 `inter_op_num_threads` 缺省设为 `1`）。支持传入已有 `ort.SessionOptions` 原地补齐（保留已显式设置的项及非零线程数），调用方也可以在返回后自行修改。
+- 导入 `onnxruntime_ep_spacemit` 不会隐式导入或修改 ORT；注册 EP 与配置 `add_provider_for_devices` 由调用方显式完成，配置后不要再用 `providers=` 覆盖。
 
 ### onnx_test_runner 精度测试
 
