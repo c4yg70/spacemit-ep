@@ -4,9 +4,13 @@
 #include "backend/tile_compiler/spine_tile_compiler_capability.h"
 #include "backend/spine_graph_validation.h"
 #include "core/env.h"
+#include "core/spine_exception.h"
 #include "framework/spine_graph.h"
 #include "optimizer/spine_graph_transformer.h"
 #include "paddle/frontend/op_utils.h"
+
+#include <string_view>
+#include <unordered_map>
 
 namespace spacemit::backend {
 
@@ -27,11 +31,17 @@ using ::spacemit::core::SpineDims;
 
 namespace {
 
+using TileSupportFn = bool (*)(const SpineNode &, const framework::SpineGraph *);
+
+bool AlwaysSupported(const SpineNode &, const framework::SpineGraph *) {
+    return true;
+}
+
 bool HasTypedUnaryIo(const SpineNode & op) {
     return op.InputCount() == 1U && op.OutputCount() == 1U && op.InputPtr(0) != nullptr && op.OutputPtr(0) != nullptr;
 }
 
-bool SupportsHardUnary(const SpineNode & op) {
+bool SupportsHardUnary(const SpineNode & op, const framework::SpineGraph *) {
     if (!HasTypedUnaryIo(op) || op.Input(0).Type() != op.Output(0).Type()) {
         return false;
     }
@@ -134,14 +144,14 @@ bool HasStaticPositiveRank4Shape(const SpineDims & shape, DLDataType dtype) {
     return true;
 }
 
-bool SupportsCast(const SpineNode & op) {
+bool SupportsCast(const SpineNode & op, const framework::SpineGraph *) {
     if (!HasTypedUnaryIo(op)) {
         return false;
     }
     return IsSupportedScalarDType(op.Input(0).Type()) && IsSupportedScalarDType(op.Output(0).Type());
 }
 
-bool SupportsNumericAbs(const SpineNode & op) {
+bool SupportsNumericAbs(const SpineNode & op, const framework::SpineGraph *) {
     if (!HasTypedUnaryIo(op) || !IsSupportedNumericTensor(op.Input(0)) || !IsSupportedNumericTensor(op.Output(0)) ||
         op.Input(0).Type() != op.Output(0).Type() || op.Input(0).Dim() != op.Output(0).Dim()) {
         return false;
@@ -149,7 +159,7 @@ bool SupportsNumericAbs(const SpineNode & op) {
     return HasStaticPositiveRank4Shape(op.Output(0).Dim(), op.Output(0).Type());
 }
 
-bool SupportsNumericClip(const SpineNode & op) {
+bool SupportsNumericClip(const SpineNode & op, const framework::SpineGraph *) {
     if (op.InputCount() < 1 || op.InputCount() > 3 || op.OutputCount() != 1 || !op.InputPtr(0) || !op.OutputPtr(0)) {
         return false;
     }
@@ -227,7 +237,7 @@ bool SupportsLogicalOrBitwise(const SpineNode & op, bool logical) {
     return SupportsStaticRank4Broadcast(op);
 }
 
-bool SupportsResize(const SpineNode & op) {
+bool SupportsResize(const SpineNode & op, const framework::SpineGraph *) {
     if (op.InputCount() != 3 || op.OutputCount() != 1 || !op.InputPtr(0) || !op.InputPtr(2) || !op.OutputPtr(0) ||
         !op.Input(2).IsConstant() || op.Input(2).Type() != core::dtype::kFloat32 ||
         op.Input(2).Dim() != SpineDims{ 4 }) {
@@ -275,7 +285,7 @@ bool SupportsResize(const SpineNode & op) {
     return op.Attributes().count("axes") == 0 && text("keep_aspect_ratio_policy", "stretch") == "stretch";
 }
 
-bool SupportsSlice(const SpineNode & op) {
+bool SupportsSlice(const SpineNode & op, const framework::SpineGraph *) {
     // Static positive-step Slice. Explicit steps are folded from initializer
     // bytes before partitioning; reverse views remain outside this contract.
     if ((op.InputCount() < 3 || op.InputCount() > 5) || op.OutputCount() != 1 || !op.InputPtr(0) || !op.OutputPtr(0) ||
@@ -317,6 +327,300 @@ bool SupportsSlice(const SpineNode & op) {
     return true;
 }
 
+bool SupportsPool2d(const SpineNode & op, const framework::SpineGraph *) {
+    // Local 1D/3D semantic ops execute in Default; TC lowers only Pool2D.
+    return op.InputCount() > 0 && op.InputPtr(0) && op.Input(0).Dim().size() == 4;
+}
+
+bool SupportsAveragePool(const SpineNode & op, const framework::SpineGraph * graph) {
+    const auto & attrs   = op.Attributes();
+    const auto   include = attrs.find("count_include_pad");
+    if (include == attrs.end() || include->second.i() == 0) {
+        const auto pads = attrs.find("pads");
+        if (pads != attrs.end() &&
+            std::any_of(pads->second.ints().begin(), pads->second.ints().end(), [](int64_t pad) { return pad != 0; })) {
+            return false;
+        }
+        const auto auto_pad = attrs.find("auto_pad");
+        if (auto_pad != attrs.end() && (auto_pad->second.s() == "SAME_UPPER" || auto_pad->second.s() == "SAME_LOWER")) {
+            return false;
+        }
+    }
+    return SupportsPool2d(op, graph);
+}
+
+bool SupportsConvTranspose(const SpineNode & op, const framework::SpineGraph *) {
+    return op.InputCount() >= 2 && op.Input(0).Dim().size() == 4 && ResolveConvTranspose(op);
+}
+
+bool SupportsStandardUnaryFloatPrimitive(const SpineNode & op, const framework::SpineGraph *) {
+    return (op.OpDomain().empty() || op.OpDomain() == "ai.onnx") && op.Attributes().empty() &&
+           SupportsFloatPrimitive(op, false);
+}
+
+bool SupportsUnaryFloatPrimitive(const SpineNode & op, const framework::SpineGraph *) {
+    return SupportsFloatPrimitive(op, false);
+}
+
+bool SupportsBinaryFloatPrimitive(const SpineNode & op, const framework::SpineGraph *) {
+    return SupportsFloatPrimitive(op, true);
+}
+
+bool SupportsRound(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveRound(op) && SupportsFloatPrimitive(op, false);
+}
+
+bool SupportsMish(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveMish(op) && SupportsFloatPrimitive(op, false);
+}
+
+bool SupportsThresholdedRelu(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveThresholdedRelu(op) && SupportsFloatPrimitive(op, false);
+}
+
+bool SupportsExpm1(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveExpm1(op) && SupportsFloatPrimitive(op, false);
+}
+
+bool SupportsLog1p(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveLog1p(op) && SupportsFloatPrimitive(op, false);
+}
+
+bool HasMatchingStaticPositiveRank4Shape(const SpineNode & op) {
+    return op.Input(0).Dim() == op.Output(0).Dim() &&
+           HasStaticPositiveRank4Shape(op.Output(0).Dim(), op.Output(0).Type());
+}
+
+bool SupportsSign(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveSign(op) && HasMatchingStaticPositiveRank4Shape(op);
+}
+
+bool SupportsShrink(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveShrink(op) && HasMatchingStaticPositiveRank4Shape(op);
+}
+
+bool SupportsFloatBinaryArithmetic(const SpineNode & op, const framework::SpineGraph *) {
+    if (op.InputCount() != 2U || op.OutputCount() != 1U || !op.InputPtr(0) || !op.InputPtr(1) || !op.OutputPtr(0)) {
+        return false;
+    }
+    const auto dtype = op.Output(0).Type();
+    return (dtype == core::dtype::kFloat16 || dtype == core::dtype::kFloat32) && op.Input(0).Type() == dtype &&
+           op.Input(1).Type() == dtype;
+}
+
+bool SupportsGlu(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveGlu(op) && SupportsFloatPrimitive(op, true);
+}
+
+bool SupportsPRelu(const SpineNode & op, const framework::SpineGraph *) {
+    // ONNX broadcasts the slope to the data, never the data to the slope.
+    return SupportsFloatPrimitive(op, true) && op.Input(0).Dim() == op.Output(0).Dim();
+}
+
+bool SupportsGridSample(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveGridSample(op, nullptr, true);
+}
+
+bool SupportsRotaryEmbedding(const SpineNode & op, const framework::SpineGraph *) {
+    return ResolveRotaryEmbedding(op);
+}
+
+bool SupportsSoftmax(const SpineNode & op, const framework::SpineGraph *) {
+    if (!::onnxruntime::spacemit::ResolveSoftmaxAxis(op)) {
+        return false;
+    }
+    if (op.SinceVersion() > 0 && op.SinceVersion() < 13) {
+        // Dynamic restoration requires Shape64, which has no TC lowering.
+        // Empty views also remain outside the compiler geometry contract.
+        const auto shape = op.Input(0).Dim();
+        return std::all_of(shape.begin(), shape.end(), [](int64_t dim) { return dim > 0; });
+    }
+    return true;
+}
+
+bool SupportsReduce(const SpineNode & op, const framework::SpineGraph *) {
+    return ResolveReduceMean(op);
+}
+
+bool SupportsShapeView(const SpineNode & op, const framework::SpineGraph *) {
+    return ResolveShapeView(op);
+}
+
+bool SupportsGather(const SpineNode & op, const framework::SpineGraph *) {
+    return ResolveGather(op);
+}
+
+bool SupportsGatherElements(const SpineNode & op, const framework::SpineGraph *) {
+    return ResolveGatherElements(op, nullptr, /*allow_dynamic=*/false) && op.Output(0).Dim().size() <= 4;
+}
+
+bool SupportsTranspose(const SpineNode & op, const framework::SpineGraph *) {
+    return HasTypedUnaryIo(op) && op.Input(0).Type() == op.Output(0).Type() &&
+           IsSupportedScalarDType(op.Input(0).Type()) &&
+           HasStaticPositiveRank4Shape(op.Input(0).Dim(), op.Input(0).Type()) &&
+           op.Input(0).Dim().size() == op.Output(0).Dim().size();
+}
+
+bool SupportsLogical(const SpineNode & op, const framework::SpineGraph *) {
+    return SupportsLogicalOrBitwise(op, /*logical=*/true);
+}
+
+bool SupportsBitwise(const SpineNode & op, const framework::SpineGraph *) {
+    return SupportsLogicalOrBitwise(op, /*logical=*/false);
+}
+
+bool SupportsBitShift(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveBitShift(op) && SupportsStaticRank4Broadcast(op);
+}
+
+bool SupportsMod(const SpineNode & op, const framework::SpineGraph *) {
+    return ::onnxruntime::spacemit::ResolveMod(op) && SupportsStaticRank4Broadcast(op);
+}
+
+bool SupportsTileQdq(const SpineNode & op, const framework::SpineGraph *) {
+    return SupportsQdq(op, onnxruntime::spacemit::kTileQdqFormat);
+}
+
+bool SupportsDepthToSpace(const SpineNode & op, const framework::SpineGraph *) {
+    return ResolveDepthToSpace(op);
+}
+
+bool SupportsReshape(const SpineNode & op, const framework::SpineGraph *) {
+    if (op.InputCount() == 1U) {
+        return op.InputPtr(0) != nullptr && op.Attributes().count("shape") > 0;
+    }
+    return op.InputCount() == 2U && op.InputPtr(0) != nullptr && op.InputPtr(1) != nullptr && op.Input(1).IsConstant();
+}
+
+std::unordered_map<std::string_view, TileSupportFn> BuildTileCapabilityRegistry() {
+    // The claim set closes over import -> specialization -> lowering.
+    // Native Gather preserves logical index rank through import and lowering.
+    // Entries were audited one by one; unsupported ops omitted:
+    //   ConvInteger / ReduceMin        — not importable (no importer mapping)
+    //   LeakyRelu / BatchNormalization / InstanceNormalization / ReduceMax
+    //                                 — importable but no spine-kernel lowering
+    std::unordered_map<std::string_view, TileSupportFn> registry;
+    registry.reserve(96);
+
+    const auto add = [&](const char * op_type, TileSupportFn check) {
+        if (op_type == nullptr || op_type[0] == '\0' || check == nullptr) {
+            SPINE_THROW_LOGIC_ERROR("TileCompiler capability entry requires non-empty op type and predicate");
+        }
+        const auto [it, inserted] = registry.emplace(op_type, check);
+        if (!inserted) {
+            SPINE_THROW_LOGIC_ERROR("Duplicate TileCompiler capability entry for '{}'", op_type);
+        }
+    };
+
+    // Spatial & convolution
+    add("DepthToSpace", &SupportsDepthToSpace);
+    add("GridSample", &SupportsGridSample);
+    add("Conv", &AlwaysSupported);
+    add("ConvTranspose", &SupportsConvTranspose);
+
+    // Elementwise activation (unary lowering family)
+    add("Relu", &AlwaysSupported);
+    add("Sigmoid", &AlwaysSupported);
+    add("HardSigmoid", &SupportsHardUnary);
+    add("HardSwish", &SupportsHardUnary);
+    add("Tanh", &AlwaysSupported);
+    add("Clip", &SupportsNumericClip);
+    add("Gelu", &AlwaysSupported);
+    add("Mish", &SupportsMish);
+    add("ThresholdedRelu", &SupportsThresholdedRelu);
+
+    // Guarded standalone primitives also keep unfused normalization/GELU
+    // decompositions executable when their intermediates are observable.
+    add("Abs", &SupportsNumericAbs);
+    add("Exp", &SupportsStandardUnaryFloatPrimitive);
+    add("Expm1", &SupportsExpm1);
+    add("Round", &SupportsRound);
+    add("Sign", &SupportsSign);
+    add("Shrink", &SupportsShrink);
+    add("Log", &SupportsUnaryFloatPrimitive);
+    add("Log1p", &SupportsLog1p);
+    add("Neg", &SupportsStandardUnaryFloatPrimitive);
+    add("Softplus", &SupportsStandardUnaryFloatPrimitive);
+    add("Sin", &SupportsUnaryFloatPrimitive);
+    add("Cos", &SupportsUnaryFloatPrimitive);
+    add("RotaryEmbedding", &SupportsRotaryEmbedding);
+    add("Erf", &SupportsUnaryFloatPrimitive);
+    add("Pow", &SupportsBinaryFloatPrimitive);
+    add("Sqrt", &SupportsUnaryFloatPrimitive);
+    add("ReduceMean", &SupportsReduce);
+    add("ReduceSum", &SupportsReduce);
+    add("LayerNormalization", &AlwaysSupported);
+
+    // Logical and bitwise elementwise families
+    add("Not", &SupportsLogical);
+    add("And", &SupportsLogical);
+    add("Or", &SupportsLogical);
+    add("Xor", &SupportsLogical);
+    add("BitwiseNot", &SupportsBitwise);
+    add("BitwiseAnd", &SupportsBitwise);
+    add("BitwiseOr", &SupportsBitwise);
+    add("BitwiseXor", &SupportsBitwise);
+    add("BitShift", &SupportsBitShift);
+
+    // Unary dtype conversion (guarded by the registered pair matrix)
+    add("Cast", &SupportsCast);
+
+    // Signed QDQ boundaries
+    add("QuantizeLinear", &SupportsTileQdq);
+    add("DequantizeLinear", &SupportsTileQdq);
+
+    // Elementwise binary (broadcast lowering family)
+    add("Add", &SupportsFloatBinaryArithmetic);
+    add("Sub", &SupportsFloatBinaryArithmetic);
+    add("Mul", &SupportsFloatBinaryArithmetic);
+    add("Div", &SupportsFloatBinaryArithmetic);
+    add("Mod", &SupportsMod);
+    add("PRelu", &SupportsPRelu);
+    add("SwiGLU", &SupportsGlu);
+    add("GeGLU", &SupportsGlu);
+
+    // Matrix operations
+    add("MatMul", &AlwaysSupported);
+    add("Gemm", &AlwaysSupported);
+
+    // Pooling (window + global row-table family)
+    add("MaxPool", &SupportsPool2d);
+    add("AveragePool", &SupportsAveragePool);
+    add("GlobalAveragePool", &AlwaysSupported);
+    add("GlobalMaxPool", &AlwaysSupported);
+
+    // Static NHWC integer upsampling
+    add("Resize", &SupportsResize);
+
+    // Constant-index Gather and GatherElements
+    add("Gather", &SupportsGather);
+    add("GatherElements", &SupportsGatherElements);
+
+    // Compile-time constant ConstantOfShape lowers through pd_op.assign_value
+    add("ConstantOfShape", &SupportsConstantOfShape);
+
+    // Shape operations (atomic boundaries)
+    add("Reshape", &SupportsReshape);
+    add("Transpose", &SupportsTranspose);
+    add("Flatten", &AlwaysSupported);
+    add("Squeeze", &SupportsShapeView);
+    add("Unsqueeze", &SupportsShapeView);
+    add("Split", &AlwaysSupported);
+    add("Concat", &AlwaysSupported);
+    add("Slice", &SupportsSlice);
+
+    // Softmax family (atomic reduce-with-extent)
+    add("Softmax", &SupportsSoftmax);
+    add("LogSoftmax", &SupportsSoftmax);
+
+    return registry;
+}
+
+const std::unordered_map<std::string_view, TileSupportFn> & TileCapabilityRegistry() {
+    static const auto kRegistry = BuildTileCapabilityRegistry();
+    return kRegistry;
+}
+
 }  // namespace
 
 void SpineTileCompilerCapability::CheckAndLegalizeGraph(framework::SpineGraph & graph) {
@@ -332,274 +636,21 @@ bool SpineTileCompilerCapability::Support(const SpineNode & op) {
 }
 
 bool SpineTileCompilerCapability::Support(const SpineNode & op, const framework::SpineGraph * graph) {
-    if (op.OpType() == "AveragePool") {
-        const auto & attrs   = op.Attributes();
-        const auto   include = attrs.find("count_include_pad");
-        if (include == attrs.end() || include->second.i() == 0) {
-            const auto pads = attrs.find("pads");
-            if (pads != attrs.end() && std::any_of(pads->second.ints().begin(), pads->second.ints().end(),
-                                                   [](int64_t pad) { return pad != 0; })) {
-                return false;
-            }
-            const auto auto_pad = attrs.find("auto_pad");
-            if (auto_pad != attrs.end() &&
-                (auto_pad->second.s() == "SAME_UPPER" || auto_pad->second.s() == "SAME_LOWER")) {
-                return false;
-            }
-        }
-    }
-
-    if (op.OpType() == "AveragePool" || op.OpType() == "MaxPool") {
-        // Local 1D/3D semantic ops execute in Default; TC lowers only Pool2D.
-        return op.InputCount() > 0 && op.InputPtr(0) && op.Input(0).Dim().size() == 4;
-    }
-    if (op.OpType() == "ConvTranspose") {
-        return op.InputCount() >= 2 && op.Input(0).Dim().size() == 4 && ResolveConvTranspose(op);
-    }
-    if (op.OpType() == "Exp" || op.OpType() == "Neg" || op.OpType() == "Softplus") {
-        return (op.OpDomain().empty() || op.OpDomain() == "ai.onnx") && op.Attributes().empty() &&
-               SupportsFloatPrimitive(op, false);
-    }
-    if (op.OpType() == "Round") {
-        return ::onnxruntime::spacemit::ResolveRound(op) && SupportsFloatPrimitive(op, false);
-    }
-    if (op.OpType() == "Mish") {
-        return ::onnxruntime::spacemit::ResolveMish(op) && SupportsFloatPrimitive(op, false);
-    }
-    if (op.OpType() == "ThresholdedRelu") {
-        return ::onnxruntime::spacemit::ResolveThresholdedRelu(op) && SupportsFloatPrimitive(op, false);
-    }
-    if (op.OpType() == "Sign") {
-        return ::onnxruntime::spacemit::ResolveSign(op) && op.Input(0).Dim() == op.Output(0).Dim() &&
-               HasStaticPositiveRank4Shape(op.Output(0).Dim(), op.Output(0).Type());
-    }
-    if (op.OpType() == "Shrink") {
-        return ::onnxruntime::spacemit::ResolveShrink(op) && op.Input(0).Dim() == op.Output(0).Dim() &&
-               HasStaticPositiveRank4Shape(op.Output(0).Dim(), op.Output(0).Type());
-    }
-    if (op.OpType() == "Expm1") {
-        return ::onnxruntime::spacemit::ResolveExpm1(op) && SupportsFloatPrimitive(op, false);
-    }
-    if (op.OpType() == "Log1p") {
-        return ::onnxruntime::spacemit::ResolveLog1p(op) && SupportsFloatPrimitive(op, false);
-    }
-    if (op.OpType() == "Add" || op.OpType() == "Sub" || op.OpType() == "Mul" || op.OpType() == "Div") {
-        if (op.InputCount() != 2U || op.OutputCount() != 1U || !op.InputPtr(0) || !op.InputPtr(1) || !op.OutputPtr(0)) {
-            return false;
-        }
-        const auto dtype = op.Output(0).Type();
-        return (dtype == core::dtype::kFloat16 || dtype == core::dtype::kFloat32) && op.Input(0).Type() == dtype &&
-               op.Input(1).Type() == dtype;
-    }
-    if (op.OpType() == "SwiGLU" || op.OpType() == "GeGLU") {
-        return ::onnxruntime::spacemit::ResolveGlu(op) && SupportsFloatPrimitive(op, true);
-    }
-    if (op.OpType() == "PRelu") {
-        // ONNX broadcasts the slope to the data, never the data to the slope.
-        return SupportsFloatPrimitive(op, true) && op.Input(0).Dim() == op.Output(0).Dim();
-    }
-    if (op.OpType() == "Erf" || op.OpType() == "Sqrt" || op.OpType() == "Log" || op.OpType() == "Sin" ||
-        op.OpType() == "Cos" || op.OpType() == "Pow") {
-        return SupportsFloatPrimitive(op, op.OpType() == "Pow");
-    }
-    if (op.OpType() == "GridSample") {
-        return ::onnxruntime::spacemit::ResolveGridSample(op, nullptr, true);
-    }
-    if (op.OpType() == "RotaryEmbedding") {
-        return ResolveRotaryEmbedding(op);
-    }
-    if (op.OpType() == "Softmax" || op.OpType() == "LogSoftmax") {
-        if (!::onnxruntime::spacemit::ResolveSoftmaxAxis(op)) {
-            return false;
-        }
-        if (op.SinceVersion() > 0 && op.SinceVersion() < 13) {
-            // Dynamic restoration requires Shape64, which has no TC lowering.
-            // Empty views also remain outside the compiler geometry contract.
-            const auto shape = op.Input(0).Dim();
-            return std::all_of(shape.begin(), shape.end(), [](int64_t dim) { return dim > 0; });
-        }
-        return true;
-    }
-    if (op.OpType() == "ReduceMean" || op.OpType() == "ReduceSum") {
-        return ResolveReduceMean(op);
-    }
-    if (op.OpType() == "Squeeze" || op.OpType() == "Unsqueeze") {
-        return ResolveShapeView(op);
-    }
-    if (op.OpType() == "Gather") {
-        return ResolveGather(op);
-    }
-    if (op.OpType() == "GatherElements") {
-        return ResolveGatherElements(op, nullptr, /*allow_dynamic=*/false) && op.Output(0).Dim().size() <= 4;
-    }
-    if (op.OpType() == "ConstantOfShape") {
-        return SupportsConstantOfShape(op, graph);
-    }
-    if (op.OpType() == "Abs") {
-        return SupportsNumericAbs(op);
-    }
-    if (op.OpType() == "Clip") {
-        return SupportsNumericClip(op);
-    }
-    if (op.OpType() == "Transpose") {
-        return HasTypedUnaryIo(op) && op.Input(0).Type() == op.Output(0).Type() &&
-               IsSupportedScalarDType(op.Input(0).Type()) &&
-               HasStaticPositiveRank4Shape(op.Input(0).Dim(), op.Input(0).Type()) &&
-               op.Input(0).Dim().size() == op.Output(0).Dim().size();
-    }
-    if (::onnxruntime::spacemit::IsLogicalOp(op.OpType())) {
-        return SupportsLogicalOrBitwise(op, /*logical=*/true);
-    }
-    if (::onnxruntime::spacemit::IsBitwiseOp(op.OpType())) {
-        return SupportsLogicalOrBitwise(op, /*logical=*/false);
-    }
-    if (op.OpType() == "BitShift") {
-        return ::onnxruntime::spacemit::ResolveBitShift(op) && SupportsStaticRank4Broadcast(op);
-    }
-    if (op.OpType() == "Mod") {
-        return ::onnxruntime::spacemit::ResolveMod(op) && SupportsStaticRank4Broadcast(op);
-    }
-    if (op.OpType() == "Cast") {
-        return SupportsCast(op);
-    }
-    if (op.OpType() == "QuantizeLinear" || op.OpType() == "DequantizeLinear") {
-        return SupportsQdq(op, onnxruntime::spacemit::kTileQdqFormat);
-    }
-    if (op.OpType() == "DepthToSpace") {
-        return ResolveDepthToSpace(op);
-    }
-    if (op.OpType() == "Resize") {
-        return SupportsResize(op);
-    }
-    if (op.OpType() == "Slice") {
-        return SupportsSlice(op);
-    }
-    if (op.OpType() == "Reshape") {
-        if (op.InputCount() == 1U) {
-            return op.InputPtr(0) != nullptr && op.Attributes().count("shape") > 0;
-        }
-        return op.InputCount() == 2U && op.InputPtr(0) != nullptr && op.InputPtr(1) != nullptr &&
-               op.Input(1).IsConstant();
-    }
-    if (op.OpType() == "HardSigmoid" || op.OpType() == "HardSwish") {
-        return SupportsHardUnary(op);
-    }
-    return SupportedOpTypes().count(op.OpType()) > 0;
+    const auto & registry = TileCapabilityRegistry();
+    const auto   it       = registry.find(op.OpType());
+    return it != registry.end() && it->second(op, graph);
 }
 
 const std::unordered_set<std::string> & SpineTileCompilerCapability::SupportedOpTypes() {
-    // The claim set normally closes over import -> specialization -> lowering.
-    // Native Gather preserves logical index rank through import and lowering.
-    // An incomplete claim would pass ORT capability selection but fail when
-    // lowering the complete graph, far from the decision. Entries were
-    // audited one by one; the false ones removed:
-    //   ConvInteger / ReduceMin        — not importable (no importer mapping)
-    //   LeakyRelu / BatchNormalization / InstanceNormalization /
-    //   ReduceMax
-    //                                 — importable but no spine-kernel lowering
-    // tile_compiler_op_test.cc checks the remaining capability closure.
-    static const std::unordered_set<std::string> kSupportedOps = {
-        "DepthToSpace",
-        "GridSample",
-        // Convolution (im2col+mmt4d / direct)
-        "Conv",
-        "ConvTranspose",
-
-        // Elementwise activation (unary lowering family)
-        "Relu",
-        "Sigmoid",
-        "HardSigmoid",
-        "HardSwish",
-        "Tanh",
-        "Clip",
-        "Gelu",
-        "Mish",
-        "ThresholdedRelu",
-
-        // Guarded standalone primitives also keep unfused normalization/GELU
-        // decompositions executable when their intermediates are observable.
-        "Abs",
-        "Exp",
-        "Expm1",
-        "Round",
-        "Sign",
-        "Shrink",
-        "Log",
-        "Log1p",
-        "Neg",
-        "Softplus",
-        "Sin",
-        "Cos",
-        "RotaryEmbedding",
-        "Erf",
-        "Pow",
-        "Sqrt",
-        "ReduceMean",
-        "ReduceSum",
-        "LayerNormalization",
-
-        // Logical and bitwise elementwise families
-        "Not",
-        "And",
-        "Or",
-        "Xor",
-        "BitwiseNot",
-        "BitwiseAnd",
-        "BitwiseOr",
-        "BitwiseXor",
-        "BitShift",
-
-        // Unary dtype conversion (guarded by the registered pair matrix)
-        "Cast",
-
-        // Signed QDQ boundaries; dtype and constant parameter checks above.
-        "QuantizeLinear",
-        "DequantizeLinear",
-
-        // Elementwise binary (broadcast lowering family)
-        "Add",
-        "Sub",
-        "Mul",
-        "Div",
-        "Mod",
-        "PRelu",
-        "SwiGLU",
-        "GeGLU",
-
-        // Matrix operations
-        "MatMul",
-        "Gemm",
-
-        // Pooling (window + global row-table family)
-        "MaxPool",
-        "AveragePool",
-        "GlobalAveragePool",
-        "GlobalMaxPool",
-
-        // Static NHWC integer upsampling, guarded by SupportsResize.
-        "Resize",
-
-        // Constant-index Gather and GatherElements lower through explicit axis maps and strided spe_gather.
-        "Gather",
-        "GatherElements",
-
-        // Compile-time constant ConstantOfShape lowers through pd_op.assign_value.
-        "ConstantOfShape",
-
-        // Shape operations (atomic boundaries)
-        "Reshape",
-        "Transpose",
-        "Flatten",
-        "Squeeze",
-        "Unsqueeze",
-        "Split",
-        "Concat",
-        "Slice",
-
-        // Softmax family (atomic reduce-with-extent)
-        "Softmax",
-        "LogSoftmax",
-    };
+    static const auto kSupportedOps = [] {
+        const auto &                    registry = TileCapabilityRegistry();
+        std::unordered_set<std::string> ops;
+        ops.reserve(registry.size());
+        for (const auto & [op_type, _] : registry) {
+            ops.emplace(op_type);
+        }
+        return ops;
+    }();
     return kSupportedOps;
 }
 

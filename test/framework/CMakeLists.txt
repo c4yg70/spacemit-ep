@@ -5,7 +5,8 @@ set(TARGET_FRAMEWORK_TEST_NAME spacemit_ep_test_framework)
 
 spine_add_executable(
   ${TARGET_FRAMEWORK_TEST_NAME} core_types_test.cc
-  spine_graph_partitioning_test.cc ort_graph_importer_test.cc)
+  spine_graph_partitioning_test.cc ort_graph_importer_test.cc
+  tile_compiler_capability_test.cc)
 
 # Enforce public header namespace isolation on every framework test build.
 add_dependencies(${TARGET_FRAMEWORK_TEST_NAME} spacemit_plugin_header_check)

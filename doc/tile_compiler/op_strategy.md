@@ -135,8 +135,8 @@ Bufferization 的有序 `init_ops()` 列表还管理初始化生命周期区间�
 
 ## 分派总表
 
-`LowerOpMulti` 保留所有结果，并显式分派 split/concat。
-通过 `LowerOp` 分派单输出算子时，遇到不支持的操作会抛出异常。
+`LowerOpMulti` 保留所有结果，经映射表显式分派 `pd_op.split`、`pd_op.concat` 和 `pd_op.colsum_colscale_hp`。
+单输出算子由 `LowerOp` 经统一映射表（显式条目与 `kPointwiseOps` 中的 `tile_elementwise` 算子）分派，类型化算子校验对应 PIR `TypeId`，遇到不支持的操作会抛出异常。
 
 `src/core/pointwise_ops.h` 将 PIR 名称映射到数据操作数个数、轴传播、算子族及彼此独立的 Default、Tile 和原生 QDQ 候选集。
 该表还提供 EmitC 的枚举名称和分派时使用的类型化操作码。执行提供程序的公共候选集保持独立。
@@ -1253,7 +1253,7 @@ Bufferization 因而无须生成 concat 复制动作，分配时从最早被重�
 
 - `SpineLoweredOp` 携带 `outputs` 向量。
   `LowerOps` 遍历 `op->num_results()`，`write_tensor_names` 覆盖每个区段。
-  `spe::LowerOpMulti` 显式分派 split/concat，单输出算子转发给 `spe::LowerOp`。
+  `spe::LowerOpMulti` 经映射表显式分派 `pd_op.split`、`pd_op.concat` 和 `pd_op.colsum_colscale_hp`，其余单输出算子转发给 `spe::LowerOp`。
 - 三处放宽单输出假设。
   `BuildOperationTilePlan` / `spmd_temp_buffer_analysis` 用 `result(0)` 作为分块方案的代表输出（原子算子的网格恒为 1，永不分块）。
   由于 ForbiddenMerge，`HasCompatibleTileOwnership` 不会对 split 触发。

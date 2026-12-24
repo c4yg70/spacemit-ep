@@ -11,7 +11,8 @@ spine_add_executable(
   pattern_fusion_test.cc
   canonicalization_test.cc
   spine_graph_importer_test.cc
-  symbolic_shape_test.cc)
+  symbolic_shape_test.cc
+  tile_op_strategy_dispatch_test.cc)
 
 target_include_directories(
   ${TARGET_OPTIMIZER_TEST_NAME}
