@@ -2,7 +2,7 @@
 
 本页覆盖 SpacemiT-EP 的 `RegisterOperatorDialect()` 注册的 **203 个 `pd_op.*`**。其中 **154** 个由 `ops.yaml` 生成，**44** 个在 `spine_op.h/.cc` 中定义，另有 **3** 个手写通用算子和 **2** 个控制流算子。注册以 C++ 的方言入口为准。 [方言注册] [YAML 定义] [生成器] [手写通用定义] [控制流定义] [Spine 定义]
 
-`SpineGraphImporter` 通过 `LookupPdOp` 查找导入名，按张量秩选择 Conv、ConvTranspose、局部 Pool 和 Resize 的具体操作。导入器从 `SpineGraph` 取得输入、属性和声明的结果类型，并把图输入与 initializer 绑定为块参数。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
+`SpineGraphImporter` 通过统一的 `ImportOpRule` 映射表驱动 6 阶段节点派发（`LookupPdOp` 直接复用同一张表作为唯一真相源，构建时校验名称非空、无重复登记及阶段组合合法性）：阶段 1 解析目标 `pd_op`（含按张量秩选择 Conv、ConvTranspose、局部 Pool、Resize 及按方向选择 BitShift）；阶段 2 执行通用与算子专用属性归一化；阶段 3 按 `OperandPolicy` 收集操作数；阶段 4 执行量化前准备或直接展开（`ConstantOfShape`、`Shape`、`Gather`、`GatherElements`、`DeformConv`、`YoloDecode`、`LSTM`/`DynamicQuantizeLSTM`）；阶段 5 统一补齐量化槽位并按 `ResultTypePolicy` 生成结果类型；阶段 6 执行后置规范化（静态 QDQ、`Softmax`/`LogSoftmax` 旧 opset、`Flatten`）或默认单 op 创建。后端可接受的 ONNX 版本、数据类型和形状见 [ONNX 支持算子](supported_operators.md)。 [SpineGraph 导入器]
 
 Default 与 TileCompiler 共用逻辑张量类型。`kBool` 与 `BoolType`、`kUInt8` 与 `UInt8Type` 分别双向转换。
 `Cast.to` 与输出类型冲突时，导入错误包含源节点名。标量在 PIR 中保留空维度，未知秩使用未设置的 `DDim`。
