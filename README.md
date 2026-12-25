@@ -18,10 +18,12 @@
     <a href="#支持的模型">模型支持</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#文档列表">文档</a> ·
-    <a href="#参与贡献">参与贡献</a>·
-    <a href="README_EN.md">English</a>
+    <a href="#参与贡献">参与贡献</a>
   </p>
 
+  <p>
+    <a href="README_EN.md">English</a>
+  </p>
 </div>
 
 ---

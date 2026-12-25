@@ -18,12 +18,11 @@
     <a href="#supported-models">Supported Models</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#documentation">Documentation</a> ·
-    <a href="#contributing">Contributing</a> ·
-    <a href="README.md">简体中文</a>
+    <a href="#contributing">Contributing</a>
   </p>
 
   <p>
-    
+    <a href="README.md">简体中文</a>
   </p>
 </div>
 
